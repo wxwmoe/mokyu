@@ -244,6 +244,7 @@ fn headers(
     stream: &StoredStream,
     metadata: &Metadata,
     request: &HeaderMap,
+    has_modified_date: bool,
 ) -> Result<(HeaderMap, StatusCode, std::ops::Range<u64>)> {
     use s3s::dto::{ETagCondition, Range, Timestamp, TimestampFormat};
     let tag = |name: &str| {
@@ -253,6 +254,9 @@ fn headers(
             .transpose()
     };
     let date = |name: &str| {
+        if !has_modified_date {
+            return None;
+        }
         request
             .get(name)
             .and_then(|v| v.to_str().ok())
@@ -260,10 +264,12 @@ fn headers(
     };
     let mut headers = super::object::metadata_headers(metadata)?;
     headers.insert("etag", format!("\"{}\"", stream.etag).parse()?);
-    headers.insert(
-        "last-modified",
-        super::gateway::http_date(super::gateway::stamp(stream.touched_at))?.parse()?,
-    );
+    if has_modified_date {
+        headers.insert(
+            "last-modified",
+            super::gateway::http_date(super::gateway::stamp(stream.touched_at))?.parse()?,
+        );
+    }
     headers.insert("x-content-type-options", "nosniff".parse()?);
     headers.insert("accept-ranges", "bytes".parse()?);
     if let Err(error) = super::gateway::conditions(
@@ -427,7 +433,7 @@ where
     );
     let size = u64::try_from(stream.size)?;
     let prefix_end = size.min(4096);
-    let delivery = headers(&stream, &metadata, &request);
+    let delivery = headers(&stream, &metadata, &request, true);
     let mut ranges = vec![0..prefix_end];
     if !head
         && let Ok((_, _, span)) = &delivery
@@ -572,14 +578,18 @@ where
     let mut derived = stream.clone();
     derived.etag = product.etag.trim_matches('"').into();
     derived.size = product.output.bytes as i64;
-    derived.touched_at = tokio::fs::metadata(product.path())
-        .await?
-        .modified()?
-        .into();
+    // A named style can switch back to a cached product older than its previous response.
+    let has_modified_date = selection.style.is_none();
+    if has_modified_date {
+        derived.touched_at = tokio::fs::metadata(product.path())
+            .await?
+            .modified()?
+            .into();
+    }
     let mut metadata: Metadata = serde_json::from_value(stream.metadata)?;
     metadata.content_type = Some(format!("image/{}", product.output.format.word()));
     metadata.content_encoding = None;
-    let (headers, status, range) = headers(&derived, &metadata, &request)?;
+    let (headers, status, range) = headers(&derived, &metadata, &request, has_modified_date)?;
     let mut response = Response::new(if head || status == StatusCode::NOT_MODIFIED {
         Body::empty()
     } else {

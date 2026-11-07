@@ -26,9 +26,9 @@ impl Reader {
                 );
                 codec::validate_metadata(source, keys.as_ref())?;
                 (
-                    codec::MAX + 16,
-                    Path::from(crate::storage::chunk_name(source.address())),
-                    Path::from(crate::storage::chunk_name(target.location_id)),
+                    codec::MAX_FILE,
+                    crate::storage::location::Layout::S3.chunk(source.address()),
+                    crate::storage::location::Layout::S3.chunk(target.location_id),
                 )
             }
             Rewrite::Pack {
@@ -49,14 +49,8 @@ impl Reader {
                 crate::model::source::manifest_digest(source, members)?;
                 (
                     source.payload_size()? + 16,
-                    Path::from(format!(
-                        "packs/{}",
-                        crate::storage::chunk_name(source.address())
-                    )),
-                    Path::from(format!(
-                        "packs/{}",
-                        crate::storage::chunk_name(target.location_id)
-                    )),
+                    crate::storage::location::Layout::S3.pack(source.address()),
+                    crate::storage::location::Layout::S3.pack(target.location_id),
                 )
             }
         };
@@ -102,7 +96,9 @@ impl Reader {
                     let encoded = codec::seal(&target, encoded, keys.as_ref())?;
                     (
                         Outcome::Encoded {
-                            size: encoded.len() as i64,
+                            size: i64::from(
+                                target.stored_size.context("missing encoded chunk size")?,
+                            ),
                             compressed: target.compressed,
                             digest: None,
                         },
