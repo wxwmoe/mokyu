@@ -1,4 +1,4 @@
--- Generated from the complete mysql migration chain through 20261105213227.
+-- Generated from the complete mysql migration chain through 20261107134057.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET @mokyu_schema_foreign_keys=@@foreign_key_checks;
@@ -61,11 +61,13 @@ CREATE TABLE `bucket_change_gates` (
   `subscribers` int NOT NULL DEFAULT '0',
   `managed` int NOT NULL DEFAULT '0',
   `required_targets` int NOT NULL DEFAULT '0',
+  `journal_mode` smallint NOT NULL DEFAULT '0',
   PRIMARY KEY (`bucket_id`),
   CONSTRAINT `bucket_change_gates_ibfk_1` FOREIGN KEY (`bucket_id`) REFERENCES `buckets` (`id`) ON DELETE CASCADE,
   CONSTRAINT `bucket_change_gates_chk_1` CHECK ((`subscribers` >= 0)),
   CONSTRAINT `bucket_change_gates_chk_2` CHECK ((`managed` >= 0)),
-  CONSTRAINT `bucket_change_gates_chk_3` CHECK ((`required_targets` >= 0))
+  CONSTRAINT `bucket_change_gates_chk_3` CHECK ((`required_targets` >= 0)),
+  CONSTRAINT `bucket_change_gates_chk_4` CHECK ((`journal_mode` in (0,1,2)))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `bucket_domains` (
@@ -386,6 +388,459 @@ CREATE TABLE `integrity_packs` (
   CONSTRAINT `integrity_packs_task` FOREIGN KEY (`task_id`) REFERENCES `tasks` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+CREATE TABLE `journal_buckets` (
+  `bucket_id` binary(16) NOT NULL,
+  `storage_id` binary(16) NOT NULL,
+  `bucket_name` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  `generation` bigint NOT NULL DEFAULT '1',
+  `last_seq` bigint NOT NULL DEFAULT '0',
+  `published_seq` bigint NOT NULL DEFAULT '0',
+  `scanning` tinyint(1) NOT NULL DEFAULT '1',
+  `scan_after` varbinary(1024) DEFAULT NULL,
+  `scan_until` varbinary(1024) DEFAULT NULL,
+  `dirty` tinyint(1) NOT NULL DEFAULT '0',
+  `prepared_generation` bigint NOT NULL DEFAULT '0',
+  `prepare_error` varchar(1024) COLLATE utf8mb4_bin DEFAULT NULL,
+  `flush_seq` bigint NOT NULL DEFAULT '0',
+  `confirmed_log_bytes` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`bucket_id`),
+  KEY `journal_buckets_storage` (`storage_id`,`bucket_id`),
+  KEY `journal_buckets_scan` (`scanning`,`bucket_id`),
+  CONSTRAINT `journal_buckets_ibfk_1` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`),
+  CONSTRAINT `journal_buckets_chk_1` CHECK ((`generation` > 0)),
+  CONSTRAINT `journal_buckets_chk_2` CHECK ((`last_seq` >= 0)),
+  CONSTRAINT `journal_buckets_chk_3` CHECK (((`published_seq` >= 0) and (`published_seq` <= `last_seq`))),
+  CONSTRAINT `journal_buckets_chk_4` CHECK ((`prepared_generation` >= 0)),
+  CONSTRAINT `journal_buckets_chk_5` CHECK ((`flush_seq` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_dictionary` (
+  `storage_id` binary(16) NOT NULL,
+  `epoch` binary(16) NOT NULL,
+  `identity_hash` binary(32) NOT NULL,
+  `content_hash` binary(32) NOT NULL,
+  `first_file` binary(16) NOT NULL,
+  PRIMARY KEY (`storage_id`,`epoch`,`identity_hash`),
+  KEY `first_file` (`first_file`),
+  CONSTRAINT `journal_dictionary_ibfk_1` FOREIGN KEY (`first_file`) REFERENCES `journal_files` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_drafts` (
+  `bucket_id` binary(16) NOT NULL,
+  `seq` bigint NOT NULL,
+  `page` int NOT NULL,
+  `end_offset` bigint NOT NULL,
+  `range_count` bigint NOT NULL,
+  `range_digest` binary(32) NOT NULL,
+  `source_revision` bigint DEFAULT NULL,
+  `final_page` tinyint(1) NOT NULL,
+  `ready_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `assigned` tinyint(1) NOT NULL DEFAULT '0',
+  `encrypted` longblob NOT NULL,
+  PRIMARY KEY (`bucket_id`,`seq`,`page`),
+  KEY `journal_draft_queue` (`assigned`,`bucket_id`,`seq`,`page`),
+  KEY `journal_complete_draft` (`bucket_id`,`seq`,`final_page`),
+  CONSTRAINT `journal_drafts_ibfk_1` FOREIGN KEY (`bucket_id`, `seq`) REFERENCES `journal_entries` (`bucket_id`, `seq`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_entries` (
+  `encrypt_frames` tinyint(1) NOT NULL DEFAULT '0',
+  `bucket_id` binary(16) NOT NULL,
+  `seq` bigint NOT NULL,
+  `generation` bigint NOT NULL,
+  `operation` varchar(8) COLLATE utf8mb4_bin NOT NULL,
+  `object_key` varbinary(1024) DEFAULT NULL,
+  `stream_id` bigint DEFAULT NULL,
+  `payload_revision` bigint DEFAULT NULL,
+  `attributes` json DEFAULT NULL,
+  `recorded_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`bucket_id`,`seq`),
+  KEY `journal_entries_stream` (`stream_id`),
+  CONSTRAINT `journal_entries_ibfk_1` FOREIGN KEY (`bucket_id`) REFERENCES `journal_buckets` (`bucket_id`),
+  CONSTRAINT `journal_entries_ibfk_2` FOREIGN KEY (`stream_id`) REFERENCES `streams` (`id`),
+  CONSTRAINT `journal_entries_chk_1` CHECK ((`seq` > 0)),
+  CONSTRAINT `journal_entries_chk_2` CHECK ((`generation` > 0)),
+  CONSTRAINT `journal_entries_chk_3` CHECK ((`operation` in (_utf8mb4'start',_utf8mb4'ready',_utf8mb4'put',_utf8mb4'delete',_utf8mb4'pause',_utf8mb4'resume',_utf8mb4'drop')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_file_entries` (
+  `file_id` binary(16) NOT NULL,
+  `bucket_id` binary(16) NOT NULL,
+  `seq` bigint NOT NULL,
+  `byte_offset` bigint NOT NULL,
+  `encoded_bytes` bigint NOT NULL,
+  `page` int NOT NULL,
+  `final_page` tinyint(1) NOT NULL,
+  `part_number` int DEFAULT NULL,
+  PRIMARY KEY (`file_id`,`bucket_id`,`seq`,`page`,`byte_offset`),
+  KEY `journal_file_entry` (`bucket_id`,`seq`),
+  CONSTRAINT `journal_file_entries_ibfk_1` FOREIGN KEY (`file_id`) REFERENCES `journal_files` (`id`),
+  CONSTRAINT `journal_file_entries_ibfk_2` FOREIGN KEY (`bucket_id`, `seq`) REFERENCES `journal_entries` (`bucket_id`, `seq`),
+  CONSTRAINT `journal_file_entries_chk_1` CHECK ((`byte_offset` >= 0)),
+  CONSTRAINT `journal_file_entries_chk_2` CHECK ((`encoded_bytes` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_file_frames` (
+  `file_id` binary(16) NOT NULL,
+  `byte_offset` bigint NOT NULL,
+  `encoded` longblob NOT NULL,
+  PRIMARY KEY (`file_id`,`byte_offset`),
+  CONSTRAINT `journal_file_frames_ibfk_1` FOREIGN KEY (`file_id`) REFERENCES `journal_files` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_files` (
+  `encrypt_frames` tinyint(1) NOT NULL DEFAULT '0',
+  `id` binary(16) NOT NULL,
+  `storage_id` binary(16) NOT NULL,
+  `epoch` binary(16) NOT NULL,
+  `first_seq` bigint NOT NULL,
+  `last_seq` bigint NOT NULL,
+  `previous_digest` binary(32) NOT NULL,
+  `digest` binary(32) NOT NULL,
+  `byte_count` bigint NOT NULL DEFAULT '0',
+  `oldest_at` datetime(6) NOT NULL,
+  `part_cut` bigint NOT NULL DEFAULT '0',
+  `part_since_us` bigint DEFAULT NULL,
+  `upload_opened_at` datetime(6) DEFAULT NULL,
+  `mode` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `state` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `opened_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `upload_id` varchar(1024) COLLATE utf8mb4_bin DEFAULT NULL,
+  `etag` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `object_version` varchar(1024) COLLATE utf8mb4_bin DEFAULT NULL,
+  `confirmed_at` datetime(6) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `storage_id` (`storage_id`,`epoch`,`first_seq`),
+  KEY `journal_files_state` (`storage_id`,`state`,`first_seq`),
+  CONSTRAINT `journal_files_ibfk_1` FOREIGN KEY (`storage_id`) REFERENCES `journal_stores` (`storage_id`),
+  CONSTRAINT `journal_files_chk_1` CHECK ((`first_seq` > 0)),
+  CONSTRAINT `journal_files_chk_2` CHECK ((`byte_count` >= 0)),
+  CONSTRAINT `journal_files_chk_3` CHECK ((`part_cut` >= 0)),
+  CONSTRAINT `journal_files_chk_4` CHECK ((`mode` in (_utf8mb4'put',_utf8mb4'multipart'))),
+  CONSTRAINT `journal_files_chk_5` CHECK ((`state` in (_utf8mb4'open',_utf8mb4'sealed',_utf8mb4'published',_utf8mb4'gc',_utf8mb4'gone')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_holds` (
+  `bucket_id` binary(16) NOT NULL,
+  `seq` bigint NOT NULL,
+  `storage_id` binary(16) NOT NULL,
+  `unit` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `address` binary(16) NOT NULL,
+  `block_key` binary(16) DEFAULT NULL,
+  PRIMARY KEY (`bucket_id`,`seq`,`storage_id`,`unit`,`address`),
+  KEY `journal_held_address` (`storage_id`,`unit`,`address`),
+  KEY `journal_held_identity` (`address`,`unit`),
+  KEY `journal_held_key` (`block_key`),
+  CONSTRAINT `journal_holds_ibfk_1` FOREIGN KEY (`bucket_id`, `seq`) REFERENCES `journal_entries` (`bucket_id`, `seq`),
+  CONSTRAINT `journal_holds_ibfk_2` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`),
+  CONSTRAINT `journal_holds_ibfk_3` FOREIGN KEY (`block_key`) REFERENCES `managed_keys` (`id`),
+  CONSTRAINT `journal_holds_chk_1` CHECK ((`unit` in (_utf8mb4'chunk',_utf8mb4'pack',_utf8mb4'raw',_utf8mb4'fragment')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_parts` (
+  `file_id` binary(16) NOT NULL,
+  `number` int NOT NULL,
+  `byte_offset` bigint NOT NULL,
+  `byte_count` bigint NOT NULL,
+  `digest` binary(32) NOT NULL,
+  `etag` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  PRIMARY KEY (`file_id`,`number`),
+  CONSTRAINT `journal_parts_ibfk_1` FOREIGN KEY (`file_id`) REFERENCES `journal_files` (`id`),
+  CONSTRAINT `journal_parts_chk_1` CHECK ((`number` between 1 and 10000)),
+  CONSTRAINT `journal_parts_chk_2` CHECK ((`byte_offset` >= 0)),
+  CONSTRAINT `journal_parts_chk_3` CHECK ((`byte_count` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_recoveries` (
+  `id` binary(16) NOT NULL,
+  `state` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  `source` longblob NOT NULL,
+  `selection` json DEFAULT NULL,
+  `progress` json NOT NULL,
+  `error_detail` varchar(1024) COLLATE utf8mb4_bin DEFAULT NULL,
+  `revision` bigint NOT NULL DEFAULT '1',
+  `source_storage` binary(16) NOT NULL,
+  `target_storage` binary(16) DEFAULT NULL,
+  `lease_token` binary(16) DEFAULT NULL,
+  `lease_until` datetime(6) DEFAULT NULL,
+  `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (`id`),
+  KEY `journal_recoveries_work` (`state`,`created_at`),
+  KEY `journal_recoveries_source` (`source_storage`,`state`),
+  CONSTRAINT `journal_recoveries_chk_1` CHECK ((`state` in (_utf8mb4'locked',_utf8mb4'preview',_utf8mb4'queued',_utf8mb4'verifying',_utf8mb4'importing',_utf8mb4'claiming',_utf8mb4'completed',_utf8mb4'failed',_utf8mb4'cancelled'))),
+  CONSTRAINT `journal_recoveries_chk_2` CHECK ((`revision` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_restore_buckets` (
+  `job` binary(16) NOT NULL,
+  `source_bucket` binary(16) NOT NULL,
+  `target_bucket` binary(16) NOT NULL,
+  `target_name` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  `generation` bigint NOT NULL,
+  `watermark` bigint NOT NULL,
+  `state` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  `next_key` varbinary(1024) DEFAULT NULL,
+  `restored_objects` bigint NOT NULL DEFAULT '0',
+  `restored_bytes` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`job`,`source_bucket`),
+  UNIQUE KEY `target_bucket` (`target_bucket`),
+  CONSTRAINT `journal_restore_buckets_ibfk_1` FOREIGN KEY (`job`) REFERENCES `journal_recoveries` (`id`),
+  CONSTRAINT `journal_restore_buckets_chk_1` CHECK ((`state` in (_utf8mb4'planned',_utf8mb4'building',_utf8mb4'published')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_restore_items` (
+  `job` binary(16) NOT NULL,
+  `source_bucket` binary(16) NOT NULL,
+  `object_key` varbinary(1024) NOT NULL,
+  `size` bigint NOT NULL,
+  `etag` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  `metadata` json NOT NULL,
+  `checksums` json NOT NULL,
+  `payload` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  `modified_us` bigint NOT NULL,
+  `content_type` text COLLATE utf8mb4_bin NOT NULL,
+  `category` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  PRIMARY KEY (`job`,`source_bucket`,`object_key`),
+  CONSTRAINT `journal_restore_items_ibfk_1` FOREIGN KEY (`job`, `source_bucket`) REFERENCES `journal_restore_buckets` (`job`, `source_bucket`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_restore_materials` (
+  `job` binary(16) NOT NULL,
+  `identity_hash` binary(32) NOT NULL,
+  `unit` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `address` binary(16) NOT NULL,
+  `native_id` bigint NOT NULL,
+  `content_hash` binary(32) NOT NULL,
+  PRIMARY KEY (`job`,`identity_hash`),
+  KEY `journal_restore_addresses` (`address`),
+  CONSTRAINT `journal_restore_materials_ibfk_1` FOREIGN KEY (`job`) REFERENCES `journal_recoveries` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_restore_orphans` (
+  `job` binary(16) NOT NULL,
+  `address` binary(16) NOT NULL,
+  `file_path` varchar(1024) COLLATE utf8mb4_bin NOT NULL,
+  `byte_count` bigint NOT NULL,
+  PRIMARY KEY (`job`,`address`),
+  CONSTRAINT `journal_restore_orphans_ibfk_1` FOREIGN KEY (`job`) REFERENCES `journal_recoveries` (`id`),
+  CONSTRAINT `journal_restore_orphans_chk_1` CHECK ((`byte_count` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_restore_ranges` (
+  `job` binary(16) NOT NULL,
+  `source_bucket` binary(16) NOT NULL,
+  `object_key` varbinary(1024) NOT NULL,
+  `offset_bytes` bigint NOT NULL,
+  `length` bigint NOT NULL,
+  `source_offset` bigint NOT NULL,
+  `kind` varchar(128) COLLATE utf8mb4_bin NOT NULL,
+  `native_id` bigint NOT NULL,
+  PRIMARY KEY (`job`,`source_bucket`,`object_key`,`offset_bytes`),
+  CONSTRAINT `journal_restore_ranges_ibfk_1` FOREIGN KEY (`job`, `source_bucket`, `object_key`) REFERENCES `journal_restore_items` (`job`, `source_bucket`, `object_key`) ON DELETE CASCADE,
+  CONSTRAINT `journal_restore_ranges_chk_1` CHECK ((`kind` in (_utf8mb4'raw',_utf8mb4'chunk',_utf8mb4'fragment')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_restore_scopes` (
+  `storage_id` binary(16) NOT NULL,
+  `job` binary(16) NOT NULL,
+  `protect_unknown` tinyint(1) NOT NULL DEFAULT '1',
+  PRIMARY KEY (`storage_id`,`job`),
+  KEY `job` (`job`),
+  CONSTRAINT `journal_restore_scopes_ibfk_1` FOREIGN KEY (`job`) REFERENCES `journal_recoveries` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_buckets` (
+  `snapshot_id` binary(16) NOT NULL,
+  `bucket_id` binary(16) NOT NULL,
+  `bucket_name` varchar(255) COLLATE utf8mb4_bin NOT NULL,
+  `generation` bigint NOT NULL,
+  `watermark` bigint NOT NULL,
+  `included` tinyint(1) NOT NULL,
+  `mode_revision` bigint NOT NULL,
+  PRIMARY KEY (`snapshot_id`,`bucket_id`),
+  CONSTRAINT `journal_snapshot_buckets_ibfk_1` FOREIGN KEY (`snapshot_id`) REFERENCES `journal_snapshots` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_current` (
+  `storage_id` binary(16) NOT NULL,
+  `bucket_id` binary(16) NOT NULL,
+  `object_key` varbinary(1024) NOT NULL,
+  `generation` bigint NOT NULL,
+  `seq` bigint NOT NULL,
+  `deleted` tinyint(1) NOT NULL,
+  PRIMARY KEY (`storage_id`,`bucket_id`,`object_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_gc` (
+  `storage_id` binary(16) NOT NULL,
+  `object_id` binary(16) NOT NULL,
+  `page_no` bigint NOT NULL,
+  `kind` varchar(32) COLLATE utf8mb4_bin NOT NULL,
+  `file_path` varchar(512) COLLATE utf8mb4_bin NOT NULL,
+  `etag` varchar(255) COLLATE utf8mb4_bin NOT NULL,
+  `remote_version` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `byte_count` bigint NOT NULL,
+  `reclaim_at` datetime(6) NOT NULL,
+  PRIMARY KEY (`storage_id`,`object_id`,`kind`,`page_no`),
+  KEY `journal_snapshot_gc_due` (`storage_id`,`reclaim_at`),
+  CONSTRAINT `journal_snapshot_gc_chk_1` CHECK ((`kind` in (_utf8mb4'segment',_utf8mb4'page',_utf8mb4'manifest',_utf8mb4'checkpoint')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_holds` (
+  `bucket_id` binary(16) NOT NULL,
+  `seq` bigint NOT NULL,
+  `storage_id` binary(16) NOT NULL,
+  `unit` varchar(32) COLLATE utf8mb4_bin NOT NULL,
+  `address` binary(16) NOT NULL,
+  `block_key` binary(16) DEFAULT NULL,
+  PRIMARY KEY (`bucket_id`,`seq`,`storage_id`,`unit`,`address`),
+  KEY `journal_snapshot_hold_address` (`address`,`unit`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_inputs` (
+  `bucket_id` binary(16) NOT NULL,
+  `seq` bigint NOT NULL,
+  `page` int NOT NULL,
+  `encrypted` longblob NOT NULL,
+  PRIMARY KEY (`bucket_id`,`seq`,`page`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_members` (
+  `owner` binary(16) NOT NULL,
+  `family` bigint NOT NULL,
+  `bucket_id` binary(16) NOT NULL,
+  `generation` bigint NOT NULL,
+  `seq` bigint NOT NULL,
+  `object_key` varbinary(1024) NOT NULL,
+  `deleted` tinyint(1) NOT NULL,
+  `encoded_bytes` bigint NOT NULL,
+  PRIMARY KEY (`owner`,`family`,`bucket_id`,`seq`),
+  KEY `journal_snapshot_member_key` (`bucket_id`,`object_key`,`seq`),
+  CONSTRAINT `journal_snapshot_members_ibfk_1` FOREIGN KEY (`owner`, `family`) REFERENCES `journal_snapshot_pages` (`owner`, `page_no`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_pages` (
+  `owner` binary(16) NOT NULL,
+  `page_no` bigint NOT NULL,
+  `family` bigint NOT NULL,
+  `bucket_id` binary(16) NOT NULL,
+  `description` json NOT NULL,
+  `encrypted` longblob,
+  `byte_count` bigint NOT NULL,
+  `etag` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `remote_version` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `gc_state` varchar(32) COLLATE utf8mb4_bin NOT NULL DEFAULT 'live',
+  PRIMARY KEY (`owner`,`page_no`),
+  KEY `journal_snapshot_family` (`owner`,`family`),
+  CONSTRAINT `journal_snapshot_pages_ibfk_1` FOREIGN KEY (`owner`) REFERENCES `journal_snapshots` (`id`),
+  CONSTRAINT `journal_snapshot_pages_chk_1` CHECK ((`gc_state` in (_utf8mb4'live',_utf8mb4'pending',_utf8mb4'gone')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_refs` (
+  `snapshot_id` binary(16) NOT NULL,
+  `position_no` bigint NOT NULL,
+  `owner` binary(16) NOT NULL,
+  `page_no` bigint NOT NULL,
+  PRIMARY KEY (`snapshot_id`,`position_no`),
+  UNIQUE KEY `snapshot_id` (`snapshot_id`,`owner`,`page_no`),
+  KEY `journal_snapshot_ref_owner` (`owner`,`page_no`),
+  CONSTRAINT `journal_snapshot_refs_ibfk_1` FOREIGN KEY (`owner`, `page_no`) REFERENCES `journal_snapshot_pages` (`owner`, `page_no`),
+  CONSTRAINT `journal_snapshot_refs_ibfk_2` FOREIGN KEY (`snapshot_id`) REFERENCES `journal_snapshots` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_usage` (
+  `storage_id` binary(16) NOT NULL,
+  `bucket_id` binary(16) NOT NULL,
+  `page_bytes` bigint NOT NULL,
+  `invalid_bytes` bigint NOT NULL,
+  PRIMARY KEY (`storage_id`,`bucket_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshot_work` (
+  `snapshot_id` binary(16) NOT NULL,
+  `bucket_id` binary(16) NOT NULL,
+  `object_key` varbinary(1024) NOT NULL,
+  `generation` bigint NOT NULL,
+  `seq` bigint NOT NULL,
+  `deleted` tinyint(1) NOT NULL,
+  `output_row` tinyint(1) NOT NULL DEFAULT '1',
+  PRIMARY KEY (`snapshot_id`,`bucket_id`,`object_key`),
+  CONSTRAINT `journal_snapshot_work_ibfk_1` FOREIGN KEY (`snapshot_id`) REFERENCES `journal_snapshots` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_snapshots` (
+  `encrypt_frames` tinyint(1) NOT NULL DEFAULT '0',
+  `id` binary(16) NOT NULL,
+  `storage_id` binary(16) NOT NULL,
+  `kind` varchar(32) COLLATE utf8mb4_bin NOT NULL,
+  `state` varchar(32) COLLATE utf8mb4_bin NOT NULL,
+  `parent` binary(16) DEFAULT NULL,
+  `revision` bigint NOT NULL DEFAULT '0',
+  `sequence_no` bigint NOT NULL DEFAULT '0',
+  `digest` binary(32) DEFAULT NULL,
+  `epoch` binary(16) DEFAULT NULL,
+  `page_limit` bigint NOT NULL DEFAULT '0',
+  `covered_bytes` bigint NOT NULL DEFAULT '0',
+  `manifest` longblob,
+  `root_index` longblob,
+  `manifest_etag` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `manifest_version` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `index_etag` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `checkpoint_etag` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `checkpoint_version` varchar(255) COLLATE utf8mb4_bin DEFAULT NULL,
+  `manifest_size` bigint NOT NULL DEFAULT '0',
+  `index_size` bigint NOT NULL DEFAULT '0',
+  `planned_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `confirmed_at` datetime(6) DEFAULT NULL,
+  `gc_after` datetime(6) DEFAULT NULL,
+  `lease_token` binary(16) DEFAULT NULL,
+  `lease_until` datetime(6) DEFAULT NULL,
+  `attempts` bigint NOT NULL DEFAULT '0',
+  `retry_after` datetime(6) DEFAULT NULL,
+  `error_detail` text COLLATE utf8mb4_bin,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `storage_id` (`storage_id`,`id`),
+  KEY `journal_snapshot_queue` (`storage_id`,`state`,`planned_at`),
+  CONSTRAINT `journal_snapshots_ibfk_1` FOREIGN KEY (`storage_id`) REFERENCES `journal_stores` (`storage_id`),
+  CONSTRAINT `journal_snapshots_chk_1` CHECK ((`kind` in (_utf8mb4'append',_utf8mb4'compact',_utf8mb4'new'))),
+  CONSTRAINT `journal_snapshots_chk_2` CHECK ((`state` in (_utf8mb4'queued',_utf8mb4'building',_utf8mb4'prepared',_utf8mb4'current',_utf8mb4'retained',_utf8mb4'failed',_utf8mb4'gone')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `journal_stores` (
+  `storage_id` binary(16) NOT NULL,
+  `policy` json NOT NULL,
+  `pending_policy` json DEFAULT NULL,
+  `revision` bigint NOT NULL DEFAULT '1',
+  `descriptor` json DEFAULT NULL,
+  `marker_installed` tinyint(1) NOT NULL DEFAULT '0',
+  `emitted_seq` bigint NOT NULL DEFAULT '0',
+  `seal_digest` binary(32) DEFAULT NULL,
+  `allocated_seq` bigint NOT NULL DEFAULT '0',
+  `allocated_digest` binary(32) DEFAULT NULL,
+  `open_file` binary(16) DEFAULT NULL,
+  `last_bucket` binary(16) DEFAULT NULL,
+  `lease_token` binary(16) DEFAULT NULL,
+  `lease_until` datetime(6) DEFAULT NULL,
+  `flush_requested` tinyint(1) NOT NULL DEFAULT '0',
+  `confirmed_at` datetime(6) DEFAULT NULL,
+  `last_error` varchar(1024) COLLATE utf8mb4_bin DEFAULT NULL,
+  `snapshot_id` binary(16) DEFAULT NULL,
+  `snapshot_revision` bigint NOT NULL DEFAULT '0',
+  `snapshot_log_bytes` bigint NOT NULL DEFAULT '0',
+  `snapshot_auto_due` tinyint(1) NOT NULL DEFAULT '0',
+  `snapshot_delete_bytes` bigint NOT NULL DEFAULT '0',
+  `snapshot_invalid_bytes` bigint NOT NULL DEFAULT '0',
+  `snapshot_token` binary(16) DEFAULT NULL,
+  `snapshot_lease_until` datetime(6) DEFAULT NULL,
+  `snapshot_gc_error` text COLLATE utf8mb4_bin,
+  PRIMARY KEY (`storage_id`),
+  CONSTRAINT `journal_stores_ibfk_1` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`),
+  CONSTRAINT `journal_stores_chk_1` CHECK ((`revision` > 0)),
+  CONSTRAINT `journal_stores_chk_2` CHECK ((`emitted_seq` >= 0)),
+  CONSTRAINT `journal_stores_chk_3` CHECK ((`allocated_seq` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE `key_replacements` (
   `id` binary(16) NOT NULL,
   `actor` varchar(160) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
@@ -434,6 +889,7 @@ CREATE TABLE `managed_keys` (
   `fingerprint` binary(32) NOT NULL,
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `revoked_at` datetime(6) DEFAULT NULL,
+  `recovery_read_only` tinyint(1) NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   UNIQUE KEY `name` (`name`),
   UNIQUE KEY `managed_keys_fingerprint` (`fingerprint`),
@@ -2129,6 +2585,8 @@ INSERT INTO `usage_summary` (`id`, `requested_at`, `as_of`, `data`) VALUES ('glo
 
 SET foreign_key_checks=@mokyu_schema_foreign_keys;
 
+CREATE SQL SECURITY DEFINER VIEW `journal_protected_addresses` AS select `journal_holds`.`address` AS `address`,`journal_holds`.`unit` AS `unit` from `journal_holds` union all select `journal_snapshot_holds`.`address` AS `address`,`journal_snapshot_holds`.`unit` AS `unit` from `journal_snapshot_holds` union all select `m`.`address` AS `address`,`m`.`unit` AS `unit` from (`journal_restore_materials` `m` join `journal_recoveries` `j` on((`j`.`id` = `m`.`job`))) where (`j`.`state` not in ('completed','cancelled'));
+
 CREATE SQL SECURITY DEFINER VIEW `user_bucket_access` AS select `m`.`user_id` AS `user_id`,`b`.`id` AS `bucket_id`,((case `m`.`role` when 'reader' then 67 when 'writer' then 95 when 'maintainer' then 127 else 0 end) & if((`m`.`scope` = 'all'),127,coalesce(`g`.`actions`,0))) AS `actions` from ((`project_members` `m` join `buckets` `b` on((`b`.`project_id` = `m`.`project_id`))) left join `member_bucket_grants` `g` on(((`g`.`user_id` = `m`.`user_id`) and (`g`.`bucket_id` = `b`.`id`))));
 
 CREATE SQL SECURITY DEFINER VIEW `user_external_access` AS select `m`.`user_id` AS `user_id`,`b`.`id` AS `bucket_id`,((case `m`.`role` when 'reader' then 3 when 'writer' then 31 when 'maintainer' then 31 else 0 end) & if((`m`.`scope` = 'all'),31,coalesce(`g`.`actions`,0))) AS `actions` from ((`project_members` `m` join `external_buckets` `b` on((`b`.`project_id` = `m`.`project_id`))) left join `member_external_grants` `g` on(((`g`.`user_id` = `m`.`user_id`) and (`g`.`bucket_id` = `b`.`id`))));
@@ -2253,6 +2711,84 @@ END;
 CREATE TRIGGER `encodings_owner_update` BEFORE UPDATE ON `chunk_encodings` FOR EACH ROW BEGIN
     IF NEW.owner_task IS NOT NULL AND NEW.owner_stream IS NOT NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='encoding owners are exclusive';
+    END IF;
+END;
+
+CREATE TRIGGER `journal_delete` AFTER DELETE ON `objects` FOR EACH ROW BEGIN
+    DECLARE mode_value SMALLINT DEFAULT 0;
+    IF OLD.stream_id IS NOT NULL THEN
+        SELECT journal_mode INTO mode_value FROM bucket_change_gates WHERE bucket_id=OLD.bucket_id LOCK IN SHARE MODE;
+        IF mode_value=2 THEN
+            UPDATE journal_buckets SET dirty=TRUE WHERE bucket_id=OLD.bucket_id AND NOT dirty;
+        ELSEIF mode_value=1 THEN
+            UPDATE journal_buckets SET last_seq=last_seq+1 WHERE bucket_id=OLD.bucket_id;
+            INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes)
+        SELECT (SELECT st.block_key_id IS NOT NULL FROM storages st WHERE st.id=j.storage_id),j.bucket_id,j.last_seq,j.generation,'delete',OLD.object_key,NULL,
+            NULL,NULL
+        FROM journal_buckets j
+        WHERE j.bucket_id=OLD.bucket_id;
+        END IF;
+    END IF;
+END;
+
+CREATE TRIGGER `journal_drop` BEFORE DELETE ON `buckets` FOR EACH ROW BEGIN
+    DECLARE mode_value SMALLINT DEFAULT 0;
+    SELECT journal_mode INTO mode_value FROM bucket_change_gates WHERE bucket_id=OLD.id FOR UPDATE;
+    IF mode_value>0 THEN
+        UPDATE journal_buckets SET last_seq=last_seq+1,scanning=FALSE,scan_after=NULL,scan_until=NULL WHERE bucket_id=OLD.id;
+        INSERT INTO journal_entries(encrypt_frames,bucket_id,generation,seq,operation)
+            SELECT (SELECT st.block_key_id IS NOT NULL FROM storages st WHERE st.id=journal_buckets.storage_id),bucket_id,generation,last_seq,'drop' FROM journal_buckets WHERE bucket_id=OLD.id;
+    END IF;
+END;
+
+CREATE TRIGGER `journal_insert` AFTER INSERT ON `objects` FOR EACH ROW BEGIN
+    DECLARE mode_value SMALLINT DEFAULT 0;
+    IF NEW.stream_id IS NOT NULL THEN
+        SELECT journal_mode INTO mode_value FROM bucket_change_gates WHERE bucket_id=NEW.bucket_id LOCK IN SHARE MODE;
+        IF mode_value=2 THEN
+            UPDATE journal_buckets SET dirty=TRUE WHERE bucket_id=NEW.bucket_id AND NOT dirty;
+        ELSEIF mode_value=1 THEN
+            UPDATE journal_buckets SET last_seq=last_seq+1 WHERE bucket_id=NEW.bucket_id;
+            INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes)
+        SELECT (SELECT st.block_key_id IS NOT NULL FROM storages st WHERE st.id=j.storage_id),j.bucket_id,j.last_seq,j.generation,'put',NEW.object_key,NEW.stream_id,
+            s.payload_revision,CASE WHEN s.id IS NOT NULL THEN JSON_OBJECT('size',s.size,'etag',s.etag,'metadata',JSON_EXTRACT(s.metadata,'$'),'checksums',JSON_EXTRACT(s.checksums,'$'),'payload',s.payload_type,'modified_us',TIMESTAMPDIFF(MICROSECOND,'1970-01-01',s.touched_at)) END
+        FROM journal_buckets j LEFT JOIN streams s ON s.id=NEW.stream_id
+        WHERE j.bucket_id=NEW.bucket_id;
+        END IF;
+    END IF;
+END;
+
+CREATE TRIGGER `journal_stream` AFTER UPDATE ON `streams` FOR EACH ROW BEGIN
+    DECLARE mode_value SMALLINT DEFAULT 0;
+    IF (OLD.payload_revision<>NEW.payload_revision OR NOT (OLD.metadata <=> NEW.metadata) OR NOT (OLD.checksums <=> NEW.checksums) OR OLD.etag<>NEW.etag OR OLD.size<>NEW.size) AND EXISTS (SELECT 1 FROM objects WHERE bucket_id=NEW.bucket_id AND object_key=NEW.object_key AND stream_id=NEW.id) THEN
+        SELECT journal_mode INTO mode_value FROM bucket_change_gates WHERE bucket_id=NEW.bucket_id LOCK IN SHARE MODE;
+        IF mode_value=2 THEN
+            UPDATE journal_buckets SET dirty=TRUE WHERE bucket_id=NEW.bucket_id AND NOT dirty;
+        ELSEIF mode_value=1 THEN
+            UPDATE journal_buckets SET last_seq=last_seq+1 WHERE bucket_id=NEW.bucket_id;
+            INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes)
+        SELECT (SELECT st.block_key_id IS NOT NULL FROM storages st WHERE st.id=j.storage_id),j.bucket_id,j.last_seq,j.generation,'put',NEW.object_key,NEW.id,
+            NEW.payload_revision,JSON_OBJECT('size',NEW.size,'etag',NEW.etag,'metadata',JSON_EXTRACT(NEW.metadata,'$'),'checksums',JSON_EXTRACT(NEW.checksums,'$'),'payload',NEW.payload_type,'modified_us',TIMESTAMPDIFF(MICROSECOND,'1970-01-01',NEW.touched_at))
+        FROM journal_buckets j
+        WHERE j.bucket_id=NEW.bucket_id;
+        END IF;
+    END IF;
+END;
+
+CREATE TRIGGER `journal_update` AFTER UPDATE ON `objects` FOR EACH ROW BEGIN
+    DECLARE mode_value SMALLINT DEFAULT 0;
+    IF NOT (OLD.stream_id <=> NEW.stream_id) THEN
+        SELECT journal_mode INTO mode_value FROM bucket_change_gates WHERE bucket_id=NEW.bucket_id LOCK IN SHARE MODE;
+        IF mode_value=2 THEN
+            UPDATE journal_buckets SET dirty=TRUE WHERE bucket_id=NEW.bucket_id AND NOT dirty;
+        ELSEIF mode_value=1 THEN
+            UPDATE journal_buckets SET last_seq=last_seq+1 WHERE bucket_id=NEW.bucket_id;
+            INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes)
+        SELECT (SELECT st.block_key_id IS NOT NULL FROM storages st WHERE st.id=j.storage_id),j.bucket_id,j.last_seq,j.generation,CASE WHEN NEW.stream_id IS NULL THEN 'delete' ELSE 'put' END,NEW.object_key,NEW.stream_id,
+            s.payload_revision,CASE WHEN s.id IS NOT NULL THEN JSON_OBJECT('size',s.size,'etag',s.etag,'metadata',JSON_EXTRACT(s.metadata,'$'),'checksums',JSON_EXTRACT(s.checksums,'$'),'payload',s.payload_type,'modified_us',TIMESTAMPDIFF(MICROSECOND,'1970-01-01',s.touched_at)) END
+        FROM journal_buckets j LEFT JOIN streams s ON s.id=NEW.stream_id
+        WHERE j.bucket_id=NEW.bucket_id;
+        END IF;
     END IF;
 END;
 

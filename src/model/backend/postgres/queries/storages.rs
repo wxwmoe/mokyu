@@ -2,6 +2,18 @@ use super::*;
 
 #[async_trait::async_trait]
 impl StorageRecordStore for Backend {
+    async fn journal_descriptor(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::storage::marker::Journal>> {
+        let value: Option<sqlx::types::Json<crate::storage::marker::Journal>> = sqlx::query_scalar(
+            "SELECT descriptor FROM journal_stores WHERE storage_id=$1 AND descriptor IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(value.map(|v| v.0))
+    }
     async fn list(&self) -> Result<Vec<StorageView>> {
         Ok(sqlx::query_as(VIEW_ORDERED).fetch_all(&self.pool).await?)
     }
@@ -310,7 +322,7 @@ pub(in super::super) fn save_storage_profile(
 }
 
 pub(in super::super) fn valid_storage_key(id: Uuid) -> Scalar<'static, bool> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_keys WHERE id=$1 AND purpose='block' AND revoked_at IS NULL)").bind(id)
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_keys WHERE id=$1 AND purpose='block' AND NOT recovery_read_only AND revoked_at IS NULL)").bind(id)
 }
 
 pub(in super::super) fn storage_mode_lock() -> Rows<'static, (Uuid, String)> {
@@ -377,7 +389,7 @@ pub(in super::super) fn current_storage_key<'q>(
     id: Option<Uuid>,
     name: &'q str,
 ) -> Scalar<'q, Uuid> {
-    sqlx::query_scalar("SELECT id FROM managed_keys WHERE ((($1::uuid IS NOT NULL AND id=$1) OR name=$2) AND purpose='block' AND revoked_at IS NULL)").bind(id).bind(name)
+    sqlx::query_scalar("SELECT id FROM managed_keys WHERE ((($1::uuid IS NOT NULL AND id=$1) OR name=$2) AND purpose='block' AND NOT recovery_read_only AND revoked_at IS NULL)").bind(id).bind(name)
 }
 
 pub(in super::super) fn update_storage_key(id: Uuid, key: Option<Uuid>) -> Statement<'static> {

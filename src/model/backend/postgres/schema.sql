@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261105213227.
+-- Generated from the complete postgres migration chain through 20261107134057.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -183,6 +183,67 @@ BEGIN
     UPDATE api_tokens SET authorization_revision=authorization_revision+1 WHERE id=COALESCE(NEW.token_id,OLD.token_id);
     RETURN NULL;
 END $$;
+
+CREATE FUNCTION public.journal_bucket_drop() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (SELECT journal_mode FROM bucket_change_gates WHERE bucket_id=OLD.id FOR UPDATE)>0 THEN
+        UPDATE journal_buckets SET last_seq=last_seq+1,scanning=FALSE,scan_after=NULL,scan_until=NULL WHERE bucket_id=OLD.id;
+        INSERT INTO journal_entries(encrypt_frames,bucket_id,generation,seq,operation)
+            SELECT (SELECT st.block_key_id IS NOT NULL FROM storages st WHERE st.id=journal_buckets.storage_id),bucket_id,generation,last_seq,'drop' FROM journal_buckets WHERE bucket_id=OLD.id;
+    END IF;
+    RETURN OLD;
+END
+$$;
+
+CREATE FUNCTION public.journal_capture(p_bucket uuid, p_key text, p_stream uuid) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    mode smallint;
+    n bigint;
+    gen bigint;
+BEGIN
+    SELECT journal_mode INTO mode FROM bucket_change_gates WHERE bucket_id=p_bucket FOR SHARE;
+    IF mode=2 THEN
+        UPDATE journal_buckets SET dirty=TRUE WHERE bucket_id=p_bucket AND NOT dirty;
+    ELSIF mode=1 THEN
+        UPDATE journal_buckets SET last_seq=last_seq+1 WHERE bucket_id=p_bucket
+            RETURNING last_seq,generation INTO STRICT n,gen;
+        INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes)
+        SELECT (SELECT s.block_key_id IS NOT NULL FROM journal_buckets b JOIN storages s ON s.id=b.storage_id WHERE b.bucket_id=p_bucket),p_bucket,n,gen,CASE WHEN p_stream IS NULL THEN 'delete' ELSE 'put' END,p_key,p_stream,
+            s.payload_revision,CASE WHEN p_stream IS NOT NULL THEN jsonb_build_object('size',s.size,'etag',s.etag,'metadata',s.metadata,'checksums',s.checksums,'payload',s.payload_type,'modified_us',(extract(epoch FROM s.touched_at)*1000000)::bigint) END
+        FROM (SELECT 1) AS one LEFT JOIN streams s ON s.id=p_stream;
+    END IF;
+END
+$$;
+
+CREATE FUNCTION public.journal_object_change() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP='DELETE' THEN
+        PERFORM journal_capture(OLD.bucket_id,OLD.object_key,NULL);
+    ELSE
+        PERFORM journal_capture(NEW.bucket_id,NEW.object_key,NEW.stream_id);
+    END IF;
+    RETURN NULL;
+END
+$$;
+
+CREATE FUNCTION public.journal_stream_change() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF (OLD.payload_revision,OLD.metadata,OLD.checksums,OLD.etag,OLD.size)
+        IS DISTINCT FROM (NEW.payload_revision,NEW.metadata,NEW.checksums,NEW.etag,NEW.size)
+        AND EXISTS (SELECT 1 FROM objects WHERE bucket_id=NEW.bucket_id AND object_key=NEW.object_key AND stream_id=NEW.id) THEN
+        PERFORM journal_capture(NEW.bucket_id,NEW.object_key,NEW.id);
+    END IF;
+    RETURN NULL;
+END
+$$;
 
 CREATE FUNCTION public.mokyu_capture_change(bucket uuid, object_name text, version uuid) RETURNS void
     LANGUAGE plpgsql
@@ -816,6 +877,8 @@ CREATE TABLE public.bucket_change_gates (
     subscribers integer DEFAULT 0 NOT NULL,
     managed integer DEFAULT 0 NOT NULL,
     required_targets integer DEFAULT 0 NOT NULL,
+    journal_mode smallint DEFAULT 0 NOT NULL,
+    CONSTRAINT bucket_change_gates_journal_mode_check CHECK ((journal_mode = ANY (ARRAY[0, 1, 2]))),
     CONSTRAINT bucket_change_gates_managed_check CHECK ((managed >= 0)),
     CONSTRAINT bucket_change_gates_required_targets_check CHECK ((required_targets >= 0)),
     CONSTRAINT bucket_change_gates_subscribers_check CHECK ((subscribers >= 0))
@@ -1045,6 +1108,394 @@ CREATE TABLE public.integrity_packs (
     error_code text
 );
 
+CREATE TABLE public.journal_buckets (
+    bucket_id uuid NOT NULL,
+    storage_id uuid NOT NULL,
+    bucket_name text NOT NULL,
+    generation bigint DEFAULT 1 NOT NULL,
+    last_seq bigint DEFAULT 0 NOT NULL,
+    published_seq bigint DEFAULT 0 NOT NULL,
+    scanning boolean DEFAULT true NOT NULL,
+    scan_after text,
+    scan_until text,
+    dirty boolean DEFAULT false NOT NULL,
+    prepared_generation bigint DEFAULT 0 NOT NULL,
+    prepare_error text,
+    flush_seq bigint DEFAULT 0 NOT NULL,
+    confirmed_log_bytes bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT journal_buckets_check CHECK (((published_seq >= 0) AND (published_seq <= last_seq))),
+    CONSTRAINT journal_buckets_flush_seq_check CHECK ((flush_seq >= 0)),
+    CONSTRAINT journal_buckets_generation_check CHECK ((generation > 0)),
+    CONSTRAINT journal_buckets_last_seq_check CHECK ((last_seq >= 0)),
+    CONSTRAINT journal_buckets_prepared_generation_check CHECK ((prepared_generation >= 0))
+);
+
+CREATE TABLE public.journal_dictionary (
+    storage_id uuid NOT NULL,
+    epoch uuid NOT NULL,
+    identity_hash bytea NOT NULL,
+    content_hash bytea NOT NULL,
+    first_file uuid NOT NULL
+);
+
+CREATE TABLE public.journal_drafts (
+    bucket_id uuid NOT NULL,
+    seq bigint NOT NULL,
+    page integer NOT NULL,
+    end_offset bigint NOT NULL,
+    range_count bigint NOT NULL,
+    range_digest bytea NOT NULL,
+    source_revision bigint,
+    final_page boolean NOT NULL,
+    ready_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    assigned boolean DEFAULT false NOT NULL,
+    encrypted bytea NOT NULL
+);
+
+CREATE TABLE public.journal_entries (
+    encrypt_frames boolean DEFAULT false NOT NULL,
+    bucket_id uuid NOT NULL,
+    seq bigint NOT NULL,
+    generation bigint NOT NULL,
+    operation text NOT NULL,
+    object_key text,
+    stream_id uuid,
+    payload_revision bigint,
+    attributes jsonb,
+    recorded_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT journal_entries_generation_check CHECK ((generation > 0)),
+    CONSTRAINT journal_entries_operation_check CHECK ((operation = ANY (ARRAY['start'::text, 'ready'::text, 'put'::text, 'delete'::text, 'pause'::text, 'resume'::text, 'drop'::text]))),
+    CONSTRAINT journal_entries_seq_check CHECK ((seq > 0))
+);
+
+CREATE TABLE public.journal_file_entries (
+    file_id uuid NOT NULL,
+    bucket_id uuid NOT NULL,
+    seq bigint NOT NULL,
+    byte_offset bigint NOT NULL,
+    encoded_bytes bigint NOT NULL,
+    page integer NOT NULL,
+    final_page boolean NOT NULL,
+    part_number integer,
+    CONSTRAINT journal_file_entries_byte_offset_check CHECK ((byte_offset >= 0)),
+    CONSTRAINT journal_file_entries_encoded_bytes_check CHECK ((encoded_bytes > 0))
+);
+
+CREATE TABLE public.journal_file_frames (
+    file_id uuid NOT NULL,
+    byte_offset bigint NOT NULL,
+    encoded bytea NOT NULL
+);
+
+CREATE TABLE public.journal_files (
+    encrypt_frames boolean DEFAULT false NOT NULL,
+    id uuid NOT NULL,
+    storage_id uuid NOT NULL,
+    epoch uuid NOT NULL,
+    first_seq bigint NOT NULL,
+    last_seq bigint NOT NULL,
+    previous_digest bytea NOT NULL,
+    digest bytea NOT NULL,
+    byte_count bigint DEFAULT 0 NOT NULL,
+    oldest_at timestamp with time zone NOT NULL,
+    part_cut bigint DEFAULT 0 NOT NULL,
+    part_since_us bigint,
+    upload_opened_at timestamp with time zone,
+    mode text NOT NULL,
+    state text NOT NULL,
+    opened_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    upload_id text,
+    etag text,
+    object_version text,
+    confirmed_at timestamp with time zone,
+    CONSTRAINT journal_files_byte_count_check CHECK ((byte_count >= 0)),
+    CONSTRAINT journal_files_first_seq_check CHECK ((first_seq > 0)),
+    CONSTRAINT journal_files_mode_check CHECK ((mode = ANY (ARRAY['put'::text, 'multipart'::text]))),
+    CONSTRAINT journal_files_part_cut_check CHECK ((part_cut >= 0)),
+    CONSTRAINT journal_files_state_check CHECK ((state = ANY (ARRAY['open'::text, 'sealed'::text, 'published'::text, 'gc'::text, 'gone'::text])))
+);
+
+CREATE TABLE public.journal_holds (
+    bucket_id uuid NOT NULL,
+    seq bigint NOT NULL,
+    storage_id uuid NOT NULL,
+    unit text NOT NULL,
+    address uuid NOT NULL,
+    block_key uuid,
+    CONSTRAINT journal_holds_unit_check CHECK ((unit = ANY (ARRAY['chunk'::text, 'pack'::text, 'raw'::text, 'fragment'::text])))
+);
+
+CREATE TABLE public.journal_parts (
+    file_id uuid NOT NULL,
+    number integer NOT NULL,
+    byte_offset bigint NOT NULL,
+    byte_count bigint NOT NULL,
+    digest bytea NOT NULL,
+    etag text,
+    CONSTRAINT journal_parts_byte_count_check CHECK ((byte_count > 0)),
+    CONSTRAINT journal_parts_byte_offset_check CHECK ((byte_offset >= 0)),
+    CONSTRAINT journal_parts_number_check CHECK (((number >= 1) AND (number <= 10000)))
+);
+
+CREATE TABLE public.journal_recoveries (
+    id uuid NOT NULL,
+    state text NOT NULL,
+    source bytea NOT NULL,
+    selection jsonb,
+    progress jsonb NOT NULL,
+    error_detail text,
+    revision bigint DEFAULT 1 NOT NULL,
+    source_storage uuid NOT NULL,
+    target_storage uuid,
+    lease_token uuid,
+    lease_until timestamp with time zone,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    updated_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT journal_recoveries_revision_check CHECK ((revision > 0)),
+    CONSTRAINT journal_recoveries_state_check CHECK ((state = ANY (ARRAY['locked'::text, 'preview'::text, 'queued'::text, 'verifying'::text, 'importing'::text, 'claiming'::text, 'completed'::text, 'failed'::text, 'cancelled'::text])))
+);
+
+CREATE TABLE public.journal_restore_materials (
+    job uuid NOT NULL,
+    identity_hash bytea NOT NULL,
+    unit text NOT NULL,
+    address uuid NOT NULL,
+    native_id uuid NOT NULL,
+    content_hash bytea NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_holds (
+    bucket_id uuid NOT NULL,
+    seq bigint NOT NULL,
+    storage_id uuid NOT NULL,
+    unit text NOT NULL,
+    address uuid NOT NULL,
+    block_key uuid
+);
+
+CREATE VIEW public.journal_protected_addresses AS
+ SELECT journal_holds.address,
+    journal_holds.unit
+   FROM public.journal_holds
+UNION ALL
+ SELECT journal_snapshot_holds.address,
+    journal_snapshot_holds.unit
+   FROM public.journal_snapshot_holds
+UNION ALL
+ SELECT m.address,
+    m.unit
+   FROM (public.journal_restore_materials m
+     JOIN public.journal_recoveries j ON ((j.id = m.job)))
+  WHERE (j.state <> ALL (ARRAY['completed'::text, 'cancelled'::text]));
+
+CREATE TABLE public.journal_restore_buckets (
+    job uuid NOT NULL,
+    source_bucket uuid NOT NULL,
+    target_bucket uuid NOT NULL,
+    target_name text NOT NULL,
+    generation bigint NOT NULL,
+    watermark bigint NOT NULL,
+    state text NOT NULL,
+    next_key text,
+    restored_objects bigint DEFAULT 0 NOT NULL,
+    restored_bytes bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT journal_restore_buckets_state_check CHECK ((state = ANY (ARRAY['planned'::text, 'building'::text, 'published'::text])))
+);
+
+CREATE TABLE public.journal_restore_items (
+    job uuid NOT NULL,
+    source_bucket uuid NOT NULL,
+    object_key text NOT NULL,
+    size bigint NOT NULL,
+    etag text NOT NULL,
+    metadata jsonb NOT NULL,
+    checksums jsonb NOT NULL,
+    payload text NOT NULL,
+    modified_us bigint NOT NULL,
+    content_type text NOT NULL,
+    category text NOT NULL
+);
+
+CREATE TABLE public.journal_restore_orphans (
+    job uuid NOT NULL,
+    address uuid NOT NULL,
+    file_path text NOT NULL,
+    byte_count bigint NOT NULL,
+    CONSTRAINT journal_restore_orphans_byte_count_check CHECK ((byte_count >= 0))
+);
+
+CREATE TABLE public.journal_restore_ranges (
+    job uuid NOT NULL,
+    source_bucket uuid NOT NULL,
+    object_key text NOT NULL COLLATE pg_catalog."C",
+    offset_bytes bigint NOT NULL,
+    length bigint NOT NULL,
+    source_offset bigint NOT NULL,
+    kind text NOT NULL,
+    native_id uuid NOT NULL,
+    CONSTRAINT journal_restore_ranges_kind_check CHECK ((kind = ANY (ARRAY['raw'::text, 'chunk'::text, 'fragment'::text])))
+);
+
+CREATE TABLE public.journal_restore_scopes (
+    storage_id uuid NOT NULL,
+    job uuid NOT NULL,
+    protect_unknown boolean DEFAULT true NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_buckets (
+    snapshot_id uuid NOT NULL,
+    bucket_id uuid NOT NULL,
+    bucket_name text NOT NULL,
+    generation bigint NOT NULL,
+    watermark bigint NOT NULL,
+    included boolean NOT NULL,
+    mode_revision bigint NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_current (
+    storage_id uuid NOT NULL,
+    bucket_id uuid NOT NULL,
+    object_key text NOT NULL COLLATE pg_catalog."C",
+    generation bigint NOT NULL,
+    seq bigint NOT NULL,
+    deleted boolean NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_gc (
+    storage_id uuid NOT NULL,
+    object_id uuid NOT NULL,
+    page_no bigint NOT NULL,
+    kind text NOT NULL,
+    file_path text NOT NULL,
+    etag text NOT NULL,
+    remote_version text,
+    byte_count bigint NOT NULL,
+    reclaim_at timestamp with time zone NOT NULL,
+    CONSTRAINT journal_snapshot_gc_kind_check CHECK ((kind = ANY (ARRAY['segment'::text, 'page'::text, 'manifest'::text, 'checkpoint'::text])))
+);
+
+CREATE TABLE public.journal_snapshot_inputs (
+    bucket_id uuid NOT NULL,
+    seq bigint NOT NULL,
+    page integer NOT NULL,
+    encrypted bytea NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_members (
+    owner uuid NOT NULL,
+    family bigint NOT NULL,
+    bucket_id uuid NOT NULL,
+    generation bigint NOT NULL,
+    seq bigint NOT NULL,
+    object_key text NOT NULL COLLATE pg_catalog."C",
+    deleted boolean NOT NULL,
+    encoded_bytes bigint NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_pages (
+    owner uuid NOT NULL,
+    page_no bigint NOT NULL,
+    family bigint NOT NULL,
+    bucket_id uuid NOT NULL,
+    description jsonb NOT NULL,
+    encrypted bytea,
+    byte_count bigint NOT NULL,
+    etag text,
+    remote_version text,
+    gc_state text DEFAULT 'live'::text NOT NULL,
+    CONSTRAINT journal_snapshot_pages_gc_state_check CHECK ((gc_state = ANY (ARRAY['live'::text, 'pending'::text, 'gone'::text])))
+);
+
+CREATE TABLE public.journal_snapshot_refs (
+    snapshot_id uuid NOT NULL,
+    position_no bigint NOT NULL,
+    owner uuid NOT NULL,
+    page_no bigint NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_usage (
+    storage_id uuid NOT NULL,
+    bucket_id uuid NOT NULL,
+    page_bytes bigint NOT NULL,
+    invalid_bytes bigint NOT NULL
+);
+
+CREATE TABLE public.journal_snapshot_work (
+    snapshot_id uuid NOT NULL,
+    bucket_id uuid NOT NULL,
+    object_key text NOT NULL COLLATE pg_catalog."C",
+    generation bigint NOT NULL,
+    seq bigint NOT NULL,
+    deleted boolean NOT NULL,
+    output_row boolean DEFAULT true NOT NULL
+);
+
+CREATE TABLE public.journal_snapshots (
+    encrypt_frames boolean DEFAULT false NOT NULL,
+    id uuid NOT NULL,
+    storage_id uuid NOT NULL,
+    kind text NOT NULL,
+    state text NOT NULL,
+    parent uuid,
+    revision bigint DEFAULT 0 NOT NULL,
+    sequence_no bigint DEFAULT 0 NOT NULL,
+    digest bytea,
+    epoch uuid,
+    page_limit bigint DEFAULT 0 NOT NULL,
+    covered_bytes bigint DEFAULT 0 NOT NULL,
+    manifest bytea,
+    root_index bytea,
+    manifest_etag text,
+    manifest_version text,
+    index_etag text,
+    checkpoint_etag text,
+    checkpoint_version text,
+    manifest_size bigint DEFAULT 0 NOT NULL,
+    index_size bigint DEFAULT 0 NOT NULL,
+    planned_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    confirmed_at timestamp with time zone,
+    gc_after timestamp with time zone,
+    lease_token uuid,
+    lease_until timestamp with time zone,
+    attempts bigint DEFAULT 0 NOT NULL,
+    retry_after timestamp with time zone,
+    error_detail text,
+    CONSTRAINT journal_snapshots_kind_check CHECK ((kind = ANY (ARRAY['append'::text, 'compact'::text, 'new'::text]))),
+    CONSTRAINT journal_snapshots_state_check CHECK ((state = ANY (ARRAY['queued'::text, 'building'::text, 'prepared'::text, 'current'::text, 'retained'::text, 'failed'::text, 'gone'::text])))
+);
+
+CREATE TABLE public.journal_stores (
+    storage_id uuid NOT NULL,
+    policy jsonb NOT NULL,
+    pending_policy jsonb,
+    revision bigint DEFAULT 1 NOT NULL,
+    descriptor jsonb,
+    marker_installed boolean DEFAULT false NOT NULL,
+    emitted_seq bigint DEFAULT 0 NOT NULL,
+    seal_digest bytea,
+    allocated_seq bigint DEFAULT 0 NOT NULL,
+    allocated_digest bytea,
+    open_file uuid,
+    last_bucket uuid,
+    lease_token uuid,
+    lease_until timestamp with time zone,
+    flush_requested boolean DEFAULT false NOT NULL,
+    confirmed_at timestamp with time zone,
+    last_error text,
+    snapshot_id uuid,
+    snapshot_revision bigint DEFAULT 0 NOT NULL,
+    snapshot_log_bytes bigint DEFAULT 0 NOT NULL,
+    snapshot_auto_due boolean DEFAULT false NOT NULL,
+    snapshot_delete_bytes bigint DEFAULT 0 NOT NULL,
+    snapshot_invalid_bytes bigint DEFAULT 0 NOT NULL,
+    snapshot_token uuid,
+    snapshot_lease_until timestamp with time zone,
+    snapshot_gc_error text,
+    CONSTRAINT journal_stores_allocated_seq_check CHECK ((allocated_seq >= 0)),
+    CONSTRAINT journal_stores_emitted_seq_check CHECK ((emitted_seq >= 0)),
+    CONSTRAINT journal_stores_revision_check CHECK ((revision > 0))
+);
+
 CREATE TABLE public.key_fingerprints (
     key_id text NOT NULL,
     algorithm text NOT NULL,
@@ -1089,6 +1540,7 @@ CREATE TABLE public.managed_keys (
     fingerprint bytea NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     revoked_at timestamp with time zone,
+    recovery_read_only boolean DEFAULT false NOT NULL,
     CONSTRAINT managed_keys_algorithm_check CHECK ((key_algorithm = ANY (ARRAY['raw'::text, 'aes-256-gcm'::text, 'chacha20-poly1305'::text]))),
     CONSTRAINT managed_keys_fingerprint_check CHECK ((octet_length(fingerprint) = 32)),
     CONSTRAINT managed_keys_name_check CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 128))),
@@ -2676,6 +3128,102 @@ ALTER TABLE ONLY public.integrity_issues
 ALTER TABLE ONLY public.integrity_packs
     ADD CONSTRAINT integrity_packs_pkey PRIMARY KEY (task_id, pack_id);
 
+ALTER TABLE ONLY public.journal_buckets
+    ADD CONSTRAINT journal_buckets_pkey PRIMARY KEY (bucket_id);
+
+ALTER TABLE ONLY public.journal_dictionary
+    ADD CONSTRAINT journal_dictionary_pkey PRIMARY KEY (storage_id, epoch, identity_hash);
+
+ALTER TABLE ONLY public.journal_drafts
+    ADD CONSTRAINT journal_drafts_pkey PRIMARY KEY (bucket_id, seq, page);
+
+ALTER TABLE ONLY public.journal_entries
+    ADD CONSTRAINT journal_entries_pkey PRIMARY KEY (bucket_id, seq);
+
+ALTER TABLE ONLY public.journal_file_entries
+    ADD CONSTRAINT journal_file_entries_pkey PRIMARY KEY (file_id, bucket_id, seq, page, byte_offset);
+
+ALTER TABLE ONLY public.journal_file_frames
+    ADD CONSTRAINT journal_file_frames_pkey PRIMARY KEY (file_id, byte_offset);
+
+ALTER TABLE ONLY public.journal_files
+    ADD CONSTRAINT journal_files_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.journal_files
+    ADD CONSTRAINT journal_files_storage_id_epoch_first_seq_key UNIQUE (storage_id, epoch, first_seq);
+
+ALTER TABLE ONLY public.journal_holds
+    ADD CONSTRAINT journal_holds_pkey PRIMARY KEY (bucket_id, seq, storage_id, unit, address);
+
+ALTER TABLE ONLY public.journal_parts
+    ADD CONSTRAINT journal_parts_pkey PRIMARY KEY (file_id, number);
+
+ALTER TABLE ONLY public.journal_recoveries
+    ADD CONSTRAINT journal_recoveries_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.journal_restore_buckets
+    ADD CONSTRAINT journal_restore_buckets_pkey PRIMARY KEY (job, source_bucket);
+
+ALTER TABLE ONLY public.journal_restore_buckets
+    ADD CONSTRAINT journal_restore_buckets_target_bucket_key UNIQUE (target_bucket);
+
+ALTER TABLE ONLY public.journal_restore_items
+    ADD CONSTRAINT journal_restore_items_pkey PRIMARY KEY (job, source_bucket, object_key);
+
+ALTER TABLE ONLY public.journal_restore_materials
+    ADD CONSTRAINT journal_restore_materials_pkey PRIMARY KEY (job, identity_hash);
+
+ALTER TABLE ONLY public.journal_restore_orphans
+    ADD CONSTRAINT journal_restore_orphans_pkey PRIMARY KEY (job, address);
+
+ALTER TABLE ONLY public.journal_restore_ranges
+    ADD CONSTRAINT journal_restore_ranges_pkey PRIMARY KEY (job, source_bucket, object_key, offset_bytes);
+
+ALTER TABLE ONLY public.journal_restore_scopes
+    ADD CONSTRAINT journal_restore_scopes_pkey PRIMARY KEY (storage_id, job);
+
+ALTER TABLE ONLY public.journal_snapshot_buckets
+    ADD CONSTRAINT journal_snapshot_buckets_pkey PRIMARY KEY (snapshot_id, bucket_id);
+
+ALTER TABLE ONLY public.journal_snapshot_current
+    ADD CONSTRAINT journal_snapshot_current_pkey PRIMARY KEY (storage_id, bucket_id, object_key);
+
+ALTER TABLE ONLY public.journal_snapshot_gc
+    ADD CONSTRAINT journal_snapshot_gc_pkey PRIMARY KEY (storage_id, object_id, kind, page_no);
+
+ALTER TABLE ONLY public.journal_snapshot_holds
+    ADD CONSTRAINT journal_snapshot_holds_pkey PRIMARY KEY (bucket_id, seq, storage_id, unit, address);
+
+ALTER TABLE ONLY public.journal_snapshot_inputs
+    ADD CONSTRAINT journal_snapshot_inputs_pkey PRIMARY KEY (bucket_id, seq, page);
+
+ALTER TABLE ONLY public.journal_snapshot_members
+    ADD CONSTRAINT journal_snapshot_members_pkey PRIMARY KEY (owner, family, bucket_id, seq);
+
+ALTER TABLE ONLY public.journal_snapshot_pages
+    ADD CONSTRAINT journal_snapshot_pages_pkey PRIMARY KEY (owner, page_no);
+
+ALTER TABLE ONLY public.journal_snapshot_refs
+    ADD CONSTRAINT journal_snapshot_refs_pkey PRIMARY KEY (snapshot_id, position_no);
+
+ALTER TABLE ONLY public.journal_snapshot_refs
+    ADD CONSTRAINT journal_snapshot_refs_snapshot_id_owner_page_no_key UNIQUE (snapshot_id, owner, page_no);
+
+ALTER TABLE ONLY public.journal_snapshot_usage
+    ADD CONSTRAINT journal_snapshot_usage_pkey PRIMARY KEY (storage_id, bucket_id);
+
+ALTER TABLE ONLY public.journal_snapshot_work
+    ADD CONSTRAINT journal_snapshot_work_pkey PRIMARY KEY (snapshot_id, bucket_id, object_key);
+
+ALTER TABLE ONLY public.journal_snapshots
+    ADD CONSTRAINT journal_snapshots_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.journal_snapshots
+    ADD CONSTRAINT journal_snapshots_storage_id_id_key UNIQUE (storage_id, id);
+
+ALTER TABLE ONLY public.journal_stores
+    ADD CONSTRAINT journal_stores_pkey PRIMARY KEY (storage_id);
+
 ALTER TABLE ONLY public.key_fingerprints
     ADD CONSTRAINT key_fingerprints_pkey PRIMARY KEY (key_id);
 
@@ -3142,6 +3690,44 @@ CREATE INDEX fragments_owner ON public.fragments USING btree (owner_stream) WHER
 
 CREATE INDEX integrity_issues_page ON public.integrity_issues USING btree (task_id, id);
 
+CREATE INDEX journal_buckets_scan ON public.journal_buckets USING btree (scanning, bucket_id);
+
+CREATE INDEX journal_buckets_storage ON public.journal_buckets USING btree (storage_id, bucket_id);
+
+CREATE INDEX journal_complete_draft ON public.journal_drafts USING btree (bucket_id, seq, final_page);
+
+CREATE INDEX journal_draft_queue ON public.journal_drafts USING btree (assigned, bucket_id, seq, page);
+
+CREATE INDEX journal_entries_stream ON public.journal_entries USING btree (stream_id);
+
+CREATE INDEX journal_file_entry ON public.journal_file_entries USING btree (bucket_id, seq);
+
+CREATE INDEX journal_files_state ON public.journal_files USING btree (storage_id, state, first_seq);
+
+CREATE INDEX journal_held_address ON public.journal_holds USING btree (storage_id, unit, address);
+
+CREATE INDEX journal_held_identity ON public.journal_holds USING btree (address, unit);
+
+CREATE INDEX journal_held_key ON public.journal_holds USING btree (block_key);
+
+CREATE INDEX journal_recoveries_source ON public.journal_recoveries USING btree (source_storage, state);
+
+CREATE INDEX journal_recoveries_work ON public.journal_recoveries USING btree (state, created_at);
+
+CREATE INDEX journal_restore_addresses ON public.journal_restore_materials USING btree (address);
+
+CREATE INDEX journal_snapshot_family ON public.journal_snapshot_pages USING btree (owner, family);
+
+CREATE INDEX journal_snapshot_gc_due ON public.journal_snapshot_gc USING btree (storage_id, reclaim_at);
+
+CREATE INDEX journal_snapshot_hold_address ON public.journal_snapshot_holds USING btree (address, unit);
+
+CREATE INDEX journal_snapshot_member_key ON public.journal_snapshot_members USING btree (bucket_id, object_key, seq);
+
+CREATE INDEX journal_snapshot_queue ON public.journal_snapshots USING btree (storage_id, state, planned_at);
+
+CREATE INDEX journal_snapshot_ref_owner ON public.journal_snapshot_refs USING btree (owner, page_no);
+
 CREATE INDEX key_replacements_expiry ON public.key_replacements USING btree (expires_at);
 
 CREATE INDEX maintenance_previews_expiry ON public.maintenance_previews USING btree (expires_at);
@@ -3440,6 +4026,16 @@ CREATE TRIGGER external_token_authorization AFTER INSERT OR DELETE OR UPDATE ON 
 
 CREATE TRIGGER grant_authorization AFTER INSERT OR DELETE OR UPDATE ON public.member_bucket_grants FOR EACH ROW EXECUTE FUNCTION public.invalidate_member_authorization();
 
+CREATE TRIGGER journal_delete AFTER DELETE ON public.objects FOR EACH ROW WHEN ((old.stream_id IS NOT NULL)) EXECUTE FUNCTION public.journal_object_change();
+
+CREATE TRIGGER journal_drop BEFORE DELETE ON public.buckets FOR EACH ROW EXECUTE FUNCTION public.journal_bucket_drop();
+
+CREATE TRIGGER journal_insert AFTER INSERT ON public.objects FOR EACH ROW WHEN ((new.stream_id IS NOT NULL)) EXECUTE FUNCTION public.journal_object_change();
+
+CREATE TRIGGER journal_stream AFTER UPDATE OF payload_revision, metadata, checksums, etag, size ON public.streams FOR EACH ROW EXECUTE FUNCTION public.journal_stream_change();
+
+CREATE TRIGGER journal_update AFTER UPDATE ON public.objects FOR EACH ROW WHEN ((old.stream_id IS DISTINCT FROM new.stream_id)) EXECUTE FUNCTION public.journal_object_change();
+
 CREATE TRIGGER member_authorization AFTER INSERT OR DELETE OR UPDATE ON public.project_members FOR EACH ROW EXECUTE FUNCTION public.invalidate_member_authorization();
 
 CREATE TRIGGER objects_capture AFTER INSERT OR DELETE OR UPDATE OF stream_id ON public.objects FOR EACH ROW EXECUTE FUNCTION public.mokyu_capture_object();
@@ -3614,6 +4210,87 @@ ALTER TABLE ONLY public.integrity_packs
 
 ALTER TABLE ONLY public.integrity_packs
     ADD CONSTRAINT integrity_packs_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.tasks(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.journal_buckets
+    ADD CONSTRAINT journal_buckets_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id);
+
+ALTER TABLE ONLY public.journal_dictionary
+    ADD CONSTRAINT journal_dictionary_first_file_fkey FOREIGN KEY (first_file) REFERENCES public.journal_files(id);
+
+ALTER TABLE ONLY public.journal_drafts
+    ADD CONSTRAINT journal_drafts_bucket_id_seq_fkey FOREIGN KEY (bucket_id, seq) REFERENCES public.journal_entries(bucket_id, seq);
+
+ALTER TABLE ONLY public.journal_entries
+    ADD CONSTRAINT journal_entries_bucket_id_fkey FOREIGN KEY (bucket_id) REFERENCES public.journal_buckets(bucket_id);
+
+ALTER TABLE ONLY public.journal_entries
+    ADD CONSTRAINT journal_entries_stream_id_fkey FOREIGN KEY (stream_id) REFERENCES public.streams(id);
+
+ALTER TABLE ONLY public.journal_file_entries
+    ADD CONSTRAINT journal_file_entries_bucket_id_seq_fkey FOREIGN KEY (bucket_id, seq) REFERENCES public.journal_entries(bucket_id, seq);
+
+ALTER TABLE ONLY public.journal_file_entries
+    ADD CONSTRAINT journal_file_entries_file_id_fkey FOREIGN KEY (file_id) REFERENCES public.journal_files(id);
+
+ALTER TABLE ONLY public.journal_file_frames
+    ADD CONSTRAINT journal_file_frames_file_id_fkey FOREIGN KEY (file_id) REFERENCES public.journal_files(id);
+
+ALTER TABLE ONLY public.journal_files
+    ADD CONSTRAINT journal_files_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.journal_stores(storage_id);
+
+ALTER TABLE ONLY public.journal_holds
+    ADD CONSTRAINT journal_holds_block_key_fkey FOREIGN KEY (block_key) REFERENCES public.managed_keys(id);
+
+ALTER TABLE ONLY public.journal_holds
+    ADD CONSTRAINT journal_holds_bucket_id_seq_fkey FOREIGN KEY (bucket_id, seq) REFERENCES public.journal_entries(bucket_id, seq);
+
+ALTER TABLE ONLY public.journal_holds
+    ADD CONSTRAINT journal_holds_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id);
+
+ALTER TABLE ONLY public.journal_parts
+    ADD CONSTRAINT journal_parts_file_id_fkey FOREIGN KEY (file_id) REFERENCES public.journal_files(id);
+
+ALTER TABLE ONLY public.journal_restore_buckets
+    ADD CONSTRAINT journal_restore_buckets_job_fkey FOREIGN KEY (job) REFERENCES public.journal_recoveries(id);
+
+ALTER TABLE ONLY public.journal_restore_items
+    ADD CONSTRAINT journal_restore_items_job_source_bucket_fkey FOREIGN KEY (job, source_bucket) REFERENCES public.journal_restore_buckets(job, source_bucket);
+
+ALTER TABLE ONLY public.journal_restore_materials
+    ADD CONSTRAINT journal_restore_materials_job_fkey FOREIGN KEY (job) REFERENCES public.journal_recoveries(id);
+
+ALTER TABLE ONLY public.journal_restore_orphans
+    ADD CONSTRAINT journal_restore_orphans_job_fkey FOREIGN KEY (job) REFERENCES public.journal_recoveries(id);
+
+ALTER TABLE ONLY public.journal_restore_ranges
+    ADD CONSTRAINT journal_restore_ranges_job_source_bucket_object_key_fkey FOREIGN KEY (job, source_bucket, object_key) REFERENCES public.journal_restore_items(job, source_bucket, object_key) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.journal_restore_scopes
+    ADD CONSTRAINT journal_restore_scopes_job_fkey FOREIGN KEY (job) REFERENCES public.journal_recoveries(id);
+
+ALTER TABLE ONLY public.journal_snapshot_buckets
+    ADD CONSTRAINT journal_snapshot_buckets_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES public.journal_snapshots(id);
+
+ALTER TABLE ONLY public.journal_snapshot_members
+    ADD CONSTRAINT journal_snapshot_members_owner_family_fkey FOREIGN KEY (owner, family) REFERENCES public.journal_snapshot_pages(owner, page_no);
+
+ALTER TABLE ONLY public.journal_snapshot_pages
+    ADD CONSTRAINT journal_snapshot_pages_owner_fkey FOREIGN KEY (owner) REFERENCES public.journal_snapshots(id);
+
+ALTER TABLE ONLY public.journal_snapshot_refs
+    ADD CONSTRAINT journal_snapshot_refs_owner_page_no_fkey FOREIGN KEY (owner, page_no) REFERENCES public.journal_snapshot_pages(owner, page_no);
+
+ALTER TABLE ONLY public.journal_snapshot_refs
+    ADD CONSTRAINT journal_snapshot_refs_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES public.journal_snapshots(id);
+
+ALTER TABLE ONLY public.journal_snapshot_work
+    ADD CONSTRAINT journal_snapshot_work_snapshot_id_fkey FOREIGN KEY (snapshot_id) REFERENCES public.journal_snapshots(id);
+
+ALTER TABLE ONLY public.journal_snapshots
+    ADD CONSTRAINT journal_snapshots_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.journal_stores(storage_id);
+
+ALTER TABLE ONLY public.journal_stores
+    ADD CONSTRAINT journal_stores_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id);
 
 ALTER TABLE ONLY public.maintenance_previews
     ADD CONSTRAINT maintenance_previews_actor_id_fkey FOREIGN KEY (actor_id) REFERENCES public.web_users(id) ON DELETE CASCADE;

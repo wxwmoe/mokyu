@@ -189,6 +189,7 @@ impl Active {
     }
 }
 pub struct App {
+    pub(crate) journal: Arc<dyn crate::model::journal::JournalStore>,
     pub(crate) node_writes: Arc<dyn crate::model::cluster::NodeWrites>,
     pub(crate) node_reads: Arc<dyn crate::model::cluster::NodeReads>,
     pub(crate) node_requests: Arc<dyn crate::model::cluster::NodeRequests>,
@@ -269,6 +270,7 @@ pub struct App {
     pub wake_gc: Arc<tokio::sync::Notify>,
     pub wake_tasks: Arc<tokio::sync::Notify>,
     pub(crate) wake_maintenance: tokio::sync::Notify,
+    pub(crate) wake_local_journal: tokio::sync::Notify,
     pub(crate) notifications: Arc<crate::cluster::notifications::Hub>,
     pub(crate) raw_upload_worker: tokio::sync::Mutex<()>,
     pub(crate) pending_reads: readiness::Reads,
@@ -310,6 +312,7 @@ impl App {
         lock: std::fs::File,
     ) -> Result<(Arc<Self>, Box<dyn crate::model::runtime::Owner>)> {
         let (stores, owner) = crate::model::connect(&config, &mut secrets, &budget, role).await?;
+        crate::storage::journal::remote::resume_markers(&stores, &secrets).await?;
         let defaults = crate::model::runtime_defaults(&config);
         stores.runtime_settings.ensure(&defaults).await?;
         let runtime_defaults = defaults
@@ -452,6 +455,7 @@ impl App {
             upload_cache: stores.upload_cache,
             multipart: stores.multipart,
             buckets: stores.buckets,
+            journal: stores.journal,
             credentials: stores.credentials,
             administration: stores.administration,
             task_execution: stores.task_execution,
@@ -486,6 +490,7 @@ impl App {
             wake_gc: Arc::new(tokio::sync::Notify::new()),
             wake_tasks: Arc::new(tokio::sync::Notify::new()),
             wake_maintenance: tokio::sync::Notify::new(),
+            wake_local_journal: tokio::sync::Notify::new(),
             notifications: Arc::default(),
             stop_connections: tokio::sync::watch::channel(false).0,
             raw_upload_worker: tokio::sync::Mutex::new(()),

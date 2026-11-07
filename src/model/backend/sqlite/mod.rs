@@ -3,6 +3,12 @@ mod connection;
 mod embedded_native;
 #[path = "../../shared/image.rs"]
 mod image_transactions;
+#[path = "../../shared/journal.rs"]
+mod journal;
+#[path = "../../shared/journal_restore.rs"]
+mod journal_restore;
+#[path = "../../shared/journal_snapshots.rs"]
+mod journal_snapshots;
 mod migration;
 #[path = "../../shared/node/native_parts.rs"]
 mod native_parts;

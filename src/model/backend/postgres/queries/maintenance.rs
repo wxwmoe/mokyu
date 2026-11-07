@@ -44,7 +44,7 @@ pub(in super::super) fn complete_running_task(id: Execution) -> Statement<'stati
 }
 
 pub(in super::super) fn physical_indexed(location: Uuid) -> Scalar<'static, bool> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chunk_encodings u WHERE u.encoding_id=$1 AND NOT EXISTS(SELECT 1 FROM tier_locations h WHERE h.unit=0 AND h.physical_id=u.encoding_id)) OR EXISTS(SELECT 1 FROM packs u WHERE u.id=$1 AND NOT EXISTS(SELECT 1 FROM tier_locations h WHERE h.unit=1 AND h.physical_id=u.id)) OR EXISTS(SELECT 1 FROM tier_locations WHERE address=$1) OR EXISTS(SELECT 1 FROM tier_moves WHERE source_address=$1) OR EXISTS(SELECT 1 FROM tier_moves WHERE target_address=$1)").bind(location)
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.address=$1) OR EXISTS(SELECT 1 FROM chunk_encodings u WHERE u.encoding_id=$1 AND NOT EXISTS(SELECT 1 FROM tier_locations h WHERE h.unit=0 AND h.physical_id=u.encoding_id)) OR EXISTS(SELECT 1 FROM packs u WHERE u.id=$1 AND NOT EXISTS(SELECT 1 FROM tier_locations h WHERE h.unit=1 AND h.physical_id=u.id)) OR EXISTS(SELECT 1 FROM tier_locations WHERE address=$1) OR EXISTS(SELECT 1 FROM tier_moves WHERE source_address=$1) OR EXISTS(SELECT 1 FROM tier_moves WHERE target_address=$1)").bind(location)
 }
 
 pub(in super::super) fn task_progress<'q>(
@@ -146,7 +146,7 @@ fn stale_stream_filter(query: &mut QueryBuilder<Postgres>, retention: Option<f64
     if !single {
         query.push(" AND NOT EXISTS(SELECT 1 FROM stream_leases l WHERE l.stream_id=s.id AND l.expires_at>now())");
     }
-    query.push(" AND NOT EXISTS(SELECT 1 FROM objects WHERE stream_id=s.id) AND NOT EXISTS(SELECT 1 FROM parts WHERE stream_id=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_changes p WHERE p.source_version=s.id) AND NOT EXISTS(SELECT 1 FROM replica_publications rp WHERE rp.source_pin=s.id AND rp.phase='preparing') AND NOT EXISTS(SELECT 1 FROM replica_targets rt WHERE rt.candidate=s.id AND rt.phase IN ('preparing','prepared')) AND NOT EXISTS(SELECT 1 FROM transfer_items p WHERE p.source_pin=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_items p WHERE p.candidate=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_imports i WHERE i.part_stream=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_sources p WHERE p.candidate=s.id) AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=s.owner_task_id AND s.state='writing' AND t.state IN ('queued','running','paused') AND COALESCE(t.detail->'node_migration'->>'candidate',t.detail->'node_conversion'->>'candidate')=s.id::text) AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=s.owner_task_id AND t.state='running' AND t.lease_token=s.owner_lease_token AND ((t.lease_node_id IS NULL AND t.lease_expires_at IS NULL) OR t.lease_expires_at>now()))");
+    query.push(" AND NOT EXISTS(SELECT 1 FROM objects WHERE stream_id=s.id) AND NOT EXISTS(SELECT 1 FROM parts WHERE stream_id=s.id) AND NOT EXISTS(SELECT 1 FROM journal_entries j WHERE j.stream_id=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_changes p WHERE p.source_version=s.id) AND NOT EXISTS(SELECT 1 FROM replica_publications rp WHERE rp.source_pin=s.id AND rp.phase='preparing') AND NOT EXISTS(SELECT 1 FROM replica_targets rt WHERE rt.candidate=s.id AND rt.phase IN ('preparing','prepared')) AND NOT EXISTS(SELECT 1 FROM transfer_items p WHERE p.source_pin=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_items p WHERE p.candidate=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_imports i WHERE i.part_stream=s.id) AND NOT EXISTS(SELECT 1 FROM transfer_sources p WHERE p.candidate=s.id) AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=s.owner_task_id AND s.state='writing' AND t.state IN ('queued','running','paused') AND COALESCE(t.detail->'node_migration'->>'candidate',t.detail->'node_conversion'->>'candidate')=s.id::text) AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.id=s.owner_task_id AND t.state='running' AND t.lease_token=s.owner_lease_token AND ((t.lease_node_id IS NULL AND t.lease_expires_at IS NULL) OR t.lease_expires_at>now()))");
 }
 
 pub(in super::super) fn stale_streams(
@@ -224,7 +224,7 @@ pub(in super::super) fn lock_cleanup_fragment(
         Option<Uuid>,
     ),
 > {
-    sqlx::query_as("SELECT id,sealed,owner_stream,staging_storage_id,staging_object_key,file_id FROM fragments f WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM node_read_sources n JOIN node_read_windows w ON w.id=n.window_id JOIN stream_leases l ON l.id=w.read_id WHERE n.kind='fragment' AND n.location_id=f.id AND l.expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM extents WHERE fragment_id=f.id) FOR UPDATE SKIP LOCKED").bind(id)
+    sqlx::query_as("SELECT id,sealed,owner_stream,staging_storage_id,staging_object_key,file_id FROM fragments f WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM node_read_sources n JOIN node_read_windows w ON w.id=n.window_id JOIN stream_leases l ON l.id=w.read_id WHERE n.kind='fragment' AND n.location_id=f.id AND l.expires_at>clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.unit='fragment' AND h.address=f.id) AND NOT EXISTS(SELECT 1 FROM extents WHERE fragment_id=f.id) FOR UPDATE SKIP LOCKED").bind(id)
 }
 
 pub(in super::super) fn remove_fragment_row(id: Id) -> Statement<'static> {
@@ -376,7 +376,7 @@ fn physical_table(packed: bool) -> (&'static str, &'static str, &'static str) {
 
 fn node_read_source_guard(kind: &str, location: &str) -> String {
     format!(
-        "NOT EXISTS(SELECT 1 FROM node_read_sources n JOIN node_read_windows w ON w.id=n.window_id JOIN stream_leases l ON l.id=w.read_id WHERE n.kind='{kind}' AND n.location_id={location} AND l.expires_at>clock_timestamp())"
+        "NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.unit='{kind}' AND h.address={location}) AND NOT EXISTS(SELECT 1 FROM node_read_sources n JOIN node_read_windows w ON w.id=n.window_id JOIN stream_leases l ON l.id=w.read_id WHERE n.kind='{kind}' AND n.location_id={location} AND l.expires_at>clock_timestamp())"
     )
 }
 

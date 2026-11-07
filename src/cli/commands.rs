@@ -171,6 +171,13 @@ pub enum Integrity {
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Buckets {
     List,
+    Journal {
+        name: String,
+        #[arg(long, requires = "revision")]
+        enabled: Option<bool>,
+        #[arg(long, requires = "enabled")]
+        revision: Option<i64>,
+    },
     Tiering {
         name: String,
         #[command(subcommand)]
@@ -273,6 +280,15 @@ pub enum Tasks {
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Storages {
     List,
+    Recovery {
+        #[command(subcommand)]
+        command: Recoveries,
+    },
+    Journal {
+        name: String,
+        #[command(subcommand)]
+        command: Journals,
+    },
     Create {
         name: String,
         #[arg(value_parser = ["local", "s3"])]
@@ -370,6 +386,51 @@ pub enum Storages {
         #[arg(long = "age", default_value = "48h")]
         older_than: String,
     },
+}
+#[derive(Subcommand, Serialize, Deserialize)]
+pub enum Recoveries {
+    Probe {
+        file: PathBuf,
+        #[arg(long, conflicts_with = "key_stdin")]
+        unlock: bool,
+        #[arg(long)]
+        key_stdin: bool,
+        #[arg(skip)]
+        document: Option<Value>,
+        #[arg(skip)]
+        deployment_key: Option<String>,
+    },
+    Start {
+        id: Uuid,
+        file: PathBuf,
+        #[arg(skip)]
+        document: Option<Value>,
+    },
+    Show {
+        id: Uuid,
+    },
+    Cancel {
+        id: Uuid,
+        revision: String,
+    },
+    Retry {
+        id: Uuid,
+        revision: String,
+    },
+}
+#[derive(Subcommand, Serialize, Deserialize)]
+pub enum Journals {
+    Show,
+    Snapshots {
+        #[arg(value_parser=["append","compact","new"])]
+        action: Option<String>,
+    },
+    Set {
+        file: PathBuf,
+        #[arg(skip)]
+        document: Option<Value>,
+    },
+    Flush,
 }
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum StorageKey {
@@ -633,7 +694,7 @@ impl Command {
             Self::Init { .. }
             | Self::Status { .. }
             | Self::Audit { .. }
-            | Self::Bucket(Buckets::List)
+            | Self::Bucket(Buckets::List | Buckets::Journal { enabled: None, .. })
             | Self::Bucket(Buckets::Tiering {
                 command:
                     Tiering::Show | Tiering::Preview { .. } | Tiering::Units(_) | Tiering::Usage(_),
@@ -652,7 +713,17 @@ impl Command {
             | Self::Integrity(Integrity::Issues { .. } | Integrity::Quarantines { .. })
             | Self::Pack(Packs::Status)
             | Self::Cache(Cache::Status)
-            | Self::Storages(Storages::List | Storages::Show { .. })
+            | Self::Storages(
+                Storages::List
+                | Storages::Show { .. }
+                | Storages::Recovery {
+                    command: Recoveries::Show { .. },
+                }
+                | Storages::Journal {
+                    command: Journals::Show | Journals::Snapshots { action: None },
+                    ..
+                },
+            )
             | Self::Storages(Storages::Profile {
                 command:
                     StorageProfiles::Show { .. }

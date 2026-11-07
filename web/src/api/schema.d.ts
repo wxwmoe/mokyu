@@ -1696,6 +1696,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/storage-recoveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["storage_recovery_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-recoveries/probe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_recovery_probe"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-recoveries/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["storage_recovery_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-recoveries/{id}/action": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_recovery_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-recoveries/{id}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_recovery_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/storage/packs": {
         parameters: {
             query?: never;
@@ -1792,6 +1872,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/storages/{name}/journal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["metadata_journal_status"];
+        put: operations["metadata_journal_update"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storages/{name}/journal/flush": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["metadata_journal_flush"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/storages/{name}/key": {
         parameters: {
             query?: never;
@@ -1866,6 +1978,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["storage_rewrite"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storages/{name}/snapshots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["metadata_snapshots_status"];
+        put?: never;
+        post: operations["metadata_snapshot_create"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2241,6 +2369,16 @@ export interface components {
             uploads_paused: boolean;
             writing_streams: string;
         };
+        BucketJournal: {
+            baseline_ready: boolean;
+            captured_sequence: string;
+            dirty: boolean;
+            error?: string | null;
+            generation: string;
+            pending_records: string;
+            published_sequence: string;
+            scanning: boolean;
+        };
         BucketPreview: {
             bucket: components["schemas"]["BucketImpact"];
             confirmation: string;
@@ -2253,6 +2391,8 @@ export interface components {
         BucketSettings: {
             bucket: components["schemas"]["BucketView"];
             domains: string[];
+            metadata_journal?: components["schemas"]["BucketJournal"] | null;
+            metadata_journal_enabled?: boolean | null;
         };
         BucketStorage: {
             /** Format: uuid */
@@ -2872,6 +3012,7 @@ export interface components {
             name: string;
             nonce_capacity?: components["schemas"]["NonceCapacity"] | null;
             purpose: string;
+            recovery_read_only: boolean;
             /** Format: date-time */
             revoked_at?: string | null;
         };
@@ -2909,6 +3050,129 @@ export interface components {
             grants?: components["schemas"]["BucketGrant"][];
             role: string;
             scope: string;
+        };
+        MetadataJournalPolicy: {
+            /** @default put */
+            mode: components["schemas"]["MetadataJournalWriteMode"];
+            /**
+             * Format: int32
+             * @default 3600
+             */
+            multipart_max_open_seconds: number | null;
+            /**
+             * Format: int32
+             * @default 600
+             */
+            part_max_wait_seconds: number | null;
+            /**
+             * Format: int32
+             * @default 5242880
+             */
+            part_target_bytes: number;
+            /**
+             * Format: int32
+             * @default 600
+             */
+            put_max_wait_seconds: number | null;
+            /**
+             * Format: int32
+             * @default 131072
+             */
+            put_target_bytes: number;
+            /**
+             * Format: int32
+             * @default 33554432
+             */
+            segment_bytes: number;
+            /**
+             * Format: int32
+             * @default 33554432
+             */
+            snapshot_page_bytes: number;
+            /**
+             * Format: int64
+             * @default 33554432
+             */
+            snapshot_trigger_bytes: number;
+        };
+        MetadataJournalStatus: {
+            /** Format: date-time */
+            confirmed_at?: string | null;
+            emitted_sequence: string;
+            error?: string | null;
+            /** Format: uuid */
+            open_file?: string | null;
+            pending_policy: boolean;
+            policy: components["schemas"]["MetadataJournalPolicy"];
+            revision: string;
+        };
+        MetadataJournalUpdate: {
+            policy: components["schemas"]["MetadataJournalPolicy"];
+            revision: string;
+        };
+        /** @enum {string} */
+        MetadataJournalWriteMode: "put" | "multipart";
+        MetadataRecovery: {
+            error?: string | null;
+            /** Format: uuid */
+            id: string;
+            progress: components["schemas"]["MetadataRecoveryProgress"];
+            revision: string;
+            state: string;
+        };
+        MetadataRecoveryBucket: {
+            generation: string;
+            /** Format: uuid */
+            id: string;
+            logical_bytes: string;
+            name: string;
+            objects: string;
+            sequence: string;
+            stopped: boolean;
+        };
+        MetadataRecoveryProgress: {
+            buckets: components["schemas"]["MetadataRecoveryBucket"][];
+            /** Format: int64 */
+            candidate_files: number;
+            conflicts: string[];
+            /** Format: int32 */
+            pending_uploads?: number | null;
+            recovered_buckets: string[];
+            /** Format: int32 */
+            required_keys: number;
+        };
+        MetadataRecoverySelection: {
+            buckets: {
+                [key: string]: string;
+            };
+            complete_journal_upload?: boolean;
+            /** Format: uuid */
+            destination?: string | null;
+            exclusive_takeover?: boolean;
+            /** Format: uuid */
+            project: string;
+        };
+        /** @enum {string} */
+        MetadataSnapshotAction: "append" | "compact" | "new";
+        MetadataSnapshotRequest: {
+            action: components["schemas"]["MetadataSnapshotAction"];
+        };
+        MetadataSnapshotStatus: {
+            /** Format: uuid */
+            current?: string | null;
+            delete_log_bytes: string;
+            error?: string | null;
+            gc_bytes: string;
+            invalid_bytes: string;
+            operation?: string | null;
+            pages: string;
+            pending_log_bytes: string;
+            revision: string;
+            snapshot_deletions: string;
+            source_entries: string;
+            /** Format: uuid */
+            task?: string | null;
+            task_state?: string | null;
         };
         /** @enum {string} */
         Mode: "metadata" | "head" | "full";
@@ -3621,6 +3885,7 @@ export interface components {
             domains?: string[] | null;
             error_document: string;
             index_document: string;
+            metadata_journal_enabled?: boolean | null;
             public_base_url: string;
             revision: string;
             uploads_paused: boolean;
@@ -3801,6 +4066,24 @@ export interface components {
             write_durability?: string | null;
             write_flush_interval?: string;
             write_processing?: string;
+        };
+        StorageRecoveryAction: {
+            action: string;
+            revision: string;
+        };
+        StorageRecoveryProbe: {
+            deployment_key?: string | null;
+            storage: components["schemas"]["StorageInput"];
+        };
+        StorageRecoveryProbeResult: {
+            recovery?: components["schemas"]["MetadataRecovery"] | null;
+            state: string;
+            /** Format: uuid */
+            storage?: string | null;
+        };
+        StorageRecoveryStart: {
+            revision: string;
+            selection: components["schemas"]["MetadataRecoverySelection"];
         };
         StorageUnpackInput: {
             action: string;
@@ -7363,6 +7646,119 @@ export interface operations {
             };
         };
     };
+    storage_recovery_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataRecovery"][];
+                };
+            };
+        };
+    };
+    storage_recovery_probe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageRecoveryProbe"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageRecoveryProbeResult"];
+                };
+            };
+        };
+    };
+    storage_recovery_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataRecovery"];
+                };
+            };
+        };
+    };
+    storage_recovery_action: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageRecoveryAction"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataRecovery"];
+                };
+            };
+        };
+    };
+    storage_recovery_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageRecoveryStart"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataRecovery"];
+                };
+            };
+        };
+    };
     storage_packs: {
         parameters: {
             query?: {
@@ -7551,6 +7947,73 @@ export interface operations {
             };
         };
     };
+    metadata_journal_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataJournalStatus"];
+                };
+            };
+        };
+    };
+    metadata_journal_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MetadataJournalUpdate"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataJournalStatus"];
+                };
+            };
+        };
+    };
+    metadata_journal_flush: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataJournalStatus"];
+                };
+            };
+        };
+    };
     storage_key: {
         parameters: {
             query?: never;
@@ -7729,6 +8192,52 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    metadata_snapshots_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataSnapshotStatus"];
+                };
+            };
+        };
+    };
+    metadata_snapshot_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MetadataSnapshotRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetadataSnapshotStatus"];
                 };
             };
         };

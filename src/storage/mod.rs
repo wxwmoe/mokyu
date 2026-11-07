@@ -10,9 +10,11 @@ pub(crate) mod diagnostics;
 pub(crate) mod external;
 pub(crate) mod external_test;
 pub(crate) mod file_cache;
+pub(crate) mod journal;
 pub(crate) mod local;
 pub(crate) mod local_memory;
 pub(crate) mod location;
+pub(crate) mod marker;
 mod memory;
 pub(crate) mod model;
 mod multipart;
@@ -177,34 +179,12 @@ async fn build_store(
     defaults: (usize, usize, usize),
     permit_holder: Uuid,
 ) -> Result<StoreBackend> {
-    let crate::model::StorageRecord {
-        id,
-        store_type,
-        path,
-        endpoint,
-        bucket,
-        region,
-        prefix,
-        access,
-        secret,
-        identity_marker,
-        revision,
-    } = row;
-    let is_local = store_type == "local";
-    let record = StoreRecord {
-        id,
-        name: String::new(),
-        r#type: store_type,
-        path,
-        endpoint_url: endpoint,
-        remote_bucket_name: bucket,
-        region,
-        prefix: prefix.clone(),
-        access_key_encrypted: access,
-        secret_key_encrypted: secret,
-        identity_marker: identity_marker.clone(),
-        enabled: true,
-    };
+    let id = row.id;
+    let revision = row.revision;
+    let record = StoreRecord::from(row);
+    let prefix = record.prefix.clone();
+    let identity_marker = record.identity_marker.clone();
+    let is_local = record.r#type == "local";
     let target = VerifiedStore::build(&record, options, secrets)?;
     let raw_root = record.path.as_ref().map(|path| {
         PathBuf::from(path)
@@ -619,7 +599,11 @@ impl Storage {
             .cloned()
             .with_context(|| format!("store {storage_id} is not enabled"))
     }
-    fn local_space(&self, target: &StoreBackend, bytes: u64) -> Result<Option<local::Space>> {
+    pub(crate) fn local_space(
+        &self,
+        target: &StoreBackend,
+        bytes: u64,
+    ) -> Result<Option<local::Space>> {
         if !target.is_local {
             return Ok(None);
         }
@@ -1067,30 +1051,22 @@ impl Storage {
     async fn check_storage_inner(&self, target: &StoreBackend) -> Result<()> {
         // A restarting control must verify the marker while data nodes still hold read permits.
         let _permit = target.controls.acquire().await?;
-        let result = target
-            .backend
-            .get(&Path::from("meta.json"))
-            .await
+        let document = marker::Document::read(target.backend.as_ref())
+            .await?
             .context("storage mokyu.json is required; restore it before using this store")?;
-        ensure!(
-            result.meta.size <= 16 * 1024,
-            "storage meta.json exceeds limit"
-        );
-        let mut data = Vec::new();
-        let mut stream = result.into_stream();
-        while let Some(bytes) = stream.try_next().await? {
-            ensure!(
-                data.len() + bytes.len() <= 16 * 1024,
-                "storage meta.json exceeds limit"
-            );
-            data.extend_from_slice(&bytes);
+        if let Err(error) = marker::verify(&document.value, &target.identity_marker) {
+            // A registered journal may have won its marker CAS while this profile was still cached.
+            let Some(intent) = self
+                .record_store
+                .journal_descriptor(target.profile.storage_id)
+                .await?
+            else {
+                return Err(error);
+            };
+            let mut authorized = target.identity_marker.clone();
+            authorized["metadata_journal"] = serde_json::to_value(intent)?;
+            marker::verify(&document.value, &authorized)?;
         }
-        let actual: serde_json::Value =
-            serde_json::from_slice(&data).context("invalid storage meta.json")?;
-        ensure!(
-            actual == target.identity_marker,
-            "storage identity marker does not match this store"
-        );
         target.identity_ready.store(true, Ordering::Release);
         Ok(())
     }
@@ -2505,13 +2481,11 @@ impl Storage {
         }
         let name = match self.secrets.key_name(Some(id)) {
             Some(name) => name,
-            None => {
-                self.managed_keys
-                    .active_block(id)
-                    .await?
-                    .context("block key was not found")?
-                    .0
-            }
+            None => self
+                .managed_keys
+                .read_block_name(id)
+                .await?
+                .context("block key was not found")?,
         };
         self.managed_keys.ensure_loaded(&self.secrets, &name).await
     }
@@ -2749,7 +2723,7 @@ impl Storage {
         let target = self.store_backend(snapshot.scope.storage_id)?;
         ensure!(
             target.revision == snapshot.storage_revision
-                && target.identity_marker == snapshot.identity_marker,
+                && marker::verify(&target.identity_marker, &snapshot.identity_marker).is_ok(),
             crate::model::Error::OperationAborted
         );
         self.check_storage_inner(&target).await
@@ -2763,7 +2737,7 @@ impl Storage {
         ensure!(
             target.revision == snapshot.physical_revision()?
                 && (storage != snapshot.scope.storage_id
-                    || target.identity_marker == snapshot.identity_marker),
+                    || marker::verify(&target.identity_marker, &snapshot.identity_marker).is_ok()),
             crate::model::Error::OperationAborted
         );
         self.check_storage_inner(&target).await?;

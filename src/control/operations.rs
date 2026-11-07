@@ -267,6 +267,93 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                 Ok(value)
             };
             match command {
+                Storages::Recovery { command } => {
+                    use super::recovery;
+                    use crate::cli::Recoveries;
+                    Ok(match command {
+                        Recoveries::Probe {
+                            document,
+                            deployment_key,
+                            ..
+                        } => serde_json::to_value(
+                            recovery::probe(
+                                app,
+                                principal,
+                                recovery::Probe {
+                                    storage: serde_json::from_value(
+                                        document.context("missing storage connection")?,
+                                    )?,
+                                    deployment_key,
+                                },
+                            )
+                            .await?,
+                        )?,
+                        Recoveries::Show { id } => {
+                            serde_json::to_value(recovery::status(app, principal, id).await?)?
+                        }
+                        Recoveries::Start { id, document, .. } => serde_json::to_value(
+                            recovery::start(
+                                app,
+                                principal,
+                                id,
+                                serde_json::from_value(
+                                    document.context("missing recovery selection")?,
+                                )?,
+                            )
+                            .await?,
+                        )?,
+                        Recoveries::Cancel { id, revision } => serde_json::to_value(
+                            recovery::control(
+                                app,
+                                principal,
+                                id,
+                                recovery::Action {
+                                    revision,
+                                    action: "cancel".into(),
+                                },
+                            )
+                            .await?,
+                        )?,
+                        Recoveries::Retry { id, revision } => serde_json::to_value(
+                            recovery::control(
+                                app,
+                                principal,
+                                id,
+                                recovery::Action {
+                                    revision,
+                                    action: "retry".into(),
+                                },
+                            )
+                            .await?,
+                        )?,
+                    })
+                }
+                Storages::Journal { name, command } => {
+                    use crate::cli::Journals;
+                    Ok(serde_json::to_value(match command {
+                        Journals::Show => super::journal::inspect(app, principal, &name).await?,
+                        Journals::Set { document, .. } => {
+                            super::journal::configure(
+                                app,
+                                principal,
+                                &name,
+                                serde_json::from_value(
+                                    document.context("missing journal policy")?,
+                                )?,
+                            )
+                            .await?
+                        }
+                        Journals::Snapshots { action } => {
+                            let mode = action
+                                .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+                                .transpose()?;
+                            return Ok(serde_json::to_value(
+                                super::journal::snapshots(app, principal, &name, mode).await?,
+                            )?);
+                        }
+                        Journals::Flush => super::journal::force(app, principal, &name).await?,
+                    })?)
+                }
                 Storages::List => {
                     let rows = app.storage_records.list().await?;
                     Ok(json!(
@@ -408,27 +495,38 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                     } else {
                         None
                     };
-                    let row = super::storage::create_record(
-                        app,
-                        super::storage::StorageInput {
-                            profile: None,
-                            name,
-                            storage_type: r#type,
-                            path: path.map(|value| value.to_string_lossy().into_owned()),
-                            endpoint,
-                            bucket,
-                            region,
-                            prefix,
-                            block_key_id,
-                            initialize,
-                            access_key,
-                            secret_key,
-                            read_concurrency,
-                            upload_concurrency,
-                            control_concurrency,
-                        },
-                    )
-                    .await?;
+                    let input = super::storage::StorageInput {
+                        profile: None,
+                        name,
+                        storage_type: r#type,
+                        path: path.map(|value| value.to_string_lossy().into_owned()),
+                        endpoint,
+                        bucket,
+                        region,
+                        prefix,
+                        block_key_id,
+                        initialize,
+                        access_key,
+                        secret_key,
+                        read_concurrency,
+                        upload_concurrency,
+                        control_concurrency,
+                    };
+                    if input.storage_type == "s3" {
+                        let result = super::recovery::probe(
+                            app,
+                            principal,
+                            super::recovery::Probe {
+                                storage: input.clone(),
+                                deployment_key: None,
+                            },
+                        )
+                        .await?;
+                        if result.state != "empty" {
+                            return Ok(serde_json::to_value(result)?);
+                        }
+                    }
+                    let row = super::storage::create_record(app, input).await?;
                     Ok(serde_json::to_value(row)?)
                 }
                 Storages::Update {
@@ -790,6 +888,14 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
         Command::Bucket(Buckets::List) => {
             let buckets: Vec<Bucket> = app.buckets.all().await?;
             Ok(serde_json::to_value(buckets)?)
+        }
+        Command::Bucket(Buckets::Journal {
+            name,
+            enabled,
+            revision,
+        }) => {
+            let bucket = app.bucket(&name, true).await?.id;
+            super::buckets::journal_option(app, principal, bucket, enabled, revision).await
         }
         Command::Bucket(Buckets::Tiering { name, command }) => {
             let bucket = app.bucket(&name, true).await?.id;
