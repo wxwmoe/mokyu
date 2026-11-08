@@ -1,10 +1,59 @@
-use crate::content::{codec::Chunk, pack::Pack};
+use crate::content::{
+    codec::Chunk,
+    pack::{
+        Pack,
+        frame::{Encoding, Entry, Position},
+    },
+};
 use crate::model::Id;
 use anyhow::Result;
 use async_trait::async_trait;
 use uuid::Uuid;
 
 pub(crate) type StagedUpload = (Id, Option<Uuid>, Option<String>, i64, Uuid);
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct PackMemberRow {
+    chunk_id: Id,
+    uuid: Uuid,
+    hash: Vec<u8>,
+    raw_size: i32,
+    ordinal: i32,
+    offset_bytes: i64,
+    encoding_uuid: Uuid,
+    encoded_size: i32,
+    compressed: bool,
+    encryption_algorithm: String,
+    block_key_id: Option<Uuid>,
+    nonce: Option<Vec<u8>>,
+}
+
+impl PackMemberRow {
+    pub(crate) fn entry(self) -> Result<(Id, Entry)> {
+        let encoding = Encoding {
+            location_id: self.encoding_uuid,
+            stored_size: self.encoded_size,
+            compressed: self.compressed,
+            algorithm: self.encryption_algorithm,
+            block_key_id: self.block_key_id,
+            nonce: self.nonce,
+        };
+        encoding.validate(self.raw_size)?;
+        Ok((
+            self.chunk_id,
+            Entry {
+                uuid: self.uuid,
+                hash: self.hash.as_slice().try_into()?,
+                raw_size: self.raw_size,
+                position: Position {
+                    ordinal: self.ordinal.try_into()?,
+                    offset: self.offset_bytes.try_into()?,
+                    encoding,
+                },
+            },
+        ))
+    }
+}
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "source", content = "metadata", rename_all = "snake_case")]
@@ -64,9 +113,26 @@ impl PhysicalSource {
     pub(crate) fn block_key(&self) -> Option<Uuid> {
         match self {
             Self::Chunk(c) => c.block_key_id,
-            Self::Pack(p) => p.block_key_id,
+            Self::Pack(p) => p
+                .tier_index
+                .as_ref()
+                .and_then(|i| i.entries.first())
+                .and_then(|e| e.position.encoding.block_key_id),
             Self::Raw(_) => None,
         }
+    }
+
+    pub(crate) fn block_keys(&self) -> std::collections::BTreeSet<Uuid> {
+        if let Self::Pack(pack) = self
+            && let Some(tier) = &pack.tier_index
+        {
+            return tier
+                .entries
+                .iter()
+                .filter_map(|e| e.position.encoding.block_key_id)
+                .collect();
+        }
+        self.block_key().into_iter().collect()
     }
 
     pub(crate) fn relocate(&mut self, storage: Uuid, address: Uuid, local: bool) {
@@ -105,7 +171,7 @@ impl PhysicalSource {
                 (Self::Pack(a), Self::Pack(b)) => {
                     a.id == b.id
                         && a.raw_size == b.raw_size
-                        && a.digest == b.digest
+                        && a.home_digest() == b.home_digest()
                         && a.member_count == b.member_count
                 }
                 (Self::Raw(a), Self::Raw(b)) => {
@@ -274,6 +340,7 @@ pub(crate) trait PhysicalStore: Send + Sync {
     async fn pack_chunks(&self, pack: Id) -> Result<Vec<Chunk>>;
     async fn pack_contains(&self, pack: Id, chunk: Id) -> Result<bool>;
     async fn inspection(&self, task: Uuid, pack: Id) -> Result<Option<Option<String>>>;
+    async fn pack_index(&self, pack: Id, chunk: Option<Id>) -> Result<Vec<(Id, Entry)>>;
     async fn inspection_members(&self, pack: Id) -> Result<Vec<(Chunk, i64)>>;
     async fn record_inspection(&self, task: Uuid, pack: Id, code: Option<&str>) -> Result<()>;
 }

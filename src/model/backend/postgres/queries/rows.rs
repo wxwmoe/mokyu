@@ -108,6 +108,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for crate::content::pack::Pack
                 compressed: row.try_get("pack_compressed")?,
                 nonce: row.try_get("nonce")?,
                 digest: row.try_get("digest")?,
+                tier_index: None,
                 member_count: row.try_get("member_count")?,
                 state: row.try_get("state")?,
                 created_at: row.try_get("created_at")?,
@@ -342,6 +343,8 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for crate::model::chunk::ReadE
         use sqlx::Row;
         Ok(Self {
             demand_pack: sqlx::Row::try_get(row, "demand_pack")?,
+            pack_offset: sqlx::Row::try_get(row, "pack_offset")?,
+            pack_length: sqlx::Row::try_get(row, "pack_length")?,
             extent: sqlx::FromRow::from_row(row)?,
             chunk: sqlx::FromRow::from_row(row)?,
         })

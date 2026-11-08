@@ -55,6 +55,7 @@ pub(in super::super) async fn expire_access(
     retention: f64,
     batch: i64,
 ) -> Result<()> {
+    sqlx::query("DELETE FROM pack_read_shapes WHERE observed_hour<UNIX_TIMESTAMP()-? ORDER BY observed_hour LIMIT ?").bind(retention).bind(batch).execute(&mut *connection).await?;
     for sql in [
         super::super::queries::tier::EXPIRE,
         super::super::queries::tier::EXPIRE_TOTALS,
@@ -519,9 +520,6 @@ impl MaintenanceStore for Backend {
     async fn schedule(&self) -> Result<Vec<(String, bool, Option<f64>)>> {
         Ok(maintenance_schedule().fetch_all(&self.pool).await?)
     }
-    async fn reuse_due(&self) -> Result<bool> {
-        Ok(due_pack_reuse().fetch_one(&self.pool).await?)
-    }
     async fn scheduled(&self, policy: &str) -> Result<()> {
         scheduled_maintenance(policy).execute(&self.pool).await?;
         Ok(())
@@ -735,12 +733,6 @@ pub(in super::super) fn scheduled_maintenance(policy: &str) -> Statement<'_> {
 pub(in super::super) fn maintenance_schedule() -> Rows<'static, (String, bool, Option<f64>)> {
     sqlx::query_as(
         "SELECT c.policy,IF(c.policy='gc',m.gc_paused,c.paused),TIMESTAMPDIFF(MICROSECOND,c.last_scheduled_at,CURRENT_TIMESTAMP(6))/1000000e0 FROM maintenance_controls c CROSS JOIN mokyu_meta m",
-    )
-}
-
-pub(in super::super) fn due_pack_reuse() -> Scalar<'static, bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM pack_changes WHERE reason='reuse' AND next_check_at<=CURRENT_TIMESTAMP(6))",
     )
 }
 

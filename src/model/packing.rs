@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 pub(crate) struct PackOutput {
+    pub(crate) entries: Vec<(Id, crate::content::pack::frame::Entry)>,
     pub(crate) chunks: Vec<Id>,
     pub(crate) pack: Option<Pack>,
     pub(crate) independent: Option<Chunk>,
@@ -20,18 +21,119 @@ impl PackOutput {
             .as_ref()
             .and_then(|p| p.stored_size)
             .or_else(|| {
-                self.independent
-                    .as_ref()
-                    .and_then(|c| c.stored_size.map(i64::from))
+                self.independent.as_ref().and_then(|c| {
+                    c.stored_size.map(|size| {
+                        i64::from(size) + crate::content::codec::FILE_HEADER.len() as i64
+                    })
+                })
             })
             .unwrap_or(0)
     }
 }
 
+pub(crate) fn repack_decision(stream: Id, gain: i64, reason: &str, rows: &[Mapping]) -> Value {
+    let estimated: i64 = rows
+        .iter()
+        .map(|m| i64::from(m.chunk.stored_size.unwrap_or(m.chunk.raw_size)))
+        .sum();
+    serde_json::json!({"stream_id":stream,"reason":reason,"estimated_payload_bytes":estimated,"estimated_saved_gets":gain})
+}
+
 pub(crate) struct PackCandidate {
     pub(crate) row: Mapping,
     pub(crate) eligible: bool,
-    pub(crate) unit_count: i64,
+    pub(crate) shared: bool,
+}
+
+pub(crate) fn select_members(
+    rows: Vec<PackCandidate>,
+    repack: bool,
+    maximum: u64,
+) -> (Vec<Mapping>, i64) {
+    let mut selected = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut bytes = 0;
+    let mut cursor = -1;
+    for candidate in rows {
+        let row = candidate.row;
+        let end = row.offset_bytes + i64::from(row.chunk.raw_size);
+        if !candidate.eligible
+            || (!repack && (row.pack_id.is_some() || candidate.shared))
+            || !seen.insert(row.chunk.id)
+        {
+            cursor = end;
+            continue;
+        }
+        if bytes + row.chunk.raw_size as u64 > maximum
+            || selected.len() == crate::content::pack::MAX_MEMBERS
+        {
+            if selected.is_empty() {
+                cursor = end;
+                continue;
+            }
+            break;
+        }
+        bytes += row.chunk.raw_size as u64;
+        cursor = end;
+        selected.push(row);
+    }
+    (selected, cursor)
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ReadPlacement {
+    pub(crate) offset_bytes: i64,
+    pub(crate) length: i32,
+    pub(crate) chunk_id: Id,
+    pub(crate) pack_id: Option<Id>,
+    pub(crate) physical_offset: Option<i64>,
+    pub(crate) encoded_size: Option<i32>,
+}
+
+pub(crate) type ProposedRanges = std::collections::BTreeMap<Id, std::ops::Range<u64>>;
+
+pub(crate) fn proposed_ranges(
+    rows: &[ReadPlacement],
+    selected: &[Mapping],
+) -> Option<ProposedRanges> {
+    let lengths: std::collections::BTreeMap<_, _> = rows
+        .iter()
+        .filter_map(|r| Some((r.chunk_id, u64::try_from(r.encoded_size?).ok()?)))
+        .collect();
+    let mut offset = 8;
+    selected
+        .iter()
+        .map(|member| {
+            let length = *lengths.get(&member.chunk.id)?;
+            let range = offset..offset + length;
+            offset += length;
+            Some((member.chunk.id, range))
+        })
+        .collect()
+}
+
+pub(crate) fn read_savings(rows: &[ReadPlacement], proposed: &ProposedRanges) -> Option<i64> {
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    for row in rows {
+        let length = u64::try_from(row.encoded_size?).ok()?;
+        let place = if let Some(pack) = row.pack_id {
+            let pos = u64::try_from(row.physical_offset?).ok()?;
+            ((1, pack), pos..pos + length)
+        } else {
+            ((0, row.chunk_id), 0..length)
+        };
+        new.push(if let Some(range) = proposed.get(&row.chunk_id) {
+            ((2, Id::default()), range.clone())
+        } else {
+            place.clone()
+        });
+        old.push(place);
+    }
+    let mut delta = 0i64;
+    crate::storage::pack_ranges::runs(old, |_, _| delta += 1);
+    crate::storage::pack_ranges::runs(new, |_, _| delta -= 1);
+    Some(delta)
 }
 
 #[async_trait]
@@ -91,7 +193,7 @@ pub(crate) trait PackingStore: Send + Sync {
         old: &Pack,
         new: &Pack,
         current: &[Id],
-        members: &[Chunk],
+        members: &[(Id, crate::content::pack::frame::Entry)],
         first: Id,
     ) -> Result<()>;
     async fn complete_rewrite(&self, task: Uuid, token: Uuid, after: Id) -> Result<()>;
@@ -102,6 +204,7 @@ pub(crate) trait PackingStore: Send + Sync {
     async fn preparing_packs(&self) -> Result<bool>;
     async fn ready_encoding(&self, chunk: Id) -> Result<Option<(Id, Uuid, i32)>>;
     async fn prepare_encoding(&self, physical: &Chunk, task: Execution) -> Result<Id>;
+    async fn restore_encoding(&self, physical: &Chunk, task: Execution) -> Result<Id>;
     async fn encoding_metadata(&self, physical: &Chunk) -> Result<()>;
     async fn prepare_pack(
         &self,
@@ -144,6 +247,17 @@ pub(crate) trait PackingStore: Send + Sync {
         upper: DateTime<Utc>,
         storage: Option<Uuid>,
     ) -> Result<Option<Id>>;
+    async fn reclaim_estimate(&self, pack: Id, groups: &[Vec<Mapping>]) -> Result<i64>;
+    async fn note_repack_decision(&self, task: Execution, detail: Value) -> Result<()>;
+    async fn repack_benefit(&self, stream: Id, rows: &[Mapping]) -> Result<i64>;
+    async fn next_repack_stream(
+        &self,
+        task: Uuid,
+        after: Id,
+        offset: i64,
+        upper: DateTime<Utc>,
+        storage: Uuid,
+    ) -> Result<Option<Id>>;
     async fn advance_pack_task(
         &self,
         task: Execution,
@@ -184,7 +298,12 @@ pub(crate) trait PackingStore: Send + Sync {
 
     async fn start_pack(&self, policy: &str, automatic: bool, node: Option<Uuid>) -> Result<Value>;
     async fn start_unpack(&self, pack: Option<Id>, all: bool, node: Option<Uuid>) -> Result<Value>;
-    async fn insert_pack_members(&self, pack: Id, rows: &[Mapping]) -> Result<()>;
+    async fn insert_pack_members(
+        &self,
+        pack: Id,
+        rows: &[Mapping],
+        entries: &[(Id, crate::content::pack::frame::Entry)],
+    ) -> Result<()>;
     async fn commit_pack_outputs(
         &self,
         task: Execution,
@@ -194,35 +313,7 @@ pub(crate) trait PackingStore: Send + Sync {
         settings: &crate::content::pack::Config,
         flush_seconds: f64,
     ) -> Result<()>;
-    async fn same_references(&self, a: Id, b: Id, distance: i64) -> Result<bool>;
-    async fn next_range_pack(
-        &self,
-        storage: Uuid,
-        cutoff: DateTime<Utc>,
-        window: f64,
-        minimum: i64,
-    ) -> Result<Option<Id>>;
-    async fn complete_range_task(&self, task: Execution) -> Result<()>;
-    async fn range_pack_blocked(&self, pack: Id) -> Result<bool>;
-    async fn pack_range_totals(&self, pack: Id, window: f64) -> Result<(i64, i64, i64)>;
-    async fn pack_member_hits(&self, pack: Id, window: f64) -> Result<Vec<(Id, i64)>>;
     async fn pack_dimensions(&self, pack: Id) -> Result<(i64, i64, i32)>;
-    async fn range_pack_layout(&self, pack: Id) -> Result<Vec<Mapping>>;
-    async fn defer_range_repack(
-        &self,
-        stream: Id,
-        window: f64,
-        flush: f64,
-        retry: f64,
-        offset: i64,
-    ) -> Result<()>;
-    async fn record_range(
-        &self,
-        task: Execution,
-        id: Id,
-        processed: usize,
-        decision: Value,
-    ) -> Result<()>;
 }
 
 #[derive(Clone, serde::Deserialize)]

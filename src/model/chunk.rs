@@ -35,9 +35,22 @@ pub(crate) struct ReadExtent {
     pub(crate) extent: Extent,
     pub(crate) chunk: Chunk,
     pub(crate) demand_pack: Option<Uuid>,
+    pub(crate) pack_offset: Option<i64>,
+    pub(crate) pack_length: Option<i32>,
 }
 
 impl ReadExtent {
+    pub(crate) fn pack_range(&self) -> Option<(Uuid, std::ops::Range<u64>)> {
+        if !self.chunk.location_id.is_nil() {
+            return Some((
+                self.chunk.location_id,
+                0..u64::try_from(self.chunk.stored_size?).ok()?,
+            ));
+        }
+        let start = u64::try_from(self.pack_offset?).ok()?;
+        let length = u64::try_from(self.pack_length?).ok()?;
+        Some((self.demand_pack?, start..start.checked_add(length)?))
+    }
     pub(crate) fn demand_source(&self) -> Option<super::tiering::Source> {
         if !self.chunk.location_id.is_nil() {
             Some(super::tiering::Source::Chunk(self.chunk.location_id))
@@ -81,7 +94,6 @@ pub(crate) trait ChunkStore: Send + Sync {
     ) -> Result<super::recovery::RepairAllocation>;
     async fn repair_metadata(&self, repair: &super::recovery::Repair) -> Result<()>;
     async fn finish_repair(&self, repair: &super::recovery::Repair, offset: i64) -> Result<Chunk>;
-    async fn can_stage_reuse(&self, id: Id) -> Result<bool>;
     async fn start_upload(&self, stream: Id, chunk: &Chunk) -> Result<()>;
     async fn reference(&self, stream: Id, offset: i64, chunk_id: Id, raw_size: i32) -> Result<()>;
     async fn complete(&self, stream: Id, offset: i64, chunk: &Chunk) -> Result<()>;

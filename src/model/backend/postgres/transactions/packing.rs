@@ -30,6 +30,10 @@ pub(in super::super) async fn start_pack(
     automatic: bool,
     node: Option<Uuid>,
 ) -> Result<Value> {
+    ensure!(
+        matches!(policy, "pack" | "reclaim" | "repack") && (!automatic || policy != "repack"),
+        "invalid pack policy"
+    );
     let mut tx = pool.begin().await?;
     queries::lock_pack_policy(format!("mokyu:pack:{policy}"))
         .execute(&mut *tx)
@@ -226,19 +230,37 @@ pub(in super::super) async fn advance_pack_storage(
     Ok(())
 }
 
+pub(in super::super) async fn restore_member_encoding(
+    pool: &PgPool,
+    c: &Chunk,
+    task: Execution,
+) -> Result<Id> {
+    let mut tx = pool.begin().await?;
+    lock_execution(&mut tx, task).await?;
+    let id = queries::reserve_member_encoding(&mut tx, c, task.id).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 pub(in super::super) async fn insert_pack_members(
     pool: &PgPool,
     pack: Id,
     rows: &[Mapping],
+    entries: &[(Id, crate::content::pack::frame::Entry)],
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let mut offset = 0i64;
-    for (ordinal, row) in rows.iter().enumerate() {
-        queries::insert_pack_member(pack, ordinal as i32, row.chunk.id, offset)
-            .execute(&mut *tx)
-            .await?;
-        offset += i64::from(row.chunk.raw_size);
-    }
+    ensure!(
+        rows.len() == entries.len()
+            && rows
+                .iter()
+                .zip(entries)
+                .all(|(row, (id, entry))| row.chunk.id == *id
+                    && row.chunk.uuid == entry.uuid
+                    && row.chunk.raw_size == entry.raw_size
+                    && row.chunk.hash == entry.hash),
+        "pack members changed"
+    );
+    queries::write_pack_index(&mut tx, pack, entries).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -300,32 +322,12 @@ pub(super) async fn commit_pack_outputs_in(
                 .unwrap_or(0)
         })
         .sum();
-    let upload: bool = queries::pack_is_upload(task.id)
-        .fetch_one(&mut **tx)
-        .await?;
-    let range: bool = queries::pack_is_range(task.id).fetch_one(&mut **tx).await?;
-    if !split && !upload {
-        let exclusive: bool = queries::pack_exclusive(
-            &ids,
-            config::seconds(&settings.repack_cooldown)? as f64,
-            config::seconds(&settings.range_repack_window)? as f64,
-            flush_seconds,
-        )
-        .fetch_one(&mut **tx)
-        .await?;
-        ensure!(exclusive, "pack references changed; retry maintenance");
-    }
     queries::pack_work::publish_outputs(
         tx,
         rows,
         outputs,
         split,
-        range,
-        config::seconds(if range {
-            &settings.range_repack_after
-        } else {
-            &settings.repack_cooldown
-        })? as f64,
+        config::seconds(&settings.repack_cooldown)? as f64,
     )
     .await?;
     let retained: Vec<Id> = outputs
@@ -348,36 +350,11 @@ pub(super) async fn commit_pack_outputs_in(
             .execute(&mut **tx)
             .await?;
     }
-    if split {
-        queries::schedule_repacked_streams(
-            &retained,
-            config::seconds(&settings.repack_cooldown)? as f64,
-        )
-        .execute(&mut **tx)
-        .await?;
-    }
     let old: Vec<Id> = rows.iter().filter_map(|r| r.pack_id).collect();
     queries::retire_replaced_packs(old)
         .execute(&mut **tx)
         .await?;
-    queries::record_pack_rewrite(task.id, json!({"before_bytes":before,"output_bytes":after,"temporary_added_bytes":added,"transition_bytes":before+added})).execute(&mut **tx).await?;
-    Ok(())
-}
-
-pub(in super::super) async fn record_range(
-    pool: &PgPool,
-    task: Execution,
-    id: Id,
-    processed: usize,
-    decision: Value,
-) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    lock_execution(&mut tx, task).await?;
-    queries::mark_range_checked(id).execute(&mut *tx).await?;
-    queries::record_range_result(task.id, id.to_string(), processed as i64, decision)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
+    queries::record_pack_rewrite(task.id, json!({"before_bytes":before,"output_bytes":after,"temporary_added_bytes":added,"transition_bytes":before+added,"mapped_byte_reduction":(before-after).max(0)})).execute(&mut **tx).await?;
     Ok(())
 }
 

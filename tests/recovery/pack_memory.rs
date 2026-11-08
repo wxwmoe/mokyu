@@ -1,5 +1,5 @@
 use super::*;
-use crate::content::{compression::Strategy, pack::Pack};
+use crate::content::pack::Pack;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::path::Path as FilePath;
 
@@ -105,41 +105,48 @@ async fn pack_memory_follows_blocking_work_and_last_reader() -> Result<()> {
         compressed: false,
         nonce: None,
         digest: None,
+        tier_index: None,
         member_count: 2,
         state: "ready".into(),
         created_at: chrono::Utc::now(),
     };
-    let (pack, encoded) = crate::content::pack::encode(
-        template.clone(),
-        &members,
-        &storage.secrets,
-        &storage.compression,
-        Strategy::Never,
-        false,
-        None,
-    )?;
+    let files = members
+        .iter()
+        .map(|(chunk, raw)| -> Result<_> {
+            let (chunk, file, _) = crate::content::codec::encode(
+                chunk.clone(),
+                raw.to_vec(),
+                &storage.secrets,
+                0,
+                &storage.compression,
+                false,
+            )?;
+            Ok((chunk, Bytes::from(file)))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut pack = template.clone();
+    let (encoded, index_rows) = crate::content::pack::frame::assemble(&mut pack, &files)?;
     sqlx::query("INSERT INTO packs(id,location_id,storage_id,encryption_algorithm,raw_size,stored_size,digest,member_count,state,pack_fingerprint) VALUES(?,?,?,'none',?,?,?,2,'ready','{}')")
         .bind(pack.id).bind(pack.location_id).bind(store_id).bind(pack.raw_size)
         .bind(pack.stored_size).bind(&pack.digest).execute(&pool).await?;
-    let mut offset = 0i64;
     for (index, (chunk, _)) in members.iter().enumerate() {
         sqlx::query("INSERT INTO chunks(uuid,id,storage_id,hash,raw_size,encryption_algorithm,state,current_encoding_id,pack_id) VALUES(?,?,?,?,?,'none','ready',?,?)").bind(chunk.uuid)
             .bind(chunk.id).bind(store_id).bind(&chunk.hash).bind(chunk.raw_size).bind(chunk.id).bind(pack.id).execute(&pool).await?;
         sqlx::query(
-            "INSERT INTO pack_members(pack_id,ordinal,chunk_id,offset_bytes) VALUES(?,?,?,?)",
+            "INSERT INTO pack_members(pack_id,ordinal,chunk_id,offset_bytes,encoding_uuid,encoded_size,compressed,encryption_algorithm) VALUES(?,?,?,?,?,?,0,'none')",
         )
         .bind(pack.id)
         .bind(index as i64)
         .bind(chunk.id)
-        .bind(offset)
+        .bind(i64::try_from(index_rows[index].1.position.offset)?)
+        .bind(chunk.location_id).bind(chunk.raw_size)
         .execute(&pool)
         .await?;
-        offset += i64::from(chunk.raw_size);
     }
     let capacity = storage.pack_memory.available_permits();
     let work_capacity = storage.pack_work.available_permits();
     let cpu = storage.cpu.available_permits();
-    for operation in ["decode", "inspect", "encode", "chunk-encode"] {
+    for operation in ["decode", "inspect", "chunk-encode"] {
         for outcome in ["cancel", "timeout", "error", "panic", "success"] {
             let mut source = encoded.clone();
             if outcome == "error" {
@@ -160,7 +167,6 @@ async fn pack_memory_follows_blocking_work_and_last_reader() -> Result<()> {
             let marker = Barrier::new(&format!("pack-{operation}"), outcome == "panic")?;
             let copy = storage.clone();
             let current = pack.clone();
-            let template = template.clone();
             let inputs = members.clone();
             let task = tokio::spawn(async move {
                 tokio::time::timeout(
@@ -180,38 +186,14 @@ async fn pack_memory_follows_blocking_work_and_last_reader() -> Result<()> {
                             }
                             _ => {
                                 let memory = copy.pack_work(current.payload_size()?).await?;
-                                if operation == "encode" {
-                                    let mut template = template;
-                                    if outcome == "error" {
-                                        template.raw_size += 1;
-                                    }
-                                    let (pack, bytes) = copy
-                                        .encode_pack(
-                                            template,
-                                            inputs.clone(),
-                                            Strategy::Never,
-                                            false,
-                                            &memory,
-                                            None,
-                                        )
-                                        .await?;
-                                    let decoded = crate::content::pack::decode(
-                                        &pack,
-                                        bytes,
-                                        &copy.secrets,
-                                        &copy.compression,
-                                    )?;
-                                    assert_eq!(decoded.chunk(&inputs[0].0)?, inputs[0].1);
-                                } else {
-                                    let (mut chunk, raw) = inputs[0].clone();
-                                    if outcome == "error" {
-                                        chunk.raw_size += 1;
-                                    }
-                                    let (chunk, bytes, _) = copy
-                                        .encode(chunk, raw.to_vec(), false, Some(&memory), None)
-                                        .await?;
-                                    assert_eq!(copy.decode(&chunk, bytes).await?.0, raw);
+                                let (mut chunk, raw) = inputs[0].clone();
+                                if outcome == "error" {
+                                    chunk.raw_size += 1;
                                 }
+                                let (chunk, bytes, _) = copy
+                                    .encode(chunk, raw.to_vec(), false, Some(&memory), None)
+                                    .await?;
+                                assert_eq!(copy.decode(&chunk, bytes).await?.0, raw);
                                 Ok::<_, anyhow::Error>(None)
                             }
                         }
@@ -227,7 +209,7 @@ async fn pack_memory_follows_blocking_work_and_last_reader() -> Result<()> {
                 } else {
                     assert!(task.await?.is_err());
                 }
-                let charged = if matches!(operation, "encode" | "chunk-encode") {
+                let charged = if operation != "decode" {
                     storage.pack_work.available_permits() < work_capacity
                 } else {
                     storage.pack_memory.available_permits() < capacity

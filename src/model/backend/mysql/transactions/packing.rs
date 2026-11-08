@@ -241,7 +241,7 @@ pub(in super::super) async fn commit_rewrite_pack(
     old: &Pack,
     new: &Pack,
     current: &[Id],
-    members: &[Chunk],
+    members: &[(Id, crate::content::pack::frame::Entry)],
     first: Id,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
@@ -256,7 +256,7 @@ pub(in super::super) async fn commit_rewrite_pack_in(
     old: &Pack,
     new: &Pack,
     current: &[Id],
-    members: &[Chunk],
+    members: &[(Id, crate::content::pack::frame::Entry)],
     first: Id,
 ) -> Result<()> {
     ensure!(
@@ -292,7 +292,7 @@ pub(in super::super) async fn commit_rewrite_pack_in(
         owners.len() == current.len() && owners.iter().all(|id| *id == task.id),
         "rewrite inputs are not owned by this task"
     );
-    let member_ids: Vec<_> = members.iter().map(|c| c.id).collect();
+    let member_ids: Vec<_> = members.iter().map(|(id, _)| *id).collect();
     ensure!(
         queries::pack_member_ids(old.id)
             .fetch_all(&mut **tx)
@@ -309,10 +309,7 @@ pub(in super::super) async fn commit_rewrite_pack_in(
         "new pack changed during rewrite"
     );
     queries::refresh_pack_fingerprint(tx, new.id).await?;
-    queries::insert_pack_members(new.id, members.iter())
-        .build()
-        .execute(&mut **tx)
-        .await?;
+    queries::write_pack_index(tx, new.id, members).await?;
     ensure!(
         queries::publish_prepared_pack(new.id, task.id)
             .execute(&mut **tx)
@@ -350,7 +347,7 @@ pub(in super::super) async fn start_pack(
     automatic: bool,
 ) -> Result<Value> {
     ensure!(
-        matches!(policy, "pack" | "reuse" | "reclaim" | "repack" | "range"),
+        matches!(policy, "pack" | "reclaim" | "repack") && (!automatic || policy != "repack"),
         "invalid pack policy"
     );
     let mut tx = pool.begin().await?;
@@ -556,28 +553,6 @@ pub(in super::super) async fn advance_pack_queue(
     Ok(())
 }
 
-pub(in super::super) async fn record_range(
-    pool: &MySqlPool,
-    task: Execution,
-    pack: Id,
-    processed: usize,
-    decision: Value,
-) -> Result<()> {
-    let mut tx = pool.begin().await?;
-    lock_execution(&mut tx, task).await?;
-    queries::mark_range_checked(pack).execute(&mut *tx).await?;
-    queries::record_range_result(
-        task.id,
-        pack.to_string(),
-        i64::try_from(processed)?,
-        decision,
-    )
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 pub(in super::super) async fn pin_pack_inputs(
     pool: &MySqlPool,
     task: Execution,
@@ -713,10 +688,23 @@ pub(in super::super) async fn pack_metadata(pool: &MySqlPool, pack: &Pack) -> Re
     Ok(())
 }
 
+pub(in super::super) async fn restore_member_encoding(
+    pool: &MySqlPool,
+    c: &Chunk,
+    task: Execution,
+) -> Result<Id> {
+    let mut tx = pool.begin().await?;
+    lock_execution(&mut tx, task).await?;
+    let id = queries::reserve_member_encoding(&mut tx, c, task.id).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
 pub(in super::super) async fn insert_pack_members(
     pool: &MySqlPool,
     pack: Id,
     rows: &[Mapping],
+    entries: &[(Id, crate::content::pack::frame::Entry)],
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     let record = queries::lock_prepared_pack(pack)
@@ -732,10 +720,18 @@ pub(in super::super) async fn insert_pack_members(
                 == record.raw_size,
         "pack members changed"
     );
-    queries::insert_pack_members(pack, rows.iter().map(|row| &row.chunk))
-        .build()
-        .execute(&mut *tx)
-        .await?;
+    ensure!(
+        rows.len() == entries.len()
+            && rows
+                .iter()
+                .zip(entries)
+                .all(|(row, (id, entry))| row.chunk.id == *id
+                    && row.chunk.uuid == entry.uuid
+                    && row.chunk.raw_size == entry.raw_size
+                    && row.chunk.hash == entry.hash),
+        "pack members changed"
+    );
+    queries::write_pack_index(&mut tx, pack, entries).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -765,9 +761,7 @@ pub(in super::super) async fn publish_pack_outputs_in(
     rows: &[Mapping],
     outputs: &[PackOutput],
     split: bool,
-    range: bool,
     cooldown: f64,
-    range_after: &str,
 ) -> Result<()> {
     for output in outputs {
         ensure!(
@@ -789,16 +783,6 @@ pub(in super::super) async fn publish_pack_outputs_in(
                     == output.chunks,
                 "pack members changed"
             );
-            for pair in output.chunks.windows(2) {
-                let a = rows.iter().find(|r| r.chunk.id == pair[0]).unwrap();
-                let b = rows.iter().find(|r| r.chunk.id == pair[1]).unwrap();
-                ensure!(
-                    queries::same_references(pair[0], pair[1], b.offset_bytes - a.offset_bytes)
-                        .fetch_one(&mut **tx)
-                        .await?,
-                    "pack reference boundaries changed; retry maintenance"
-                );
-            }
             ensure!(
                 queries::publish_prepared_pack(pack.id, task.id)
                     .execute(&mut **tx)
@@ -845,12 +829,7 @@ pub(in super::super) async fn publish_pack_outputs_in(
             &output.chunks,
             output.pack.as_ref().map(|p| p.id),
             split,
-            if range {
-                crate::config::seconds(range_after)? as f64
-            } else {
-                cooldown
-            },
-            range,
+            cooldown,
         )
         .build()
         .execute(&mut **tx)
@@ -928,35 +907,9 @@ pub(in super::super) async fn commit_pack_outputs_in(
         .fetch_one(&mut **tx)
         .await?;
     let after: i64 = outputs.iter().map(PackOutput::size).sum();
-    let (upload, range) = queries::pack_task_policy(task.id)
-        .fetch_one(&mut **tx)
-        .await?;
     let cooldown = crate::config::seconds(&settings.repack_cooldown)? as f64;
-    if !split && !upload {
-        ensure!(
-            queries::pack_exclusive(
-                &ids,
-                cooldown,
-                crate::config::seconds(&settings.range_repack_window)? as f64,
-                flush_seconds
-            )
-            .build_query_scalar::<bool>()
-            .fetch_one(&mut **tx)
-            .await?,
-            "pack references changed; retry maintenance"
-        );
-    }
-    publish_pack_outputs_in(
-        tx,
-        task,
-        rows,
-        outputs,
-        split,
-        range,
-        cooldown,
-        &settings.range_repack_after,
-    )
-    .await?;
+
+    publish_pack_outputs_in(tx, task, rows, outputs, split, cooldown).await?;
     let dead: Vec<_> = ids
         .iter()
         .filter(|id| retained.binary_search(id).is_err())
@@ -975,18 +928,12 @@ pub(in super::super) async fn commit_pack_outputs_in(
             .execute(&mut **tx)
             .await?;
     }
-    if split {
-        queries::schedule_repacked_streams(&retained, cooldown)
-            .build()
-            .execute(&mut **tx)
-            .await?;
-    }
     let old: Vec<_> = rows.iter().filter_map(|r| r.pack_id).collect();
     queries::retire_replaced_packs(&old)
         .build()
         .execute(&mut **tx)
         .await?;
-    queries::record_pack_rewrite(task.id, serde_json::json!({"before_bytes":before,"output_bytes":after,"temporary_added_bytes":added,"transition_bytes":before+added})).execute(&mut **tx).await?;
+    queries::record_pack_rewrite(task.id, serde_json::json!({"before_bytes":before,"output_bytes":after,"temporary_added_bytes":added,"transition_bytes":before+added,"mapped_byte_reduction":(before-after).max(0)})).execute(&mut **tx).await?;
 
     Ok(())
 }

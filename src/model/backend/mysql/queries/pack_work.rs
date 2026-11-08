@@ -4,7 +4,7 @@ pub(in super::super) async fn ready_encoding(
     db: impl sqlx::MySqlExecutor<'_>,
     chunk: Id,
 ) -> Result<Option<(Id, Uuid, i32)>> {
-    Ok(sqlx::query_as("SELECT encoding_id,location_id,standalone_size FROM chunk_encodings WHERE chunk_id=? AND state='ready'").bind(chunk).fetch_optional(db).await?)
+    Ok(sqlx::query_as("SELECT encoding_id,location_id,standalone_size FROM chunk_encodings WHERE chunk_id=? AND state='ready' AND quarantined_at IS NULL ORDER BY encoding_id LIMIT 1").bind(chunk).fetch_optional(db).await?)
 }
 pub(in super::super) async fn pack_has_pending(
     db: impl sqlx::MySqlExecutor<'_>,
@@ -69,10 +69,10 @@ pub(in super::super) async fn pack_candidates(
     db: impl sqlx::MySqlExecutor<'_>,
     stream: Id,
     offset: i64,
-    cooldown: f64,
+    _cooldown: f64,
 ) -> Result<Vec<PackCandidate>> {
     let mut query = sqlx::QueryBuilder::<MySql>::new("SELECT ");
-    query.push(CHUNK_COLUMNS).push(",e.offset_bytes,c.pack_id,(NOT EXISTS(SELECT 1 FROM pending_uploads WHERE chunk_id=c.id) AND NOT EXISTS(SELECT 1 FROM chunk_encodings q WHERE q.chunk_id=c.id AND q.state='ready' AND q.quarantined_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM packs q WHERE q.id=c.pack_id AND q.quarantined_at IS NOT NULL) AND e.source_offset=0 AND e.length=c.raw_size AND (SELECT COUNT(*) FROM extents WHERE chunk_id=c.id)=1 AND COALESCE(c.repack_after<=CURRENT_TIMESTAMP(6),TRUE) AND (c.split_at IS NULL OR c.reference_changed_at<=TIMESTAMPADD(MICROSECOND,-").push_bind(cooldown * 1_000_000.).push(",CURRENT_TIMESTAMP(6)))) AS eligible,CAST(IF(c.pack_id IS NULL,1,(SELECT COUNT(*) FROM chunks WHERE pack_id=c.pack_id AND state='ready')) AS SIGNED) AS unit_count FROM extents e JOIN chunks c ON c.id=e.chunk_id LEFT JOIN chunk_encodings l ON l.encoding_id=c.current_encoding_id AND l.state='ready' JOIN streams s ON s.id=e.stream_id WHERE e.stream_id=").push_bind(stream).push(" AND e.offset_bytes>=").push_bind(offset).push(" AND s.state='ready' AND c.state='ready' AND EXISTS(SELECT 1 FROM objects WHERE stream_id=s.id) ORDER BY e.offset_bytes LIMIT 1026");
+    query.push(CHUNK_COLUMNS).push(",e.offset_bytes,c.pack_id,(NOT EXISTS(SELECT 1 FROM pending_uploads WHERE chunk_id=c.id) AND NOT EXISTS(SELECT 1 FROM chunk_encodings q WHERE q.chunk_id=c.id AND q.state='ready' AND q.quarantined_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM packs q WHERE q.id=c.pack_id AND q.quarantined_at IS NOT NULL) AND e.source_offset=0 AND e.length=c.raw_size AND (c.repack_after IS NULL OR c.repack_after<=CURRENT_TIMESTAMP(6))) AS eligible,EXISTS(SELECT 1 FROM extents other WHERE other.chunk_id=c.id AND other.stream_id<>e.stream_id) AS shared FROM extents e JOIN chunks c ON c.id=e.chunk_id LEFT JOIN chunk_encodings l ON l.encoding_id=c.current_encoding_id AND l.state='ready' JOIN streams s ON s.id=e.stream_id WHERE e.stream_id=").push_bind(stream).push(" AND e.offset_bytes>=").push_bind(offset).push(" AND s.state='ready' AND c.state='ready' AND EXISTS(SELECT 1 FROM objects WHERE stream_id=s.id) ORDER BY e.offset_bytes LIMIT 1026");
     Ok(query
         .build_query_as::<PackCandidateRow>()
         .fetch_all(db)
@@ -81,7 +81,7 @@ pub(in super::super) async fn pack_candidates(
         .map(|r| PackCandidate {
             row: r.row,
             eligible: r.eligible,
-            unit_count: r.unit_count,
+            shared: r.shared,
         })
         .collect())
 }
@@ -114,6 +114,95 @@ pub(in super::super) async fn next_pack(
 ) -> Result<Option<Id>> {
     Ok(sqlx::query_scalar("SELECT id FROM packs WHERE state='ready' AND id>? AND (? IS NULL OR id=?) AND (? IS NULL OR storage_id=?) AND created_at<=COALESCE(?,CURRENT_TIMESTAMP(6)) ORDER BY id LIMIT 1").bind(after).bind(pack).bind(pack).bind(storage).bind(storage).bind(upper).fetch_optional(db).await?)
 }
+pub(in super::super) async fn reclaim_estimate(
+    db: &mut sqlx::MySqlConnection,
+    pack: Id,
+    groups: &[Vec<Mapping>],
+) -> Result<i64> {
+    let before: Option<i64> = sqlx::query_scalar("SELECT stored_size FROM packs p WHERE id=? AND NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.address=p.location_id)").bind(pack).fetch_optional(&mut *db).await?.flatten();
+    let Some(before) = before else { return Ok(0) };
+    let index:std::collections::BTreeMap<_,_>=sqlx::query_as::<_,(Id,Option<i32>,bool)>("SELECT m.chunk_id,m.encoded_size,EXISTS(SELECT 1 FROM chunk_encodings e WHERE e.chunk_id=m.chunk_id AND e.storage_id=p.storage_id AND e.state='ready' AND e.quarantined_at IS NULL) FROM pack_members m JOIN packs p ON p.id=m.pack_id WHERE m.pack_id=?").bind(pack).fetch_all(db).await?.into_iter().map(|(id,size,ready)|(id,(size,ready))).collect();
+    let mut after = 0i64;
+    for group in groups {
+        after += 8;
+        for member in group {
+            let &(size, ready) = index.get(&member.chunk.id).context("missing pack member")?;
+            if group.len() == 1 && ready {
+                after -= 8;
+                continue;
+            }
+            after += i64::from(size.context("missing pack member length")?);
+        }
+    }
+    Ok(before - after)
+}
+
+pub(in super::super) async fn repack_benefit(
+    db: &mut sqlx::MySqlConnection,
+    stream: Id,
+    selected: &[Mapping],
+) -> Result<i64> {
+    let (Some(first), Some(last)) = (selected.first(), selected.last()) else {
+        return Ok(0);
+    };
+    const PLACEMENT: &str = "SELECT e.offset_bytes,e.length,c.id AS chunk_id,CASE WHEN l.encoding_id IS NULL THEN c.pack_id END AS pack_id,m.offset_bytes AS physical_offset,COALESCE(m.encoded_size,l.standalone_size,c.standalone_size) AS encoded_size FROM extents e JOIN chunks c ON c.id=e.chunk_id LEFT JOIN chunk_encodings l ON l.encoding_id=c.current_encoding_id AND l.state='ready' LEFT JOIN pack_members m ON l.encoding_id IS NULL AND m.pack_id=c.pack_id AND m.chunk_id=c.id WHERE e.stream_id=? AND e.offset_bytes+e.length>? AND e.offset_bytes<? ORDER BY e.offset_bytes";
+    let rows = sqlx::query_as::<_, crate::model::packing::ReadPlacement>(PLACEMENT)
+        .bind(stream)
+        .bind(first.offset_bytes)
+        .bind(last.offset_bytes + i64::from(last.chunk.raw_size))
+        .fetch_all(&mut *db)
+        .await?;
+    let Some(proposed) = crate::model::packing::proposed_ranges(&rows, selected) else {
+        return Ok(0);
+    };
+    // Include cold reads of every object whose members would move, including previously contiguous reads.
+    let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT r.stream_id,r.start_bytes,r.end_bytes,CAST(SUM(r.requests) AS SIGNED) FROM pack_read_shapes r WHERE EXISTS(SELECT 1 FROM objects o WHERE o.stream_id=r.stream_id) AND EXISTS(SELECT 1 FROM extents e WHERE e.stream_id=r.stream_id AND e.offset_bytes<r.end_bytes AND e.offset_bytes+e.length>r.start_bytes AND e.chunk_id IN (",
+    );
+    {
+        let mut ids = query.separated(",");
+        for member in selected {
+            ids.push_bind(member.chunk.id);
+        }
+    }
+    query.push(")) GROUP BY r.stream_id,r.start_bytes,r.end_bytes LIMIT 257");
+    let shapes = query
+        .build_query_as::<(Id, i64, i64, i64)>()
+        .fetch_all(&mut *db)
+        .await?;
+    if shapes.len() > 256 {
+        return Ok(0);
+    }
+    let mut gain = 0i64;
+    for (id, start, end, requests) in shapes {
+        let rows = sqlx::query_as::<_, crate::model::packing::ReadPlacement>(PLACEMENT)
+            .bind(id)
+            .bind(start)
+            .bind(end)
+            .fetch_all(&mut *db)
+            .await?;
+        let Some(delta) = crate::model::packing::read_savings(&rows, &proposed) else {
+            return Ok(0);
+        };
+        gain = gain.saturating_add(delta.saturating_mul(requests));
+    }
+    Ok(gain)
+}
+
+pub(in super::super) async fn next_repack_stream(
+    db: &mut sqlx::MySqlConnection,
+    task: Uuid,
+    after: Id,
+    offset: i64,
+    upper: DateTime<Utc>,
+    storage: Uuid,
+) -> Result<Option<Id>> {
+    if after == Id::default() {
+        sqlx::query("INSERT IGNORE INTO pack_repack_queue(task_id,stream_id,saved_gets) SELECT ?,r.stream_id,SUM(r.saved_gets) FROM pack_read_shapes r JOIN streams s ON s.id=r.stream_id JOIN buckets b ON b.id=s.bucket_id WHERE b.storage_id=? AND s.state='ready' AND r.observed_hour<=? AND EXISTS(SELECT 1 FROM objects o WHERE o.stream_id=s.id) GROUP BY r.stream_id HAVING SUM(r.saved_gets)>0").bind(task).bind(storage).bind(upper.timestamp()).execute(&mut *db).await?;
+    }
+    Ok(sqlx::query_scalar("SELECT q.stream_id FROM pack_repack_queue q LEFT JOIN pack_repack_queue previous ON previous.task_id=q.task_id AND previous.stream_id=? WHERE q.task_id=? AND (previous.stream_id IS NULL OR q.saved_gets<previous.saved_gets OR (q.saved_gets=previous.saved_gets AND (q.stream_id>previous.stream_id OR (q.stream_id=previous.stream_id AND ?>=0)))) AND EXISTS(SELECT 1 FROM streams s JOIN buckets b ON b.id=s.bucket_id WHERE s.id=q.stream_id AND b.storage_id=?) ORDER BY q.saved_gets DESC,q.stream_id LIMIT 1").bind(after).bind(task).bind(offset).bind(storage).fetch_optional(db).await?)
+}
+
 pub(in super::super) async fn next_pack_stream(
     db: impl sqlx::MySqlExecutor<'_>,
     after: Id,
@@ -196,35 +285,6 @@ pub(crate) async fn advance_pack_queue(
         .await?;
     Ok(())
 }
-pub(in super::super) async fn next_range_pack(
-    db: impl sqlx::MySqlExecutor<'_>,
-    storage: Uuid,
-    cutoff: DateTime<Utc>,
-    window: f64,
-    minimum: i64,
-) -> Result<Option<Id>> {
-    Ok(sqlx::query_scalar("SELECT p.id FROM packs p JOIN pack_access_windows w ON w.pack_id=p.id WHERE p.storage_id=? AND p.state='ready' AND p.created_at<=? AND (p.range_checked_at IS NULL OR p.range_checked_at<?) AND w.window_start>=CAST(DATE_FORMAT(TIMESTAMPADD(MICROSECOND,-?,CURRENT_TIMESTAMP(6)),'%Y-%m-%d %H:00:00') AS DATETIME) GROUP BY p.id,p.range_checked_at HAVING SUM(w.partial_downloads)>=? AND (p.range_checked_at IS NULL OR MAX(w.updated_at)>p.range_checked_at) ORDER BY SUM(w.partial_bytes) DESC,p.id LIMIT 1").bind(storage).bind(cutoff).bind(cutoff).bind(window * 1_000_000.).bind(minimum).fetch_optional(db).await?)
-}
-pub(in super::super) async fn range_pack_blocked(
-    db: impl sqlx::MySqlExecutor<'_>,
-    pack: Id,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_uploads WHERE source_pack_id=?) OR EXISTS(SELECT 1 FROM chunks c JOIN extents e ON e.chunk_id=c.id JOIN streams s ON s.id=e.stream_id WHERE c.pack_id=? AND s.state='writing')").bind(pack).bind(pack).fetch_one(db).await?)
-}
-pub(in super::super) async fn pack_range_totals(
-    db: impl sqlx::MySqlExecutor<'_>,
-    pack: Id,
-    window: f64,
-) -> Result<(i64, i64, i64)> {
-    Ok(sqlx::query_as("SELECT CAST(COALESCE(SUM(partial_downloads),0) AS SIGNED),CAST(COALESCE(SUM(partial_bytes),0) AS SIGNED),CAST(COALESCE(SUM(downloads-partial_downloads),0) AS SIGNED) FROM pack_access_windows WHERE pack_id=? AND window_start>=CAST(DATE_FORMAT(TIMESTAMPADD(MICROSECOND,-?,CURRENT_TIMESTAMP(6)),'%Y-%m-%d %H:00:00') AS DATETIME)").bind(pack).bind(window * 1_000_000.).fetch_one(db).await?)
-}
-pub(in super::super) async fn pack_member_hits(
-    db: impl sqlx::MySqlExecutor<'_>,
-    pack: Id,
-    window: f64,
-) -> Result<Vec<(Id, i64)>> {
-    Ok(sqlx::query_as("SELECT chunk_id,CAST(SUM(downloads) AS SIGNED) FROM pack_member_access_windows WHERE pack_id=? AND window_start>=CAST(DATE_FORMAT(TIMESTAMPADD(MICROSECOND,-?,CURRENT_TIMESTAMP(6)),'%Y-%m-%d %H:00:00') AS DATETIME) GROUP BY chunk_id").bind(pack).bind(window * 1_000_000.).fetch_all(db).await?)
-}
 pub(in super::super) async fn pack_dimensions(
     db: impl sqlx::MySqlExecutor<'_>,
     pack: Id,
@@ -236,27 +296,6 @@ pub(in super::super) async fn pack_dimensions(
             .await?,
     )
 }
-pub(in super::super) async fn range_pack_layout(
-    db: impl sqlx::MySqlExecutor<'_>,
-    pack: Id,
-) -> Result<Vec<Mapping>> {
-    Ok(super::packing::pack_layout(pack, true)
-        .build_query_as()
-        .fetch_all(db)
-        .await?)
-}
-pub(in super::super) async fn defer_range_repack(
-    db: impl sqlx::MySqlExecutor<'_>,
-    stream: Id,
-    window: f64,
-    flush: f64,
-    retry: f64,
-    offset: i64,
-) -> Result<()> {
-    sqlx::query("UPDATE chunks c JOIN (SELECT chunk_id FROM extents WHERE stream_id=? AND offset_bytes>=? ORDER BY offset_bytes LIMIT 1026) e ON e.chunk_id=c.id CROSS JOIN access_state g SET c.repack_after=TIMESTAMPADD(MICROSECOND,?,CURRENT_TIMESTAMP(6)) WHERE c.range_split_at IS NOT NULL AND c.repack_after<=CURRENT_TIMESTAMP(6) AND (g.coverage_since IS NULL OR g.coverage_since>CAST(DATE_FORMAT(TIMESTAMPADD(MICROSECOND,-?,CURRENT_TIMESTAMP(6)),'%Y-%m-%d %H:00:00') AS DATETIME) OR g.flushed_at IS NULL OR g.flushed_at<TIMESTAMPADD(MICROSECOND,-?,CURRENT_TIMESTAMP(6)) OR EXISTS(SELECT 1 FROM chunk_access_windows w WHERE w.chunk_id=c.id AND w.range_read_count>0 AND w.window_start>=CAST(DATE_FORMAT(TIMESTAMPADD(MICROSECOND,-?,CURRENT_TIMESTAMP(6)),'%Y-%m-%d %H:00:00') AS DATETIME)))").bind(stream).bind(offset).bind(retry * 1_000_000.).bind(window * 1_000_000.).bind(flush * 1_000_000.).bind(window * 1_000_000.).execute(db).await?;
-    Ok(())
-}
-
 pub(in super::super) type Connection = sqlx::MySqlConnection;
 pub(in super::super) type Tx<'a> = sqlx::Transaction<'a, sqlx::MySql>;
 pub(in super::super) use super::packing::pack_record as source_pack;
@@ -290,13 +329,16 @@ pub(in super::super) async fn keys(
 }
 pub(in super::super) async fn physical_members(
     db: &mut Connection,
-    pack: Id,
+    pack: &crate::content::pack::Pack,
 ) -> Result<Vec<crate::model::node_work::Member>> {
-    let rows:Vec<(Uuid,i64,i32,Vec<u8>)>=sqlx::query_as("SELECT c.uuid,m.offset_bytes,c.raw_size,c.hash FROM pack_members m JOIN chunks c ON c.id=m.chunk_id WHERE m.pack_id=? ORDER BY m.ordinal LIMIT 4097").bind(pack).fetch_all(db).await?;
-    Ok(rows
+    super::physical::pack_index_rows(db, pack.id, None)
+        .await?
         .into_iter()
-        .map(|(uuid, offset, size, hash)| (uuid.into(), offset, size, hash))
-        .collect())
+        .map(|(_, mut entry)| {
+            pack.resolve_entry(&mut entry)?;
+            Ok(entry)
+        })
+        .collect()
 }
 pub(in super::super) async fn creation_allowed(db: &mut Connection) -> Result<bool> {
     Ok(
@@ -351,42 +393,25 @@ pub(in super::super) async fn clear_snapshot(db: &mut Connection, task: Uuid) ->
 pub(in super::super) async fn live(db: &mut Connection, ids: &[Id]) -> Result<Vec<Id>> {
     Ok(sqlx::query_scalar("SELECT DISTINCT chunk_id FROM extents WHERE chunk_id IN (SELECT x.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) x)").bind(sqlx::types::Json(ids)).fetch_all(db).await?)
 }
-pub(in super::super) async fn pack_counts(
-    db: &mut Connection,
-    ids: &[Id],
-) -> Result<Vec<(Id, i64)>> {
-    Ok(sqlx::query_as("SELECT pack_id,count(*) FROM chunks WHERE pack_id IN (SELECT x.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) x) AND state='ready' GROUP BY pack_id").bind(sqlx::types::Json(ids)).fetch_all(db).await?)
-}
-pub(in super::super) async fn reference_boundaries(
-    db: &mut Connection,
-    rows: &[&Mapping],
-) -> Result<Vec<bool>> {
-    if rows.len() < 2 {
-        return Ok(Vec::new());
-    }
-    let pairs = rows
-        .windows(2)
-        .map(|r| {
-            (
-                r[0].chunk.id,
-                r[1].chunk.id,
-                r[1].offset_bytes - r[0].offset_bytes,
-            )
-        })
-        .collect::<Vec<_>>();
-    let rows=sqlx::query_scalar("WITH pairs AS (SELECT a,b,distance,position FROM JSON_TABLE(?, '$[*]' COLUMNS(position FOR ORDINALITY,a BIGINT PATH '$[0]',b BIGINT PATH '$[1]',distance BIGINT PATH '$[2]')) items) SELECT NOT EXISTS(SELECT 1 FROM extents e JOIN chunks c ON c.id=e.chunk_id WHERE e.chunk_id=v.a AND (e.source_offset<>0 OR e.length<>c.raw_size OR NOT EXISTS(SELECT 1 FROM extents f JOIN chunks d ON d.id=f.chunk_id WHERE f.chunk_id=v.b AND f.stream_id=e.stream_id AND f.offset_bytes=e.offset_bytes+v.distance AND f.source_offset=0 AND f.length=d.raw_size))) AND NOT EXISTS(SELECT 1 FROM extents f JOIN chunks d ON d.id=f.chunk_id WHERE f.chunk_id=v.b AND (f.source_offset<>0 OR f.length<>d.raw_size OR NOT EXISTS(SELECT 1 FROM extents e JOIN chunks c ON c.id=e.chunk_id WHERE e.chunk_id=v.a AND e.stream_id=f.stream_id AND e.offset_bytes=f.offset_bytes-v.distance AND e.source_offset=0 AND e.length=c.raw_size))) FROM pairs v ORDER BY v.position").bind(sqlx::types::Json(&pairs)).fetch_all(db).await?;
-    Ok(rows)
-}
 pub(in super::super) async fn prepare_outputs(
     db: &mut Connection,
     task: Uuid,
     storage: Uuid,
     batch: &mut crate::model::node_pack::Batch,
 ) -> Result<()> {
-    for c in &mut batch.chunks {
-        if c.ready.is_some() {
+    let packed = batch.packed_chunks()?;
+    for (index, grouped) in packed.into_iter().enumerate() {
+        if grouped || batch.chunks[index].ready.is_some() {
             continue;
         }
+        if batch.chunks[index].original.is_some() {
+            let c = batch.chunk(storage, index)?;
+            batch.chunks[index].encoding =
+                Some(super::reserve_member_encoding(db, &c, task).await?);
+            batch.chunks[index].location = c.location_id;
+            continue;
+        }
+        let c = &mut batch.chunks[index];
         let result=sqlx::query("INSERT INTO chunk_encodings(chunk_id,location_id,storage_id,state,created_at,unreferenced_at,owner_task,encryption_algorithm,block_key_id,nonce,nonce_id,encoding_fingerprint) VALUES(?,?,?,'uploading',?,UTC_TIMESTAMP(6),?,?,?,?,?,UNHEX(REPEAT('00',32)))").bind(c.id).bind(c.location).bind(storage).bind(batch.created).bind(task).bind(&batch.algorithm).bind(batch.key).bind(&c.nonce).bind(crate::content::nonce::id(c.nonce.as_deref())).execute(&mut *db).await?;
         let id = (i64::try_from(result.last_insert_id())?).into();
         super::refresh_encoding_fingerprint(&mut *db, id).await?;
@@ -397,7 +422,7 @@ pub(in super::super) async fn prepare_outputs(
             .iter()
             .map(|c| i64::from(c.size))
             .sum();
-        let result=sqlx::query("INSERT INTO packs(location_id,storage_id,encryption_algorithm,block_key_id,raw_size,member_count,state,created_at,unreferenced_at,owner_task,nonce,nonce_id,pack_fingerprint) VALUES(?,?,?,?,?,?,'preparing',?,UTC_TIMESTAMP(6),?,?,?,UNHEX(REPEAT('00',32)))").bind(a.location).bind(storage).bind(&batch.algorithm).bind(batch.key).bind(size).bind(i32::try_from(a.end-a.start)?).bind(batch.created).bind(task).bind(&a.nonce).bind(crate::content::nonce::id(a.nonce.as_deref())).execute(&mut *db).await?;
+        let result=sqlx::query("INSERT INTO packs(location_id,storage_id,encryption_algorithm,block_key_id,raw_size,member_count,state,created_at,unreferenced_at,owner_task,nonce,nonce_id,pack_fingerprint) VALUES(?,?,?,?,?,?,'preparing',?,UTC_TIMESTAMP(6),?,?,?,UNHEX(REPEAT('00',32)))").bind(a.location).bind(storage).bind("none").bind(Option::<Uuid>::None).bind(size).bind(i32::try_from(a.end-a.start)?).bind(batch.created).bind(task).bind(&a.nonce).bind(crate::content::nonce::id(a.nonce.as_deref())).execute(&mut *db).await?;
         let id = (i64::try_from(result.last_insert_id())?).into();
         super::refresh_pack_fingerprint(&mut *db, id).await?;
         a.id = Some(id);
@@ -407,13 +432,8 @@ pub(in super::super) async fn prepare_outputs(
 pub(in super::super) async fn record_outputs(
     db: &mut Connection,
     task: Uuid,
-    rows: &[Mapping],
     outputs: &[PackOutput],
 ) -> Result<()> {
-    let mut chunks = std::collections::BTreeMap::new();
-    for row in rows {
-        chunks.insert(row.chunk.id, &row.chunk);
-    }
     for out in outputs {
         if let Some(pack) = &out.pack {
             ensure!(
@@ -425,15 +445,7 @@ pub(in super::super) async fn record_outputs(
                 crate::model::Error::OperationAborted
             );
             super::refresh_pack_fingerprint(&mut *db, pack.id).await?;
-            let members = out
-                .chunks
-                .iter()
-                .map(|id| chunks.get(id).copied().context("pack member is missing"))
-                .collect::<Result<Vec<_>>>()?;
-            super::insert_pack_members(pack.id, members.into_iter())
-                .build()
-                .execute(&mut *db)
-                .await?;
+            super::write_pack_index(&mut *db, pack.id, &out.entries).await?;
         } else if let Some(chunk) = &out.independent {
             sqlx::query("UPDATE chunk_encodings SET standalone_size=?,standalone_compressed=? WHERE encoding_id=? AND chunk_id=? AND location_id=? AND owner_task=? AND state='uploading'").bind(chunk.stored_size).bind(chunk.compressed).bind(chunk.encoding_id).bind(chunk.id).bind(chunk.location_id).bind(task).execute(&mut *db).await?;
             super::refresh_encoding_fingerprint(&mut *db, chunk.encoding_id).await?;

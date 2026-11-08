@@ -1,5 +1,27 @@
 use super::*;
 
+pub(in super::super) async fn pack_index_rows(
+    db: &mut sqlx::MySqlConnection,
+    pack: Id,
+    chunk: Option<Id>,
+) -> Result<Vec<(Id, crate::content::pack::frame::Entry)>> {
+    let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT m.chunk_id,c.uuid,c.hash,c.raw_size,m.ordinal,m.offset_bytes,m.encoding_uuid,m.encoded_size,m.compressed,m.encryption_algorithm,m.block_key_id,m.nonce FROM pack_members m JOIN chunks c ON c.id=m.chunk_id WHERE m.pack_id=",
+    );
+    query.push_bind(pack);
+    if let Some(chunk) = chunk {
+        query.push(" AND m.chunk_id=").push_bind(chunk);
+    }
+    query
+        .push(" ORDER BY m.ordinal LIMIT 4097")
+        .build_query_as::<crate::model::physical::PackMemberRow>()
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .map(crate::model::physical::PackMemberRow::entry)
+        .collect()
+}
+
 #[async_trait::async_trait]
 impl PhysicalStore for Backend {
     async fn recover_memory(&self, boot: Uuid) -> Result<()> {
@@ -146,6 +168,13 @@ impl PhysicalStore for Backend {
         .fetch_optional(&self.pool)
         .await?)
     }
+    async fn pack_index(
+        &self,
+        pack: Id,
+        chunk: Option<Id>,
+    ) -> Result<Vec<(Id, crate::content::pack::frame::Entry)>> {
+        pack_index_rows(&mut *self.pool.acquire().await?, pack, chunk).await
+    }
     async fn inspection_members(&self, pack: Id) -> Result<Vec<(Chunk, i64)>> {
         let mut query = sqlx::QueryBuilder::new("SELECT ");
         query.push(CHUNK_COLUMNS).push(",m.offset_bytes FROM pack_members m JOIN chunks c ON c.id=m.chunk_id LEFT JOIN chunk_encodings l ON l.encoding_id=c.current_encoding_id AND l.state='ready' WHERE m.pack_id=").push_bind(pack).push(" ORDER BY m.ordinal LIMIT 4097");
@@ -234,6 +263,8 @@ impl<'r> sqlx::FromRow<'r, sqlx::mysql::MySqlRow> for ReadExtent {
     fn from_row(row: &'r sqlx::mysql::MySqlRow) -> sqlx::Result<Self> {
         Ok(Self {
             demand_pack: sqlx::Row::try_get(row, "demand_pack")?,
+            pack_offset: sqlx::Row::try_get(row, "pack_offset")?,
+            pack_length: sqlx::Row::try_get(row, "pack_length")?,
             extent: sqlx::FromRow::from_row(row)?,
             chunk: sqlx::FromRow::from_row(row)?,
         })
@@ -272,6 +303,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::mysql::MySqlRow> for Pack {
                 compressed: row.try_get("pack_compressed")?,
                 nonce: row.try_get("nonce")?,
                 digest: row.try_get("digest")?,
+                tier_index: None,
                 member_count: row.try_get("member_count")?,
                 state: row.try_get("state")?,
                 created_at: row.try_get("created_at")?,

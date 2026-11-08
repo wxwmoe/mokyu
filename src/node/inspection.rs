@@ -126,6 +126,39 @@ impl Reader {
                 );
                 return Ok(());
             }
+            if let PhysicalSource::Pack(pack) = &snapshot.physical {
+                let memory = self.pack_buffer_budget(&backend, 0, 0).await?;
+                let files = crate::storage::pack_writer::members(
+                    backend.store.backend.clone(),
+                    path,
+                    pack,
+                    &members,
+                    self.gets.clone(),
+                    self.diagnostics.clone(),
+                );
+                futures_util::pin_mut!(files);
+                for entry in &members {
+                    let bytes = files
+                        .try_next()
+                        .await?
+                        .context(codec::IntegrityError::Length)?;
+                    let chunk = entry.chunk(pack)?;
+                    let cpu = self.cpu.clone().acquire_owned().await?;
+                    let held = memory.clone();
+                    let keys = keys.clone();
+                    let pool = self.pool.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let (_cpu, _memory) = (cpu, held);
+                        codec::decode_member(&chunk, bytes, keys.as_ref(), 0, &pool, true).map(drop)
+                    })
+                    .await??;
+                }
+                ensure!(
+                    files.try_next().await?.is_none(),
+                    codec::IntegrityError::Length
+                );
+                return Ok(());
+            }
             let units = (bound as u64 * 4 + self.workspace).div_ceil(1024 * 1024);
             ensure!(
                 units <= u64::from(self.pack_units),
@@ -152,39 +185,7 @@ impl Reader {
                                 }),
                         );
                     }
-                    PhysicalSource::Pack(pack) => {
-                        let decoded = pack::decode(&pack, bytes, keys.as_ref(), &pool)?;
-                        ensure!(
-                            decoded.members.len() == members.len(),
-                            codec::IntegrityError::Metadata
-                        );
-                        for ((id, offset, size, hash), member) in
-                            members.iter().zip(&decoded.members)
-                        {
-                            ensure!(
-                                *id == crate::model::Id::Uuid(member.id)
-                                    && hash.as_slice() == member.hash
-                                    && *size as usize == member.len
-                                    && member.start
-                                        == 12
-                                            + pack::MEMBER_SIZE * members.len()
-                                            + *offset as usize,
-                                codec::IntegrityError::Metadata
-                            );
-                            fills.extend(crate::storage::resource_gate::PRIORITY.sync_scope(
-                                crate::storage::resource_gate::MAINTENANCE,
-                                || {
-                                    files.prepare_fill(
-                                        member.id,
-                                        &decoded.bytes[member.start..member.start + member.len],
-                                        false,
-                                        &profile,
-                                    )
-                                },
-                            ));
-                        }
-                    }
-                    PhysicalSource::Raw(_) => unreachable!(),
+                    PhysicalSource::Pack(_) | PhysicalSource::Raw(_) => unreachable!(),
                 }
                 Ok::<_, anyhow::Error>(fills)
             })

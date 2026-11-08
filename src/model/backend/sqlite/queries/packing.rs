@@ -48,7 +48,7 @@ pub(super) struct PackCandidateRow {
     #[sqlx(flatten)]
     pub(super) row: Mapping,
     pub(super) eligible: bool,
-    pub(super) unit_count: i64,
+    pub(super) shared: bool,
 }
 
 #[async_trait::async_trait]
@@ -153,7 +153,7 @@ impl PackingStore for Backend {
         old: &Pack,
         new: &Pack,
         current: &[Id],
-        members: &[Chunk],
+        members: &[(Id, crate::content::pack::frame::Entry)],
         first: Id,
     ) -> Result<()> {
         transactions::commit_rewrite_pack(
@@ -190,6 +190,10 @@ impl PackingStore for Backend {
     async fn ready_encoding(&self, chunk: Id) -> Result<Option<(Id, Uuid, i32)>> {
         super::pack_work::ready_encoding(&self.read, chunk).await
     }
+    async fn restore_encoding(&self, physical: &Chunk, task: Execution) -> Result<Id> {
+        transactions::restore_member_encoding(&self.write, physical, task).await
+    }
+
     async fn prepare_encoding(&self, physical: &Chunk, task: Execution) -> Result<Id> {
         transactions::prepare_encoding(&self.write, physical, task).await
     }
@@ -276,6 +280,31 @@ impl PackingStore for Backend {
     ) -> Result<Option<Id>> {
         super::pack_work::next_pack_stream(&self.read, after, offset, upper, storage).await
     }
+    async fn reclaim_estimate(&self, pack: Id, groups: &[Vec<Mapping>]) -> Result<i64> {
+        let mut db = self.read.acquire().await?;
+        super::pack_work::reclaim_estimate(&mut db, pack, groups).await
+    }
+    async fn note_repack_decision(&self, task: Execution, detail: Value) -> Result<()> {
+        record_repack_decision(task, detail)
+            .execute(&self.write)
+            .await?;
+        Ok(())
+    }
+    async fn repack_benefit(&self, stream: Id, rows: &[Mapping]) -> Result<i64> {
+        let mut db = self.read.acquire().await?;
+        super::pack_work::repack_benefit(&mut db, stream, rows).await
+    }
+    async fn next_repack_stream(
+        &self,
+        task: Uuid,
+        after: Id,
+        offset: i64,
+        upper: DateTime<Utc>,
+        storage: Uuid,
+    ) -> Result<Option<Id>> {
+        let mut db = self.write.acquire().await?;
+        super::pack_work::next_repack_stream(&mut db, task, after, offset, upper, storage).await
+    }
     async fn advance_pack_task(
         &self,
         task: Execution,
@@ -348,8 +377,13 @@ impl PackingStore for Backend {
         ensure!(node.is_none(), "SQLite does not support cluster nodes");
         transactions::start_unpack(&self.write, pack, all).await
     }
-    async fn insert_pack_members(&self, pack: Id, rows: &[Mapping]) -> Result<()> {
-        transactions::insert_pack_members(&self.write, pack, rows).await
+    async fn insert_pack_members(
+        &self,
+        pack: Id,
+        rows: &[Mapping],
+        entries: &[(Id, crate::content::pack::frame::Entry)],
+    ) -> Result<()> {
+        transactions::insert_pack_members(&self.write, pack, rows, entries).await
     }
     async fn commit_pack_outputs(
         &self,
@@ -371,58 +405,8 @@ impl PackingStore for Backend {
         )
         .await
     }
-    async fn same_references(&self, a: Id, b: Id, distance: i64) -> Result<bool> {
-        Ok(same_references(a, b, distance)
-            .fetch_one(&self.read)
-            .await?)
-    }
-    async fn next_range_pack(
-        &self,
-        storage: Uuid,
-        cutoff: DateTime<Utc>,
-        window: f64,
-        minimum: i64,
-    ) -> Result<Option<Id>> {
-        super::pack_work::next_range_pack(&self.read, storage, cutoff, window, minimum).await
-    }
-    async fn complete_range_task(&self, task: Execution) -> Result<()> {
-        transactions::advance_pack_storage(&self.write, task, 0).await
-    }
-    async fn range_pack_blocked(&self, pack: Id) -> Result<bool> {
-        super::pack_work::range_pack_blocked(&self.read, pack).await
-    }
-    async fn pack_range_totals(&self, pack: Id, window: f64) -> Result<(i64, i64, i64)> {
-        super::pack_work::pack_range_totals(&self.read, pack, window).await
-    }
-    async fn pack_member_hits(&self, pack: Id, window: f64) -> Result<Vec<(Id, i64)>> {
-        super::pack_work::pack_member_hits(&self.read, pack, window).await
-    }
     async fn pack_dimensions(&self, pack: Id) -> Result<(i64, i64, i32)> {
         super::pack_work::pack_dimensions(&self.read, pack).await
-    }
-    async fn range_pack_layout(&self, pack: Id) -> Result<Vec<Mapping>> {
-        super::pack_work::range_pack_layout(&self.read, pack).await
-    }
-    async fn defer_range_repack(
-        &self,
-        stream: Id,
-        window: f64,
-        flush: f64,
-        retry: f64,
-        offset: i64,
-    ) -> Result<()> {
-        super::pack_work::defer_range_repack(&self.write, stream, window, flush, retry, offset)
-            .await
-    }
-
-    async fn record_range(
-        &self,
-        task: Execution,
-        id: Id,
-        processed: usize,
-        decision: Value,
-    ) -> Result<()> {
-        transactions::record_range(&self.write, task, id, processed, decision).await
     }
 }
 
@@ -608,7 +592,7 @@ impl<'r> sqlx::FromRow<'r, SqliteRow> for PackObject {
     }
 }
 
-const PACK_FINGERPRINT: &str = "json_array(hex(k.block_key_id),k.encryption_algorithm,k.pack_compressed,k.member_count,p.compression_enabled,p.compression_strategy,p.compression_level,p.compression_sample_level,p.compression_min_savings_percent,p.compression_min_savings_bytes,p.pack_max_size,p.pack_range_enabled,p.pack_range_min_downloads,p.pack_range_min_savings_percent,p.pack_range_min_savings_bytes,'pack')";
+const PACK_FINGERPRINT: &str = "json_array(hex(k.block_key_id),k.encryption_algorithm,k.pack_compressed,k.member_count,p.compression_enabled,p.compression_strategy,p.compression_level,p.compression_sample_level,p.compression_min_savings_percent,p.compression_min_savings_bytes,p.pack_max_size,'pack')";
 
 pub(in super::super) fn lock_pack_layout(ids: &[Id]) -> sqlx::QueryBuilder<Sqlite> {
     let mut query = sqlx::QueryBuilder::new(
@@ -693,21 +677,69 @@ pub(in super::super) fn pack_metadata(pack: &Pack) -> Statement<'_> {
         .bind(pack.stored_size).bind(pack.compressed).bind(&pack.nonce).bind(crate::content::nonce::id(pack.nonce.as_deref())).bind(&pack.digest).bind(pack.id).bind(pack.location_id).bind(pack.storage_id).bind(&pack.algorithm).bind(pack.block_key_id)
 }
 
-pub(in super::super) fn insert_pack_members<'a>(
+pub(in super::super) async fn reserve_member_encoding(
+    db: &mut sqlx::SqliteConnection,
+    c: &Chunk,
+    task: Uuid,
+) -> Result<Id> {
+    crate::content::pack::frame::Encoding::capture(c)?;
+    let previous: Option<(Id, String, Option<Uuid>, Option<i32>, bool, String, Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as("SELECT encoding_id,state,owner_task,standalone_size,standalone_compressed,encryption_algorithm,block_key_id,nonce FROM chunk_encodings WHERE location_id=? AND chunk_id=? AND storage_id=? AND quarantined_at IS NULL")
+        .bind(c.location_id).bind(c.id).bind(c.storage_id).fetch_optional(&mut *db).await?;
+    let counter = crate::content::nonce::id(c.nonce.as_deref());
+    let id = if let Some((id, state, owner, size, compressed, algorithm, key, nonce)) = previous {
+        ensure!(
+            algorithm == c.algorithm
+                && key == c.block_key_id
+                && nonce.as_ref().is_none_or(|n| Some(n) == c.nonce.as_ref())
+                && size.is_none_or(|n| Some(n) == c.stored_size && compressed == c.compressed),
+            "member encoding identity changed"
+        );
+        ensure!(
+            matches!(state.as_str(), "retired" | "deleted")
+                || state == "uploading" && owner == Some(task),
+            "member encoding is in use"
+        );
+        sqlx::query("UPDATE chunk_encodings SET state='uploading',owner_task=?,standalone_size=?,standalone_compressed=?,encryption_algorithm=?,block_key_id=?,nonce=?,nonce_id=?,deleted_at=NULL,stored_at=NULL,unreferenced_at=CAST(unixepoch('subsec')*1000000 AS INTEGER) WHERE encoding_id=?").bind(task).bind(c.stored_size).bind(c.compressed).bind(&c.algorithm)
+            .bind(c.block_key_id).bind(&c.nonce).bind(counter).bind(id).execute(&mut *db).await?;
+        id
+    } else {
+        let inserted = sqlx::query("INSERT INTO chunk_encodings(location_id,chunk_id,storage_id,owner_task,standalone_size,standalone_compressed,encryption_algorithm,block_key_id,nonce,nonce_id,state,unreferenced_at,encoding_fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?,'uploading',CAST(unixepoch('subsec')*1000000 AS INTEGER),'[]')")
+            .bind(c.location_id).bind(c.id).bind(c.storage_id).bind(task).bind(c.stored_size)
+            .bind(c.compressed).bind(&c.algorithm).bind(c.block_key_id).bind(&c.nonce).bind(counter)
+            .execute(&mut *db).await?;
+        let id = inserted.last_insert_rowid().into();
+        id
+    };
+    refresh_encoding_fingerprint(db, id).await?;
+    Ok(id)
+}
+
+pub(in super::super) async fn write_pack_index(
+    db: &mut sqlx::SqliteConnection,
     pack: Id,
-    chunks: impl Iterator<Item = &'a Chunk>,
-) -> sqlx::QueryBuilder<Sqlite> {
-    let mut query =
-        sqlx::QueryBuilder::new("INSERT INTO pack_members(pack_id,ordinal,chunk_id,offset_bytes) ");
-    let mut offset = 0i64;
-    query.push_values(chunks.enumerate(), |mut row, (ordinal, chunk)| {
-        row.push_bind(pack)
-            .push_bind(ordinal as i32)
-            .push_bind(chunk.id)
-            .push_bind(offset);
-        offset += i64::from(chunk.raw_size);
-    });
-    query
+    members: &[(Id, crate::content::pack::frame::Entry)],
+) -> Result<()> {
+    for batch in members.chunks(512) {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "INSERT INTO pack_members(pack_id,ordinal,chunk_id,offset_bytes,encoding_uuid,encoded_size,compressed,encryption_algorithm,block_key_id,nonce) ",
+        );
+        query.push_values(batch, |mut row, (id, member)| {
+            let position = &member.position;
+            let encoding = &position.encoding;
+            row.push_bind(pack)
+                .push_bind(position.ordinal as i32)
+                .push_bind(*id)
+                .push_bind(position.offset as i64)
+                .push_bind(encoding.location_id)
+                .push_bind(encoding.stored_size)
+                .push_bind(encoding.compressed)
+                .push_bind(&encoding.algorithm)
+                .push_bind(encoding.block_key_id)
+                .push_bind(&encoding.nonce);
+        });
+        query.build().execute(&mut *db).await?;
+    }
+    Ok(())
 }
 
 pub(in super::super) fn pack_member_ids(pack: Id) -> Scalar<'static, Id> {
@@ -717,7 +749,7 @@ pub(in super::super) fn pack_member_ids(pack: Id) -> Scalar<'static, Id> {
 
 pub(in super::super) fn pack_layout_bytes(ids: &[Id]) -> sqlx::QueryBuilder<Sqlite> {
     let mut query = sqlx::QueryBuilder::new(
-        "SELECT CAST(COALESCE(SUM(bytes),0) AS INTEGER) FROM (SELECT standalone_size bytes FROM chunk_encodings WHERE state='ready' AND chunk_id IN ",
+        "SELECT CAST(COALESCE(SUM(bytes),0) AS INTEGER) FROM (SELECT standalone_size+8 bytes FROM chunk_encodings WHERE state='ready' AND chunk_id IN ",
     );
     chunk_ids(&mut query, ids);
     query.push(" UNION ALL SELECT stored_size FROM packs WHERE id IN (SELECT pack_id FROM chunks WHERE id IN ");
@@ -727,29 +759,7 @@ pub(in super::super) fn pack_layout_bytes(ids: &[Id]) -> sqlx::QueryBuilder<Sqli
 }
 
 pub(in super::super) fn pack_added_bytes(task: Uuid) -> Scalar<'static, i64> {
-    sqlx::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS INTEGER) FROM (SELECT stored_size bytes FROM packs WHERE owner_task=? AND state='preparing' UNION ALL SELECT standalone_size FROM chunk_encodings WHERE owner_task=? AND state='uploading') physical").bind(task).bind(task)
-}
-
-pub(in super::super) fn pack_task_policy(task: Uuid) -> Rows<'static, (bool, bool)> {
-    sqlx::query_as("SELECT task_type IN ('upload','cache_flush'),COALESCE(task_type='pack' AND json_extract(detail,'$.policy')='range',FALSE) FROM tasks WHERE id=?").bind(task)
-}
-
-pub(in super::super) fn pack_exclusive(
-    ids: &[Id],
-    cooldown: f64,
-    window: f64,
-    flush: f64,
-) -> sqlx::QueryBuilder<Sqlite> {
-    let mut query = sqlx::QueryBuilder::new(
-        "SELECT NOT EXISTS(SELECT 1 FROM chunks c CROSS JOIN access_state a WHERE c.id IN ",
-    );
-    chunk_ids(&mut query, ids);
-    query.push(" AND ((SELECT COUNT(*) FROM extents WHERE chunk_id=c.id)<>1 OR NOT COALESCE(c.repack_after<=CAST(unixepoch('subsec')*1000000 AS INTEGER),TRUE) OR (c.split_at IS NOT NULL AND c.reference_changed_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)-").push_bind((cooldown*1_000_000.) as i64)
-        .push(") OR (c.range_split_at IS NOT NULL AND (a.coverage_since IS NULL OR a.coverage_since>CAST((CAST(unixepoch('subsec')*1000000 AS INTEGER)-").push_bind((window*1_000_000.) as i64)
-        .push(")/3600000000 AS INTEGER)*3600000000 OR a.flushed_at IS NULL OR a.flushed_at<CAST(unixepoch('subsec')*1000000 AS INTEGER)-").push_bind((flush*1_000_000.) as i64)
-        .push(" OR EXISTS(SELECT 1 FROM chunk_access_windows w WHERE w.chunk_id=c.id AND w.range_read_count>0 AND w.window_start>=CAST((CAST(unixepoch('subsec')*1000000 AS INTEGER)-").push_bind((window*1_000_000.) as i64)
-        .push(")/3600000000 AS INTEGER)*3600000000)))))");
-    query
+    sqlx::query_scalar("SELECT CAST(COALESCE(SUM(bytes),0) AS INTEGER) FROM (SELECT stored_size bytes FROM packs WHERE owner_task=? AND state='preparing' UNION ALL SELECT standalone_size+8 FROM chunk_encodings WHERE owner_task=? AND state='uploading') physical").bind(task).bind(task)
 }
 
 pub(in super::super) fn publish_prepared_pack(pack: Id, task: Uuid) -> Statement<'static> {
@@ -786,12 +796,11 @@ pub(in super::super) fn publish_pack_layout(
     pack: Option<Id>,
     split: bool,
     cooldown: f64,
-    range: bool,
 ) -> sqlx::QueryBuilder<Sqlite> {
     let mut query = sqlx::QueryBuilder::new("UPDATE chunks SET pack_id=");
     query.push_bind(pack).push(",split_at=IIF(").push_bind(split).push(",CAST(unixepoch('subsec')*1000000 AS INTEGER),split_at),repack_after=IIF(").push_bind(split)
         .push(",MAX(COALESCE(repack_after,CAST(unixepoch('subsec')*1000000 AS INTEGER)),CAST(unixepoch('subsec')*1000000 AS INTEGER)+").push_bind((cooldown*1_000_000.) as i64)
-        .push("),repack_after),range_split_at=CASE WHEN ").push_bind(range).push(" THEN CAST(unixepoch('subsec')*1000000 AS INTEGER) WHEN ").push_bind(!split && pack.is_some()).push(" THEN NULL ELSE range_split_at END WHERE id IN ");
+        .push("),repack_after) WHERE id IN ");
     chunk_ids(&mut query, ids);
     query
 }
@@ -812,19 +821,6 @@ pub(in super::super) fn fail_dead_pack_chunks(ids: &[Id]) -> sqlx::QueryBuilder<
     query
 }
 
-pub(in super::super) fn schedule_repacked_streams(
-    ids: &[Id],
-    cooldown: f64,
-) -> sqlx::QueryBuilder<Sqlite> {
-    let mut query = sqlx::QueryBuilder::new(
-        "INSERT INTO pack_maintenance(stream_id,reason,next_check_at) SELECT DISTINCT e.stream_id,'repack',CAST(unixepoch('subsec')*1000000 AS INTEGER)+",
-    );
-    query.push_bind((cooldown*1_000_000.) as i64).push(" FROM extents e JOIN streams s ON s.id=e.stream_id WHERE s.state='ready' AND s.stream_type='object' AND e.chunk_id IN ");
-    chunk_ids(&mut query, ids);
-    query.push(" ON CONFLICT(stream_id) DO UPDATE SET generation=pack_maintenance.generation+1,progress_cursor=0,reason='repack',updated_at=CAST(unixepoch('subsec')*1000000 AS INTEGER),next_check_at=excluded.next_check_at");
-    query
-}
-
 pub(in super::super) fn retire_replaced_packs(ids: &[Id]) -> sqlx::QueryBuilder<Sqlite> {
     let mut query = sqlx::QueryBuilder::new(
         "UPDATE packs AS p SET state='retired',unreferenced_at=CAST(unixepoch('subsec')*1000000 AS INTEGER) WHERE state='ready' AND id IN ",
@@ -834,6 +830,17 @@ pub(in super::super) fn retire_replaced_packs(ids: &[Id]) -> sqlx::QueryBuilder<
     query
 }
 
+pub(in super::super) fn record_repack_decision(
+    task: Execution,
+    detail: Value,
+) -> Statement<'static> {
+    let name = if detail["reason"] == "fewer_origin_reads" {
+        "last_selected_repack"
+    } else {
+        "last_skipped_repack"
+    };
+    sqlx::query("UPDATE tasks SET detail=JSON_SET(detail,?,json(?)) WHERE id=? AND execution_token=? AND state='running'").bind(format!("$.{name}")).bind(detail).bind(task.id).bind(task.token)
+}
 pub(in super::super) fn record_pack_rewrite(task: Uuid, detail: Value) -> Statement<'static> {
     sqlx::query("UPDATE tasks SET detail=JSON_SET(detail,'$.last_rewrite',json(?)) WHERE id=?")
         .bind(detail)
@@ -849,7 +856,7 @@ pub(in super::super) fn active_pack_task(policy: &str) -> Scalar<'_, Uuid> {
 }
 
 pub(in super::super) fn pack_storages(policy: Option<&str>) -> Rows<'_, (Uuid, i64)> {
-    sqlx::query_as("SELECT s.id,p.revision FROM storages s JOIN storage_profiles p ON p.storage_id=s.id WHERE s.enabled AND CASE WHEN ? IN ('pack','repack') THEN p.pack_enabled WHEN ?='range' THEN p.pack_range_enabled ELSE TRUE END ORDER BY s.created_at,s.id").bind(policy).bind(policy)
+    sqlx::query_as("SELECT s.id,p.revision FROM storages s JOIN storage_profiles p ON p.storage_id=s.id WHERE s.enabled AND CASE WHEN ? IN ('pack','repack') THEN p.pack_enabled ELSE TRUE END ORDER BY s.created_at,s.id").bind(policy)
 }
 
 pub(in super::super) fn unpack_storage(pack: Id) -> Rows<'static, (Uuid, i64)> {
@@ -888,7 +895,7 @@ pub(in super::super) fn defer_pack_queue(
     generation: i64,
     later: DateTime<Utc>,
 ) -> Statement<'static> {
-    sqlx::query("UPDATE pack_maintenance SET progress_cursor=0,next_check_at=?,reason='repack' WHERE stream_id=? AND generation=?").bind(later.timestamp_micros()).bind(stream).bind(generation)
+    sqlx::query("UPDATE pack_maintenance SET progress_cursor=0,next_check_at=?,reason='pack' WHERE stream_id=? AND generation=?").bind(later.timestamp_micros()).bind(stream).bind(generation)
 }
 
 pub(in super::super) fn finish_pack_queue(stream: Id, generation: i64) -> Statement<'static> {
@@ -915,15 +922,6 @@ pub(in super::super) fn mark_range_checked(pack: Id) -> Statement<'static> {
     .bind(pack)
 }
 
-pub(in super::super) fn record_range_result(
-    task: Uuid,
-    cursor: String,
-    processed: i64,
-    decision: Value,
-) -> Statement<'static> {
-    sqlx::query("UPDATE tasks SET progress_cursor=?,processed=processed+?,detail=JSON_SET(detail,'$.last_range',json(?),'$.evaluated',COALESCE(CAST(detail->>'$.evaluated' AS INTEGER),0)+1),updated_at=CAST(unixepoch('subsec')*1000000 AS INTEGER) WHERE id=?").bind(cursor).bind(processed).bind(decision).bind(task)
-}
-
 fn rewrite_needed(
     query: &mut sqlx::QueryBuilder<Sqlite>,
     pack: bool,
@@ -937,9 +935,9 @@ fn rewrite_needed(
     });
     query
         .push("json_array(hex(")
-        .push_bind(key)
+        .push_bind(if pack { None } else { key })
         .push("),")
-        .push_bind(algorithm.to_owned());
+        .push_bind(if pack { "none" } else { algorithm }.to_owned());
     query.push(if pack {
         ",k.pack_compressed,k.member_count"
     } else {
@@ -947,17 +945,21 @@ fn rewrite_needed(
     });
     query.push(",p.compression_enabled,p.compression_strategy,p.compression_level,p.compression_sample_level,p.compression_min_savings_percent,p.compression_min_savings_bytes");
     if pack {
-        query.push(",p.pack_max_size,p.pack_range_enabled,p.pack_range_min_downloads,p.pack_range_min_savings_percent,p.pack_range_min_savings_bytes,'pack'");
+        query.push(",p.pack_max_size,'pack'");
     } else {
         query.push(",'standalone'");
     }
     query
         .push(")) OR ((NOT p.compression_enabled OR p.compression_strategy='never') AND ")
         .push(if pack {
-            "k.pack_compressed))"
+            "k.pack_compressed) OR EXISTS (SELECT 1 FROM pack_members m WHERE m.pack_id=k.id AND (m.encryption_algorithm<>"
         } else {
             "l.standalone_compressed))"
         });
+    if pack {
+        query.push_bind(algorithm.to_owned()).push(" OR NOT(m.block_key_id IS ").push_bind(key)
+            .push(") OR ((NOT p.compression_enabled OR p.compression_strategy='never') AND m.compressed))))");
+    }
 }
 
 pub(in super::super) fn rewrite_counts(

@@ -40,12 +40,11 @@ impl App {
     pub(crate) async fn maintenance_schedule(&self) -> Result<Vec<(&'static str, u64, bool)>> {
         let profiles = self.storage_profiles.enabled_profiles().await?;
         let mut schedule = Vec::new();
-        for policy in ["pack", "reuse", "reclaim", "repack", "range"] {
+        for policy in ["pack", "reclaim"] {
             let minimum = profiles
                 .iter()
                 .filter(|profile| match policy {
-                    "pack" | "repack" => profile.pack_enabled && self.pack_creation_allowed(),
-                    "range" => profile.pack_range_enabled,
+                    "pack" => profile.pack_enabled && self.pack_creation_allowed(),
                     _ => true,
                 })
                 .map(|profile| profile.maintenance_interval(policy))
@@ -69,7 +68,19 @@ impl App {
         let schedule = self.maintenance_schedule().await?;
         let profiles = self.storage_profiles.enabled_profiles().await?;
         let configured = profiles.iter().any(|profile| profile.pack_enabled);
+        rows.retain(|row| {
+            row["policy"] == "repack"
+                || schedule
+                    .iter()
+                    .any(|(policy, _, _)| row["policy"] == *policy)
+        });
         for row in &mut rows {
+            if row["policy"] == "repack" {
+                row["enabled"] = json!(configured && self.pack_creation_allowed());
+                row["interval_seconds"] = json!(0);
+                row["next_run_at"] = Value::Null;
+                continue;
+            }
             let (_, seconds, enabled) = schedule
                 .iter()
                 .copied()
@@ -111,11 +122,12 @@ impl App {
     }
 
     pub async fn maintenance_change(&self, policy: &str, paused: bool) -> Result<Value> {
-        if !self
-            .maintenance_schedule()
-            .await?
-            .iter()
-            .any(|(k, _, _)| *k == policy)
+        if policy != "repack"
+            && !self
+                .maintenance_schedule()
+                .await?
+                .iter()
+                .any(|(k, _, _)| *k == policy)
         {
             return Err(s3s::s3_error!(InvalidArgument, "unknown maintenance policy").into());
         }
@@ -251,8 +263,7 @@ async fn schedule(app: &App) -> Result<Duration> {
             continue;
         }
         let due = age.is_none_or(|age| age >= interval as f64);
-        let changed = policy == "reuse" && app.maintenance_store.reuse_due().await?;
-        let remaining = if due || changed {
+        let remaining = if due {
             let result = if matches!(policy, "gc" | "cleanup") {
                 app.maintenance_start(policy).await
             } else {
@@ -289,11 +300,10 @@ pub async fn run(app: Arc<App>) -> Result<()> {
             app.maintenance.load(Ordering::Acquire),
             app.pack_creation_paused.load(Ordering::Acquire),
         );
-        let due = state.as_ref().is_none_or(|(revision, reuse, now)| {
-            *reuse
-                || previous
-                    .as_ref()
-                    .is_none_or(|(old, old_flags)| old != revision || *old_flags != flags)
+        let due = state.as_ref().is_none_or(|(revision, now)| {
+            previous
+                .as_ref()
+                .is_none_or(|(old, old_flags)| old != revision || *old_flags != flags)
                 || next.is_none_or(|next| next <= *now)
         });
         if due {
@@ -311,7 +321,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
                 if let Some(leader) = leader {
                     leader.finish().await?;
                 }
-                if let Some((revision, _, now)) = &state {
+                if let Some((revision, now)) = &state {
                     previous = Some((revision.clone(), flags));
                     next = Some(*now + chrono::TimeDelta::milliseconds(delay.as_millis() as i64));
                 }
@@ -319,7 +329,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         }
         // Database time also detects clock changes without extending the recovery scan.
         let delay = state
-            .and_then(|(_, _, now)| next.map(|next| next - now))
+            .and_then(|(_, now)| next.map(|next| next - now))
             .and_then(|remaining| remaining.to_std().ok())
             .filter(|delay| !delay.is_zero())
             .unwrap_or(Duration::from_secs(1))

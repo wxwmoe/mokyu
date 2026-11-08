@@ -92,18 +92,14 @@ pub(in super::super) async fn scan(
     }
     if let Some(Json(Input::Pack { pack, members })) = unit.input.as_ref() {
         if unit.state == "selected" && members.is_empty() {
-            let members = q::members(unit.id)
+            let members = q::members(unit.id, pack.id)
                 .fetch_all(&mut **db)
                 .await?
                 .into_iter()
-                .map(|(id, uuid, offset, size, hash)| {
-                    Ok(crate::model::transfer::Member {
-                        id,
-                        uuid,
-                        offset: u64::try_from(offset)?,
-                        size: u32::try_from(size)?,
-                        hash,
-                    })
+                .map(|row| {
+                    let (id, mut entry) = row.entry()?;
+                    pack.resolve_entry(&mut entry)?;
+                    Ok(crate::model::transfer::Member::from((id, entry)))
                 })
                 .collect::<Result<Vec<_>>>()?;
             let input = Input::Pack {
@@ -560,10 +556,8 @@ pub(in super::super) async fn copied(
         }
     }
     if !rows.is_empty() {
-        super::super::transactions::publish_pack_outputs_in(
-            db, task, &rows, outputs, false, false, 0., "0s",
-        )
-        .await?;
+        super::super::transactions::publish_pack_outputs_in(db, task, &rows, outputs, false, 0.)
+            .await?;
     }
     super::super::transactions::require_sources(db, Some(plan.candidate), &[]).await?;
     base::resize_writing_stream(plan.candidate, plan.prepared.end as i64)

@@ -94,6 +94,31 @@ pub fn validate_metadata(c: &Chunk, keys: &dyn KeySource) -> Result<()> {
     Ok(())
 }
 
+pub(crate) mod digest {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        if bytes.len() != 32 {
+            return Err(serde::ser::Error::custom("invalid BLAKE3 length"));
+        }
+        serializer.serialize_str(&STANDARD_NO_PAD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: TryFrom<Vec<u8>>,
+    {
+        let value = String::deserialize(deserializer)?;
+        if value.len() != 43 {
+            return Err(D::Error::custom("invalid BLAKE3 length"));
+        }
+        let bytes = STANDARD_NO_PAD.decode(value).map_err(D::Error::custom)?;
+        T::try_from(bytes).map_err(|_| D::Error::custom("invalid BLAKE3 digest"))
+    }
+}
+
 #[derive(Clone, serde::Deserialize, Serialize)]
 pub struct Chunk {
     pub id: Id,
@@ -363,7 +388,39 @@ pub fn decode_read(
     compression: &crate::content::compression::Pool,
     verify: bool,
 ) -> Result<(Bytes, Bytes)> {
-    let encoded = open(c, encoded, keys)?;
+    decoded(
+        c,
+        open(c, encoded, keys)?,
+        min_savings_percent,
+        compression,
+        verify,
+    )
+}
+
+pub(crate) fn decode_member(
+    c: &Chunk,
+    body: Vec<u8>,
+    keys: &dyn KeySource,
+    min_savings_percent: u8,
+    compression: &crate::content::compression::Pool,
+    verify: bool,
+) -> Result<(Bytes, Bytes)> {
+    decoded(
+        c,
+        open_body(c, body, keys)?,
+        min_savings_percent,
+        compression,
+        verify,
+    )
+}
+
+fn decoded(
+    c: &Chunk,
+    encoded: Vec<u8>,
+    min_savings_percent: u8,
+    compression: &crate::content::compression::Pool,
+    verify: bool,
+) -> Result<(Bytes, Bytes)> {
     let plain = Bytes::from(encoded);
     let raw = decode_cache_read(c, plain.clone(), c.compressed, compression, verify)?;
     let cache = if cache_compressed(c, min_savings_percent) {

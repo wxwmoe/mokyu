@@ -162,7 +162,6 @@ async fn sqlite_content_contract() -> Result<()> {
     let (reused, existing) = backend.allocate(chunk(storage, first, 1)).await?;
     assert!(existing);
     assert_eq!(reused.id, physical.id);
-    assert!(!backend.can_stage_reuse(physical.id).await?);
     backend.reference(first, 32, physical.id, 32).await?;
     let all = backend.extents_for_copy(first, 0).await?;
     assert_eq!(all.len(), 2);
@@ -326,10 +325,11 @@ async fn sqlite_content_contract() -> Result<()> {
         .await?;
     assert!(backend.pending_only(physical.id).await?);
     let pack_location = Uuid::new_v4();
-    let pack=sqlx::query("INSERT INTO packs(location_id,storage_id,encryption_algorithm,raw_size,stored_size,member_count,state,pack_fingerprint) VALUES(?,?,'none',64,64,2,'ready',?)").bind(pack_location).bind(storage).bind("[]").execute(db).await?.last_insert_rowid();
-    sqlx::query("INSERT INTO pack_members(pack_id,ordinal,chunk_id,offset_bytes) VALUES(?,0,?,0)")
+    let pack=sqlx::query("INSERT INTO packs(location_id,storage_id,encryption_algorithm,raw_size,stored_size,member_count,state,pack_fingerprint) VALUES(?,?,'none',64,72,2,'ready',?)").bind(pack_location).bind(storage).bind("[]").execute(db).await?.last_insert_rowid();
+    sqlx::query("INSERT INTO pack_members(pack_id,ordinal,chunk_id,offset_bytes,encoding_uuid,encoded_size,compressed,encryption_algorithm) VALUES(?,0,?,8,?,32,FALSE,'none')")
         .bind(pack)
         .bind(physical.id)
+        .bind(physical.location_id)
         .execute(db)
         .await?;
     sqlx::query("UPDATE chunks SET pack_id=? WHERE id=?")
@@ -343,7 +343,7 @@ async fn sqlite_content_contract() -> Result<()> {
     assert!(
         matches!(backend.source(physical.id, false).await?,PhysicalSource::Pack(p) if p.id==pack.into())
     );
-    assert_eq!(backend.inspection_members(pack.into()).await?[0].1, 0);
+    assert_eq!(backend.inspection_members(pack.into()).await?[0].1, 8);
     assert!(backend.inspection(task, pack.into()).await?.is_none());
     backend.record_inspection(task, pack.into(), None).await?;
     backend
@@ -356,7 +356,6 @@ async fn sqlite_content_contract() -> Result<()> {
         .bind(physical.id)
         .execute(db)
         .await?;
-    assert!(backend.can_stage_reuse(physical.id).await?);
     super::queries::publish_stream(first).execute(db).await?;
     assert_eq!(
         backend.current(bucket, &key).await?.http_compression,

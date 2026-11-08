@@ -18,6 +18,8 @@ pub(crate) mod marker;
 mod memory;
 pub(crate) mod model;
 mod multipart;
+pub(crate) mod pack_ranges;
+pub(crate) mod pack_writer;
 mod partial_map;
 pub(crate) mod permits;
 pub(crate) mod profile;
@@ -207,6 +209,7 @@ async fn build_store(
         None
     };
     let backend = StoreBackend {
+        pack_cleanup: Default::default(),
         local_write_policy: Default::default(),
         buffered_backend,
         profile: Arc::new(profile.clone()),
@@ -759,12 +762,10 @@ impl Storage {
                 .compression_config(&self.compression_idle_timeout)
                 .workspace_bytes()?;
             let maximum = config::bytes(&profile.pack_max_size)?;
-            let payload = maximum
-                + 12
-                + crate::content::pack::MEMBER_SIZE as u64 * (maximum / codec::MIN as u64 + 1);
             if workspace > self.compression_workspace
                 || (profile.pack_enabled
-                    && (payload * 4 + workspace).div_ceil(1024 * 1024)
+                    && crate::content::pack::buffer_bytes(0, maximum, workspace)
+                        .div_ceil(1024 * 1024)
                         > u64::from(self.pack_memory_units))
             {
                 self.restart_required.store(true, Ordering::Release);
@@ -801,6 +802,9 @@ impl Storage {
         if let Some(mut backend) = backend {
             if let Some(previous) = targets.get(&storage_id) {
                 backend.local_write_policy = previous.local_write_policy.clone();
+                if backend.raw_root == previous.raw_root {
+                    backend.pack_cleanup = previous.pack_cleanup.clone();
+                }
             }
             backend.reuse_gates(&mut self.store_gates.lock().unwrap());
             if let Some(root) = &backend.raw_root {
@@ -1066,6 +1070,12 @@ impl Storage {
             let mut authorized = target.identity_marker.clone();
             authorized["metadata_journal"] = serde_json::to_value(intent)?;
             marker::verify(&document.value, &authorized)?;
+        }
+        if let Some(root) = target.raw_root.as_ref().and_then(|path| path.parent()) {
+            target
+                .pack_cleanup
+                .get_or_try_init(|| pack_writer::recover_local(root))
+                .await?;
         }
         target.identity_ready.store(true, Ordering::Release);
         Ok(())
@@ -2256,38 +2266,33 @@ impl Storage {
                 ))
             }
             Source::Pack(pack, _pin) => {
-                if let Some(context) = context {
-                    let mut current = context.pack.lock().await;
-                    if let Some(loaded) = current
-                        .as_ref()
-                        .filter(|p| p.pack.id == pack.id && (!verify || p.verified))
-                    {
-                        loaded.touch(c, context.observe, context.range);
-                        return Ok((
-                            loaded.data.chunk(c)?,
-                            Some(loaded.clone()),
-                            c.raw_size as usize,
-                            cache::ReadTrace::pack(loaded, c, false),
-                        ));
-                    }
-                    *current = None;
-                    let loaded = self.load_pack_read(pack, verify).await?;
-                    loaded.touch(c, context.observe, context.range);
-                    let raw = loaded.data.chunk(c)?;
-                    *current = Some(loaded.clone());
-                    let trace = cache::ReadTrace::pack(&loaded, c, true);
-                    Ok((raw, Some(loaded), c.raw_size as usize, trace))
-                } else {
-                    let loaded = self.load_pack_read(pack, verify).await?;
-                    loaded.touch(c, false, false);
-                    let trace = cache::ReadTrace::pack(&loaded, c, true);
-                    Ok((
-                        loaded.data.chunk(c)?,
-                        Some(loaded),
-                        c.raw_size as usize,
-                        trace,
-                    ))
+                let entry = self.pack_entry(&pack, c).await?;
+                self.ensure_key_loaded(entry.position.encoding.block_key_id)
+                    .await?;
+                let body = self
+                    .read_pack_body(&pack, &entry, context.map(|ctx| &ctx.ranges))
+                    .await?;
+                let pool = self.compression_for(pack.storage_id)?.0;
+                let keys = self.secrets.clone();
+                let permit = self.cpu.clone().acquire_owned().await?;
+                let trace = cache::ReadTrace {
+                    source: Some(crate::model::tiering::Source::Pack {
+                        pack: pack.location_id,
+                        member: c.uuid,
+                    }),
+                    origin: true,
+                };
+                let raw = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    crate::content::pack::frame::decode_entry(
+                        &pack, &entry, body, &keys, &pool, verify,
+                    )
+                })
+                .await??;
+                if verify {
+                    self.fill_read(c, raw.clone(), None);
                 }
+                Ok((raw, None, c.raw_size as usize, trace))
             }
         }
     }
@@ -2341,6 +2346,37 @@ impl Storage {
             .acquire_many_owned(units as u32)
             .await?)
     }
+    pub(crate) fn conversion_buffers(&self, wanted: usize, local: bool) -> (usize, u64) {
+        let room = (u64::from(self.pack_memory_units) * 1024 * 1024).saturating_sub(
+            crate::content::pack::buffer_bytes(0, 0, self.compression_workspace),
+        );
+        let output = if local {
+            0
+        } else {
+            (wanted as u64 + crate::content::pack::MAX_MEMBERS as u64 * 16 + 8)
+                .min(crate::content::pack::SINGLE_PUT as u64)
+                .min(room / 2)
+        };
+        let bytes = (wanted as u64).min(room - output);
+        (bytes as usize, bytes + output)
+    }
+    pub(crate) async fn pack_buffers(
+        &self,
+        buffered: u64,
+    ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let units = crate::content::pack::buffer_bytes(buffered, 0, self.compression_workspace)
+            .div_ceil(1024 * 1024);
+        ensure!(
+            units <= u64::from(self.pack_memory_units),
+            "pack buffers exceed available memory budget"
+        );
+        Ok(Arc::new(
+            self.pack_work
+                .clone()
+                .acquire_many_owned(u32::try_from(units)?)
+                .await?,
+        ))
+    }
     pub async fn pack_work(&self, size: usize) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
         let units = (size as u64 * 4 + self.compression_workspace).div_ceil(1024 * 1024);
         ensure!(
@@ -2357,43 +2393,162 @@ impl Storage {
     pub(crate) fn http_work(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.pack_work.clone().try_acquire_many_owned(32).ok()
     }
-    pub async fn encode_pack(
+    async fn pack_entry(
         &self,
-        mut p: crate::content::pack::Pack,
-        members: Vec<(Chunk, Bytes)>,
-        strategy: crate::content::compression::Strategy,
-        should_try: bool,
-        memory: &Arc<tokio::sync::OwnedSemaphorePermit>,
-        accepted: Option<&crate::content::compression::Config>,
-    ) -> Result<(crate::content::pack::Pack, Vec<u8>)> {
-        let (pool, compression_enabled, _) = self.encoding_compression(p.storage_id, accepted)?;
-        p.nonce = self
-            .encoding_nonce(
-                &p.algorithm,
-                p.block_key_id,
-                p.created_at,
-                crate::content::nonce::PACK,
+        pack: &crate::content::pack::Pack,
+        chunk: &Chunk,
+    ) -> Result<crate::content::pack::frame::Entry> {
+        let entries = self.physical.pack_index(pack.id, Some(chunk.id)).await?;
+        let [(_, entry)] = entries.as_slice() else {
+            anyhow::bail!(codec::IntegrityError::Metadata)
+        };
+        ensure!(
+            entry.uuid == chunk.uuid
+                && entry.raw_size == chunk.raw_size
+                && entry.hash.as_slice() == chunk.hash,
+            codec::IntegrityError::Metadata
+        );
+        let mut entry = entry.clone();
+        pack.resolve_entry(&mut entry)?;
+        Ok(entry)
+    }
+
+    async fn read_pack_body(
+        &self,
+        pack: &crate::content::pack::Pack,
+        entry: &crate::content::pack::frame::Entry,
+        window: Option<&pack_ranges::Window>,
+    ) -> Result<Vec<u8>> {
+        let storage = pack.storage_id.context("pack has no store")?;
+        let size = u64::try_from(pack.stored_size.context(codec::IntegrityError::Metadata)?)?;
+        let span = entry
+            .position
+            .range(entry.raw_size, size, pack.member_count)?;
+        let fetch = |range: std::ops::Range<u64>| async move {
+            self.ensure_storage_verified(storage).await?;
+            let target = self.store_backend(storage)?;
+            let _permit = target.reads.acquire().await?;
+            self.read_path_permitted(
+                storage,
+                &self.pack_path_for(storage, pack.address())?,
+                (range.end - range.start) as usize,
+                Some((range, size)),
+            )
+            .await
+        };
+        match window {
+            Some(window) => window.read(pack, span, size, &self.pack_work, fetch).await,
+            None => fetch(span).await,
+        }
+    }
+
+    pub(crate) async fn member_file(&self, chunk: &Chunk) -> Result<(Chunk, Bytes)> {
+        match self.source(chunk.id, false).await? {
+            Source::Chunk(physical, _pin) => {
+                let file = self.read_backend(&physical).await?;
+                self.ensure_key_loaded(physical.block_key_id).await?;
+                self.decode(&physical, file.clone()).await?;
+                Ok((physical, file.into()))
+            }
+            Source::Pack(pack, _pin) => {
+                let entry = self.pack_entry(&pack, chunk).await?;
+                let body = self.read_pack_body(&pack, &entry, None).await?;
+                let mut physical = chunk.clone();
+                entry.position.encoding.apply(&mut physical)?;
+                self.ensure_key_loaded(physical.block_key_id).await?;
+                let mut file = Vec::with_capacity(codec::FILE_HEADER.len() + body.len());
+                file.extend_from_slice(codec::FILE_HEADER);
+                file.extend_from_slice(&body);
+                self.decode(&physical, file.clone()).await?;
+                Ok((physical, file.into()))
+            }
+        }
+    }
+
+    pub(crate) fn pack_members<'a>(
+        &'a self,
+        pack: &'a crate::content::pack::Pack,
+        entries: &'a [crate::content::pack::frame::Entry],
+    ) -> impl futures_util::Stream<Item = Result<Vec<u8>>> + 'a {
+        async_stream::try_stream! {
+            let storage=pack.storage_id.context("pack has no store")?;
+            self.ensure_storage_verified(storage).await?;
+            let target=self.store_backend(storage)?;
+            let _read=target.reads.acquire().await?;
+            let mut operation=self.operations[0].begin();
+            let path=self.pack_path_for(storage,pack.address())?;
+            let chunks=pack_writer::members(target.backend.clone(),path,pack,entries,self.backend_gets.clone(),self.diagnostics.clone());
+            futures_util::pin_mut!(chunks);
+            while let Some(result)=chunks.next().await {
+                if result.is_err(){operation.finish(true);}
+                yield result?;
+            }
+            operation.finish(false);
+            let size=u64::try_from(pack.stored_size.context(codec::IntegrityError::Length)?)?;
+            self.operations[0].bytes(size);
+            self.backend_read_bytes.fetch_add(size,Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) async fn store_pack_members(
+        &self,
+        mut pack: crate::content::pack::Pack,
+        files: impl futures_util::Stream<Item = Result<(Chunk, Bytes)>>,
+        metadata: &dyn crate::model::packing::PackingStore,
+    ) -> Result<(
+        crate::content::pack::Pack,
+        Vec<(Id, crate::content::pack::frame::Entry)>,
+    )> {
+        use crate::content::pack::frame;
+        let storage = pack.storage_id.context("pack has no store")?;
+        self.ensure_storage_verified(storage).await?;
+        let target = self.store_backend(storage)?;
+        let _write = target.writes.acquire().await?;
+        self.background_writable()?;
+        let mut operation = self.operations[1].begin();
+        self.backend_puts.fetch_add(1, Ordering::Relaxed);
+        let result = async {
+            #[cfg(feature = "fault-injection")]
+            crate::faults::point("storage-put-permitted").await;
+            let path = self.pack_path_for(storage, pack.address())?;
+            let upper = pack.raw_size as usize
+                + 8
+                + pack.member_count as usize * crate::content::pack::MAX_MEMBER_TAG;
+            let mut writer = pack_writer::Writer::new(
+                target.backend.clone(),
+                path,
+                target.raw_root.as_ref().and_then(|p| p.parent()),
+                upper,
             )
             .await?;
-        let memory = memory.clone();
-        let permit = self.cpu.clone().acquire_owned().await?;
-        let secrets = self.secrets.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _memory = memory;
+            {
+                let _space = self.local_space(&target, frame::HEADER.len() as u64)?;
+                writer.put(Bytes::from_static(frame::HEADER)).await?;
+            }
+            let mut builder = frame::Builder::new();
+            let mut entries = Vec::with_capacity(pack.member_count as usize);
+            futures_util::pin_mut!(files);
+            while let Some((chunk, file)) = files.try_next().await? {
+                let (position, body) = builder.append(&chunk, &file)?;
+                let _space = self.local_space(&target, body.len() as u64)?;
+                entries.push((chunk.id, frame::Entry::new(&chunk, position)?));
+                writer.put(file.slice(codec::FILE_HEADER.len()..)).await?;
+            }
+            let (size, digest) = builder.finish(pack.raw_size, pack.member_count)?;
+            pack.stored_size = Some(i64::try_from(size)?);
+            pack.digest = Some(digest.as_bytes().to_vec());
+            metadata.pack_metadata(&pack).await?;
             #[cfg(feature = "fault-injection")]
-            crate::faults::blocking("pack-encode");
-            crate::content::pack::encode(
-                p,
-                &members,
-                &secrets,
-                &pool,
-                strategy,
-                should_try && compression_enabled,
-                None,
-            )
-        })
-        .await?
+            crate::faults::point("pack-prepared").await;
+            self.background_writable()?;
+            writer.finish().await?;
+            self.operations[1].bytes(size);
+            self.backend_write_bytes.fetch_add(size, Ordering::Relaxed);
+            Ok((pack, entries))
+        }
+        .await;
+        operation.finish(result.is_err());
+        result
     }
     pub(crate) async fn encoding_nonce(
         &self,
@@ -2546,7 +2701,23 @@ impl Storage {
                     let target = self.store_backend(storage_id)?;
                     target.reads.local.refresh();
                     self.ensure_storage_verified(storage_id).await?;
-                    self.ensure_key_loaded(p.block_key_id).await?;
+                    let entries: Vec<_> = self
+                        .physical
+                        .pack_index(p.id, None)
+                        .await?
+                        .into_iter()
+                        .map(|(_, mut entry)| {
+                            p.resolve_entry(&mut entry)?;
+                            Ok(entry)
+                        })
+                        .collect::<Result<_>>()?;
+                    for key in entries
+                        .iter()
+                        .filter_map(|entry| entry.position.encoding.block_key_id)
+                        .collect::<std::collections::HashSet<_>>()
+                    {
+                        self.ensure_key_loaded(Some(key)).await?;
+                    }
                     let memory = self.pack_memory(p.payload_size()?).await?;
                     let read_permit = target
                         .reads
@@ -2559,6 +2730,7 @@ impl Storage {
                             storage_id,
                             &self.pack_path_for(storage_id, p.address())?,
                             p.payload_size()? + 16,
+                            None,
                         )
                         .await?;
                     drop(read_permit);
@@ -2571,8 +2743,8 @@ impl Storage {
                         let _permit = permit;
                         #[cfg(feature = "fault-injection")]
                         crate::faults::blocking("pack-decode");
-                        let data = crate::content::pack::decode_read(
-                            &pack, encoded, &secrets, &pool, verify,
+                        let data = crate::content::pack::decode_index(
+                            &pack, encoded, &entries, &secrets, &pool, verify,
                         )
                         .inspect_err(|e| diagnostics.content(e))?;
                         Ok::<_, anyhow::Error>((data, memory))
@@ -2591,17 +2763,6 @@ impl Storage {
                         live.retain(|_, v| v.strong_count() > 0);
                         live.insert((p.id, verify), Arc::downgrade(&loaded));
                     }
-                    if verify && let Ok(permit) = self.fills.clone().try_acquire_owned() {
-                        let storage = self.clone();
-                        let loaded = loaded.clone();
-                        let priority = lock.priority.load(Ordering::Relaxed);
-                        tokio::spawn(resource_gate::PRIORITY.scope(priority, async move {
-                            let _permit = permit;
-                            if let Err(e) = storage.fill_pack(&loaded).await {
-                                tracing::warn!(error=%e,"pack cache fill failed");
-                            }
-                        }));
-                    }
                     Ok(loaded)
                 }
                 .await;
@@ -2612,13 +2773,6 @@ impl Storage {
             .as_ref()
             .map(Arc::clone)
             .map_err(|e| anyhow::anyhow!("pack read failed: {e:#}"))
-    }
-    async fn fill_pack(self: &Arc<Self>, loaded: &LoadedPack) -> Result<()> {
-        let chunks: Vec<Chunk> = self.physical.pack_chunks(loaded.pack.id).await?;
-        for c in chunks {
-            self.fill_raw(&c, loaded.data.chunk(&c)?).await?;
-        }
-        Ok(())
     }
     pub async fn fill_raw(&self, c: &Chunk, raw: Bytes) -> Result<()> {
         if self.has_pending(c) || !self.local_cache(c.storage_id)?.enabled {
@@ -2741,6 +2895,12 @@ impl Storage {
             crate::model::Error::OperationAborted
         );
         self.check_storage_inner(&target).await?;
+        if let Some(root) = target.raw_root.as_ref().and_then(|path| path.parent()) {
+            target
+                .pack_cleanup
+                .get_or_try_init(|| pack_writer::recover_local(root))
+                .await?;
+        }
         target.identity_ready.store(true, Ordering::Release);
         Ok(target.is_local)
     }
@@ -2822,7 +2982,7 @@ impl Storage {
                 *physical_detail = serde_json::json!({"source":"pack","pack_id":p.id.to_string(),"location_id":p.location_id});
                 p.validate(&self.secrets)
                     .inspect_err(|e| self.diagnostics.content(e))?;
-                let capacity = p.payload_size().context(codec::IntegrityError::Metadata)?;
+                p.payload_size().context(codec::IntegrityError::Metadata)?;
                 ensure!(
                     self.physical.pack_contains(p.id, c.id).await?,
                     codec::IntegrityError::Metadata
@@ -2840,20 +3000,30 @@ impl Storage {
                     return Ok(0);
                 }
                 let result: Result<u64> = async {
-                    let members: Vec<(Chunk, i64)> = self.physical.inspection_members(p.id).await?;
-                    let mut offset = 0i64;
-                    ensure!(
-                        members.len() == p.member_count as usize,
-                        codec::IntegrityError::Metadata
-                    );
-                    for (c, start) in &members {
-                        ensure!(
-                            *start == offset && c.raw_size > 0,
-                            codec::IntegrityError::Metadata
-                        );
-                        offset += i64::from(c.raw_size);
+                    let entries: Vec<_> = self
+                        .physical
+                        .pack_index(p.id, None)
+                        .await?
+                        .into_iter()
+                        .map(|(_, mut entry)| {
+                            p.resolve_entry(&mut entry)?;
+                            Ok(entry)
+                        })
+                        .collect::<Result<_>>()?;
+                    crate::content::pack::frame::validate_entries(
+                        &entries,
+                        u64::try_from(p.stored_size.context(codec::IntegrityError::Metadata)?)?,
+                        p.raw_size,
+                        p.member_count,
+                        false,
+                    )?;
+                    for key in entries
+                        .iter()
+                        .filter_map(|entry| entry.position.encoding.block_key_id)
+                        .collect::<std::collections::HashSet<_>>()
+                    {
+                        self.ensure_key_loaded(Some(key)).await?;
                     }
-                    ensure!(offset == p.raw_size, codec::IntegrityError::Metadata);
                     if matches!(mode, crate::worker::integrity::Mode::Metadata) {
                         return Ok(0);
                     }
@@ -2871,56 +3041,33 @@ impl Storage {
                         );
                         return Ok(0);
                     }
-                    let memory = self.pack_memory(capacity).await?;
-                    let storage_id = p.storage_id.context(codec::IntegrityError::Metadata)?;
-                    let data = self
-                        .read_path_for(
-                            storage_id,
-                            &self.pack_path_for(storage_id, p.address())?,
-                            capacity + 16,
-                        )
-                        .await?;
-                    let size = data.len() as u64;
-                    let permit = self.cpu.clone().acquire_owned().await?;
-                    let pool = self.compression.clone();
-                    let secrets = self.secrets.clone();
-                    let pack = p.clone();
-                    let diagnostics = self.diagnostics.clone();
-                    let storage = self.clone();
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        let _memory = memory;
-                        #[cfg(feature = "fault-injection")]
-                        crate::faults::blocking("pack-inspect");
-                        let result = (|| {
-                            let decoded =
-                                crate::content::pack::decode(&pack, data, &secrets, &pool)?;
-                            for ((c, offset), member) in members.iter().zip(&decoded.members) {
-                                ensure!(
-                                    member.id == c.uuid
-                                        && member.hash.as_slice() == c.hash
-                                        && member.len == c.raw_size as usize
-                                        && member.start
-                                            == 12
-                                                + crate::content::pack::MEMBER_SIZE * members.len()
-                                                + *offset as usize,
-                                    codec::IntegrityError::Metadata
-                                );
-                            }
-                            for (mut c, _) in members {
-                                c.address = None;
-                                c.location_id = Uuid::nil();
-                                let data = decoded.chunk(&c)?;
-                                resource_gate::PRIORITY
-                                    .sync_scope(resource_gate::MAINTENANCE, || {
-                                        storage.fill_read(&c, data, None)
-                                    });
-                            }
-                            Ok::<_, anyhow::Error>(())
-                        })();
-                        result.inspect_err(|e| diagnostics.content(e))
-                    })
-                    .await??;
+                    let memory = self.pack_buffers(0).await?;
+                    let files = self.pack_members(&p, &entries);
+                    futures_util::pin_mut!(files);
+                    for entry in &entries {
+                        let body = files
+                            .try_next()
+                            .await?
+                            .context(codec::IntegrityError::Length)?;
+                        let chunk = entry.chunk(&p)?;
+                        let pool = self.compression.clone();
+                        let keys = self.secrets.clone();
+                        let cpu = self.cpu.clone().acquire_owned().await?;
+                        let held = memory.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let (_cpu, _memory) = (cpu, held);
+                            #[cfg(feature = "fault-injection")]
+                            crate::faults::blocking("pack-inspect");
+                            codec::decode_member(&chunk, body, &keys, 0, &pool, true).map(drop)
+                        })
+                        .await??;
+                    }
+                    ensure!(
+                        files.try_next().await?.is_none(),
+                        codec::IntegrityError::Length
+                    );
+                    let size =
+                        u64::try_from(p.stored_size.context(codec::IntegrityError::Length)?)?;
                     Ok(size)
                 }
                 .await;
@@ -2963,13 +3110,15 @@ impl Storage {
         self.ensure_storage_verified(storage_id).await?;
         let target = self.store_backend(storage_id)?;
         let _permit = target.reads.acquire().await?;
-        self.read_path_permitted(storage_id, path, bound).await
+        self.read_path_permitted(storage_id, path, bound, None)
+            .await
     }
     async fn read_path_permitted(
         &self,
         storage_id: Uuid,
         path: &Path,
         bound: usize,
+        span: Option<(std::ops::Range<u64>, u64)>,
     ) -> Result<Vec<u8>> {
         let target = self.store_backend(storage_id)?;
         let mut operation = self.operations[0].begin();
@@ -2982,6 +3131,7 @@ impl Storage {
                 target.backend.as_ref(),
                 path,
                 bound,
+                span,
                 read_retry::REQUEST
                     .try_with(|recovery| recovery.configured(target.profile.max_retries))
                     .ok(),
