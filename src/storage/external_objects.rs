@@ -1,4 +1,5 @@
-use super::super::s3::{self, Parts, UploadedPart};
+pub(crate) use super::super::s3::UploadedPart;
+use super::super::s3::{self, Parts};
 use super::*;
 use axum::http::StatusCode;
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const WINDOW: usize = 8 * 1024 * 1024;
 pub(crate) const LIST_LIMIT: usize = 128;
 const RESPONSE_LIMIT: usize = 1024 * 1024;
-const MAX_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
+pub(crate) const MAX_SIZE: u64 = 5 * 1024 * 1024 * 1024 * 1024;
 pub(crate) const MAX_PART: u64 = 5 * 1024 * 1024 * 1024;
 
 #[async_trait::async_trait]
@@ -65,7 +66,7 @@ pub(crate) enum Condition {
 }
 
 impl Condition {
-    fn apply(&self, headers: &mut HeaderMap) -> Result<()> {
+    pub(crate) fn apply(&self, headers: &mut HeaderMap) -> Result<()> {
         match self {
             Self::Absent => {
                 headers.insert(header::IF_NONE_MATCH, "*".parse()?);
@@ -87,7 +88,7 @@ pub(crate) struct Written {
 }
 
 impl Written {
-    fn headers(headers: &HeaderMap, etag: Option<String>) -> Result<Self> {
+    pub(crate) fn headers(headers: &HeaderMap, etag: Option<String>) -> Result<Self> {
         let header_etag = text(headers, "etag")?;
         ensure!(
             etag.as_ref()
@@ -166,7 +167,7 @@ impl Object {
         Ok(())
     }
 
-    fn headers(headers: &HeaderMap) -> Result<Self> {
+    pub(crate) fn headers(headers: &HeaderMap) -> Result<Self> {
         let mut metadata = BTreeMap::new();
         for name in headers.keys().filter(|name| metadata_header(name.as_str())) {
             metadata.insert(name.to_string(), text(headers, name.as_str())?.unwrap());
@@ -200,7 +201,10 @@ fn metadata_header(name: &str) -> bool {
     ) || name.starts_with("x-amz-meta-") && name.len() > 11
 }
 
-fn write_headers(metadata: &BTreeMap<String, String>, public: Option<bool>) -> Result<HeaderMap> {
+pub(crate) fn write_headers(
+    metadata: &BTreeMap<String, String>,
+    public: Option<bool>,
+) -> Result<HeaderMap> {
     ensure!(
         serde_json::to_vec(metadata)?.len() <= 64 * 1024,
         "external metadata exceeds limit"
@@ -448,7 +452,7 @@ pub(crate) fn listing(
 }
 
 impl Client {
-    async fn checked(&self, reply: Response<Body>) -> Result<Response<Body>> {
+    pub(crate) async fn checked(&self, reply: Response<Body>) -> Result<Response<Body>> {
         if reply.status().is_success() {
             return Ok(reply);
         }
@@ -459,7 +463,7 @@ impl Client {
             .into())
     }
 
-    async fn empty(&self, reply: Response<Body>) -> Result<HeaderMap> {
+    pub(crate) async fn empty(&self, reply: Response<Body>) -> Result<HeaderMap> {
         let (parts, body) = self.checked(reply).await?.into_parts();
         let bytes = self.bounded(body, 64 * 1024).await?;
         if let Some(error) = response_error(&bytes) {
@@ -721,6 +725,22 @@ impl Client {
         parts: &[UploadedPart],
         condition: &Condition,
     ) -> Result<Written> {
+        self.complete_with_checksums(key, upload, parts, condition, None)
+            .await
+    }
+
+    pub(crate) async fn complete_with_checksums(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[UploadedPart],
+        condition: &Condition,
+        checksums: Option<&[String]>,
+    ) -> Result<Written> {
+        ensure!(
+            checksums.is_none_or(|s| s.len() == parts.len()),
+            "invalid completion checksums"
+        );
         ensure!(
             opaque(upload) && !parts.is_empty() && parts.len() <= 10000,
             "invalid external completion"
@@ -742,10 +762,14 @@ impl Client {
             "external completion exceeds limit"
         );
         s3s::xml::Serializer::new(&mut body).element("CompleteMultipartUpload", |xml| {
-            for part in parts {
+            for (i, part) in parts.iter().enumerate() {
                 xml.element("Part", |xml| {
                     xml.content("PartNumber", &i32::from(part.number))?;
-                    xml.content("ETag", &part.etag)
+                    xml.content("ETag", &part.etag)?;
+                    if let Some(sums) = checksums {
+                        xml.content("ChecksumSHA256", &sums[i])?;
+                    }
+                    Ok(())
                 })?;
             }
             Ok(())
