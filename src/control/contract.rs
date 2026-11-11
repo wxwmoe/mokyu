@@ -178,6 +178,15 @@ pub(super) fn routes() -> (Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .merge(
             OpenApiRouter::new()
                 .routes(routes!(super::buckets::get, super::buckets::save))
+                .routes(routes!(super::mirroring::get, super::mirroring::save))
+                .routes(routes!(super::mirroring::preview))
+                .routes(routes!(super::mirroring::test))
+                .routes(routes!(
+                    super::mirroring::tasks,
+                    super::mirroring::task_action
+                ))
+                .routes(routes!(super::mirroring::blocks))
+                .routes(routes!(super::mirroring::unblock))
                 .layer(axum::extract::DefaultBodyLimit::max(128 * 1024)),
         )
         .routes(routes!(super::buckets::delete))
@@ -359,6 +368,14 @@ mod tests {
             ("/api/v1/buckets/{bucket}/website", "put"),
             ("/api/v1/buckets/{bucket}/cors", "get"),
             ("/api/v1/buckets/{bucket}/cors", "put"),
+            ("/api/v1/buckets/{bucket}/mirroring", "get"),
+            ("/api/v1/buckets/{bucket}/mirroring", "put"),
+            ("/api/v1/buckets/{bucket}/mirroring/preview", "post"),
+            ("/api/v1/buckets/{bucket}/mirroring/test", "post"),
+            ("/api/v1/buckets/{bucket}/mirroring/tasks", "get"),
+            ("/api/v1/buckets/{bucket}/mirroring/tasks", "post"),
+            ("/api/v1/buckets/{bucket}/mirroring/blocks", "get"),
+            ("/api/v1/buckets/{bucket}/mirroring/unblock", "post"),
             ("/api/v1/packs", "get"),
             ("/api/v1/packs/{id}", "get"),
             ("/api/v1/cache/flush", "post"),

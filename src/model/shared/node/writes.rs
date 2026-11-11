@@ -220,6 +220,9 @@ impl Write {
             .fetch_one(&mut **tx)
             .await?;
         transactions::lock_permit(tx, &authority).await?;
+        if self.intent.access == "node-mirror" {
+            transactions::mirroring::publication(tx, stream).await?;
+        }
         Ok(stream)
     }
     pub(super) async fn reply(
@@ -400,6 +403,30 @@ pub(super) async fn permits(
 }
 #[async_trait::async_trait]
 impl NodeWrites for Backend {
+    async fn stage_raw_pages(
+        &self,
+        node: &NodeState,
+        key: &Key,
+        input: crate::model::node_native::Pages,
+    ) -> Result<()> {
+        let mut tx = start(self, node, key, input.run).await?;
+        let row = lookup(&mut tx, node.node_id, input.operation).await?;
+        row.active(&mut tx, node, input.run).await?;
+        let raw = q::raw(node.node_id, input.operation)
+            .fetch_one(&mut *tx)
+            .await?;
+        ensure!(
+            row.owner_task_id.is_some()
+                && row.intent.access == "node-mirror"
+                && raw.size > write::MAX_PART_BYTES
+                && !raw.committed,
+            Error::NodeOperationConflict
+        );
+        input.group.validate_size(raw.size)?;
+        super::raw_pages::put(&mut tx, raw.source_id, &input.group).await?;
+        tx.commit().await?;
+        Ok(())
+    }
     async fn check_raw_files(
         &self,
         node: &NodeState,
@@ -822,7 +849,9 @@ impl NodeWrites for Backend {
                 < node_chunk::MAX_PENDING,
             Error::NodeWriteBusy
         );
-        if row.owner_task_id.is_none() && row.intent.completion.is_none() {
+        if (row.owner_task_id.is_none() || row.intent.access == "node-mirror")
+            && row.intent.completion.is_none()
+        {
             transactions::reserve_quota_in(
                 &mut tx,
                 stream,
@@ -1566,6 +1595,14 @@ impl NodeWrites for Backend {
         let row = lookup(&mut tx, node.node_id, input.operation).await?;
         row.owned(node, input.run)?;
         let size = input.input.size;
+        ensure!(
+            size <= write::MAX_PART_BYTES
+                || row.owner_task_id.is_some()
+                    && row.intent.access == "node-mirror"
+                    && row.intent.part.is_none()
+                    && !input.input.local,
+            s3s::s3_error!(EntityTooLarge)
+        );
         let existing = q::raw(node.node_id, input.operation)
             .fetch_optional(&mut *tx)
             .await?;
@@ -1583,7 +1620,7 @@ impl NodeWrites for Backend {
                     && (row.owner_task_id.is_none()
                         || matches!(
                             row.intent.access.as_str(),
-                            "node-migration" | "node-replication"
+                            "node-migration" | "node-replication" | "node-mirror"
                         ) && !input.input.local)
                     && (row.intent.part.is_none() || row.profile.cdc_enabled && input.input.local)
                     && (!input.input.local || row.profile.upload_cache)
@@ -1606,7 +1643,7 @@ impl NodeWrites for Backend {
                 row.intent.size.is_none_or(|s| s == size),
                 s3s::s3_error!(IncompleteBody)
             );
-            if row.owner_task_id.is_none() {
+            if row.owner_task_id.is_none() || row.intent.access == "node-mirror" {
                 transactions::reserve_quota_in(
                     &mut tx,
                     stream,
@@ -1679,7 +1716,9 @@ impl NodeWrites for Backend {
                 )
                 .await?;
             }
-            super::raw_pages::seal(&mut tx, id, size, &input.input.digest).await?;
+            if size <= write::MAX_PART_BYTES {
+                super::raw_pages::seal(&mut tx, id, size, &input.input.digest).await?;
+            }
             q::add_raw(
                 node.node_id,
                 input.operation,
@@ -1734,6 +1773,7 @@ impl NodeWrites for Backend {
         );
         if !raw.committed {
             let stream = row.active(&mut tx, node, input.run).await?;
+            super::raw_pages::seal(&mut tx, raw.source_id, raw.size, &raw.digest).await?;
             ensure!(
                 queries::raw_finish(stream, raw.source_id, raw.size, &raw.digest, true)
                     .execute(&mut *tx)
@@ -1930,7 +1970,10 @@ impl NodeWrites for Backend {
             s3s::s3_error!(IncompleteBody)
         );
         let mut phase = "published";
-        if let Some(task) = row.owner_task_id {
+        if let Some(task) = row
+            .owner_task_id
+            .filter(|_| row.intent.access != "node-mirror")
+        {
             if row.intent.access == "node-replication" {
                 super::work_import::seal(&mut tx, &row, &input).await?;
             } else if row.intent.access == "node-migration" {

@@ -74,15 +74,17 @@ pub(super) async fn checkpoint(
     run: Run,
     operation: Uuid,
 ) -> Result<(work::Plan, Execution)> {
-    ensure!(
-        matches!(node.role.as_str(), "worker" | "node"),
-        Error::NodeAuthentication
-    );
     let row = q::offer(node.node_id, operation)
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(Error::NodeExpired)?;
     row.verify(run)?;
+    ensure!(
+        matches!(node.role.as_str(), "worker" | "node")
+            || node.role == "data"
+                && matches!(row.plan.as_deref(), Some(work::Plan::Mirror { .. })),
+        Error::NodeAuthentication
+    );
     ensure!(
         row.remaining > 0 && row.result_hash.is_none(),
         Error::NodeExpired
@@ -263,6 +265,16 @@ async fn finish(
     }
     let mut issue = None;
     let state = match (Some(plan), result.outcomes.as_slice()) {
+        (Some(work::Plan::Mirror { task: id }), [work::Outcome::Mirrored { size, missing }])
+            if id == task.id =>
+        {
+            let state =
+                super::mirroring_transactions::finish(tx, task, *size, *missing, key).await?;
+            if state == "failed" {
+                issue = Some("origin_fill_failed");
+            }
+            state
+        }
         (
             Some(work::Plan::Collect {
                 storage,
@@ -469,6 +481,37 @@ async fn settle(
 
 #[async_trait::async_trait]
 impl NodeWork for Backend {
+    async fn progress_mirror(
+        &self,
+        node: &NodeState,
+        key: &Key,
+        run: Run,
+        operation: Uuid,
+        bytes: u64,
+        publishing: bool,
+    ) -> Result<()> {
+        let mut tx = super::node_writes::start(self, node, key, run).await?;
+        let (plan, task) = checkpoint(&mut tx, node, run, operation).await?;
+        ensure!(
+            matches!(plan, work::Plan::Mirror {task:id} if id == task.id),
+            Error::NodeOperationConflict
+        );
+        super::mirroring_transactions::progress(&mut tx, task, bytes, publishing).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn begin_mirror(
+        &self,
+        node: &NodeState,
+        key: &Key,
+        run: Run,
+        work: Uuid,
+        operation: Uuid,
+        input: crate::model::mirroring::Begin,
+        cached: Vec<crate::model::node_read::Version>,
+    ) -> Result<crate::model::node_write::Reply> {
+        super::work_mirroring::begin(self, node, key, run, work, operation, input, cached).await
+    }
     async fn read_transfer(
         &self,
         node: &NodeState,
@@ -662,6 +705,7 @@ impl NodeWork for Backend {
                     .await?;
             }
             let prepared = match detail["operation"].as_str() {
+                Some("mirroring") => super::work_mirroring::offer(&mut tx, task, key).await?,
                 Some("cache") if detail.get("source_node").is_some() => {
                     super::node_files::offer(&mut tx, node, task, &detail, key).await?
                 }

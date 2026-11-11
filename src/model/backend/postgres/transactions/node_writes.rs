@@ -690,6 +690,7 @@ pub(super) async fn require_node_write(
         .fetch_one(&mut **db)
         .await?;
     authority.lock(db).await?;
+    mirroring::publication(db, stream).await?;
     if let Some(source) = &row.copy_source {
         queries::node_copy_source(source)
             .fetch_optional(&mut **db)
@@ -839,7 +840,7 @@ pub(in super::super) async fn prepare_node_chunks(
     );
     let storage = row.storage_id.ok_or(Error::SourceUnavailable)?;
     // Lock quota before key material, matching write admission.
-    if row.completion_upload.is_none() && row.owner_task_id.is_none() {
+    if row.completion_upload.is_none() && (row.owner_task_id.is_none() || row.mirroring) {
         queries::reserve_quota(stream, end, false, row.upload_id, row.part_number)
             .fetch_one(&mut *tx)
             .await?;
@@ -1343,7 +1344,11 @@ pub(in super::super) async fn publish_node_write(
             == 1,
         Error::OperationAborted
     );
-    if row.owner_task_id.is_some() {
+    let mirror = queries::mirroring::origin_owner(stream)
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
+    if row.owner_task_id.is_some() && !mirror {
         work::seal_task_write(&mut tx, &row, &input).await?;
     } else if let (Some(upload), Some(number)) = (row.upload_id, row.part_number) {
         ensure!(
@@ -1664,6 +1669,14 @@ pub(in super::super) async fn prepare_node_raw(
     let mut tx = backend.pool.begin().await?;
     backend.fence_control(&mut tx).await?;
     let row = node_write_owned(&mut tx, node, key, input.run, input.operation).await?;
+    ensure!(
+        input.input.size <= write::MAX_PART_BYTES
+            || row.mirroring
+                && row.owner_task_id.is_some()
+                && row.upload_id.is_none()
+                && !input.input.local,
+        s3s::s3_error!(EntityTooLarge)
+    );
     if let Some(raw) = queries::node_raw_write(node.node_id, input.operation)
         .fetch_optional(&mut *tx)
         .await?
@@ -1719,7 +1732,7 @@ pub(in super::super) async fn prepare_node_raw(
         s3s::s3_error!(IncompleteBody)
     );
     let storage = row.storage_id.ok_or(Error::SourceUnavailable)?;
-    if row.owner_task_id.is_none() {
+    if row.owner_task_id.is_none() || row.mirroring {
         queries::reserve_quota(stream, size, false, row.upload_id, row.part_number)
             .fetch_one(&mut *tx)
             .await?;
@@ -1791,7 +1804,9 @@ pub(in super::super) async fn prepare_node_raw(
         )
         .await?;
     }
-    super::super::raw_pages::seal(&mut tx, source.into(), size, &input.input.digest).await?;
+    if size <= write::MAX_PART_BYTES {
+        super::super::raw_pages::seal(&mut tx, source.into(), size, &input.input.digest).await?;
+    }
     queries::insert_node_raw_write(node.node_id, &input, &hash, source, committed)
         .execute(&mut *tx)
         .await?;
@@ -1817,6 +1832,32 @@ pub(in super::super) async fn prepare_node_raw(
     })
 }
 
+pub(in super::super) async fn stage_node_raw_pages(
+    backend: &super::super::Backend,
+    node: &NodeState,
+    key: &Key,
+    input: crate::model::node_native::Pages,
+) -> Result<()> {
+    let mut tx = backend.pool.begin().await?;
+    backend.fence_control(&mut tx).await?;
+    let row = node_write_owned(&mut tx, node, key, input.run, input.operation).await?;
+    require_node_write(&mut tx, &row).await?;
+    let raw = queries::node_raw_write(node.node_id, input.operation)
+        .fetch_one(&mut *tx)
+        .await?;
+    ensure!(
+        row.mirroring
+            && row.owner_task_id.is_some()
+            && raw.size > write::MAX_PART_BYTES
+            && !raw.committed,
+        Error::NodeOperationConflict
+    );
+    input.group.validate_size(raw.size)?;
+    super::super::raw_pages::put(&mut tx, raw.source_id.into(), &input.group).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub(in super::super) async fn commit_node_raw(
     backend: &super::super::Backend,
     node: &NodeState,
@@ -1839,6 +1880,7 @@ pub(in super::super) async fn commit_node_raw(
                 .await?;
         }
         let source = raw.source_id.into();
+        super::super::raw_pages::seal(&mut tx, source, raw.size, &raw.digest).await?;
         let local = queries::raw_source(source)
             .fetch_one(&mut *tx)
             .await?

@@ -10,6 +10,8 @@ mod journal_restore;
 #[path = "../../shared/journal_snapshots.rs"]
 mod journal_snapshots;
 mod migration;
+#[path = "../../shared/mirroring.rs"]
+mod mirroring_transactions;
 #[path = "../../shared/node/reads.rs"]
 mod node_reads;
 #[path = "../../shared/node/requests.rs"]
@@ -234,6 +236,7 @@ fn stores(backend: Arc<Backend>) -> crate::model::Stores {
         managed_keys: backend.clone(),
         storage_records: backend.clone(),
         external_buckets: backend.clone(),
+        mirroring: backend.clone(),
         replications: backend.clone(),
         redundancy: backend.clone(),
         image_styles: backend.clone(),

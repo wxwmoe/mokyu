@@ -543,6 +543,14 @@ pub(super) async fn jobs(
     Extension(actor): Extension<Identity>,
     Query(q): Query<JobQuery>,
 ) -> Result<Json<JobPage>, HttpError> {
+    Ok(Json(job_page(&app, &actor.principal, q).await?))
+}
+
+pub(super) async fn job_page(
+    app: &App,
+    principal: &crate::authorization::Principal,
+    q: JobQuery,
+) -> Result<JobPage> {
     let limit = q.limit.unwrap_or(50);
     if !(1..=200).contains(&limit)
         || q.state
@@ -567,7 +575,7 @@ pub(super) async fn jobs(
     let values = app
         .task_control
         .page(
-            &actor.principal,
+            principal,
             q,
             cursor.map(|value| (value.at, value.id)),
             limit + 1,
@@ -585,7 +593,7 @@ pub(super) async fn jobs(
         None
     };
     tasks.truncate(limit as usize);
-    Ok(Json(JobPage { tasks, next_token }))
+    Ok(JobPage { tasks, next_token })
 }
 #[utoipa::path(get,path="/api/v1/tasks/{id}",params(("id"=Uuid,Path)),responses((status=200,body=Job)))]
 pub(super) async fn task(

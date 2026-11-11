@@ -400,6 +400,102 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/buckets/{bucket}/mirroring": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["bucket_mirroring"];
+        put: operations["bucket_mirroring_save"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/mirroring/blocks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["bucket_mirroring_blocks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/mirroring/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["bucket_mirroring_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/mirroring/tasks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["bucket_mirroring_tasks"];
+        put?: never;
+        post: operations["bucket_mirroring_task_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/mirroring/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["bucket_mirroring_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/mirroring/unblock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["bucket_mirroring_unblock"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/buckets/{bucket}/object": {
         parameters: {
             query?: never;
@@ -2336,6 +2432,10 @@ export interface components {
         BatchResult: {
             results: components["schemas"]["ItemResult"][];
         };
+        BlockPage: {
+            keys: string[];
+            next?: string | null;
+        };
         Bootstrap: {
             setup_required: boolean;
         };
@@ -3173,6 +3273,113 @@ export interface components {
             /** Format: uuid */
             task?: string | null;
             task_state?: string | null;
+        };
+        MirroringConfig: {
+            /**
+             * Format: int32
+             * @default 10
+             */
+            connect_timeout_seconds: number;
+            /** @default false */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @default 30
+             */
+            header_timeout_seconds: number;
+            /**
+             * Format: int32
+             * @default 60
+             */
+            idle_timeout_seconds: number;
+            /**
+             * Format: int64
+             * @default null
+             */
+            max_object_size: number | null;
+            /**
+             * Format: int32
+             * @default 30
+             */
+            negative_ttl_seconds: number;
+            /** @default [] */
+            rules: components["schemas"]["MirroringRule"][];
+        };
+        MirroringPreview: {
+            enabled: boolean;
+            public_read: boolean;
+            /** Format: uuid */
+            rule_id?: string | null;
+            source?: string | null;
+            source_key?: string | null;
+        };
+        MirroringPreviewInput: {
+            config: components["schemas"]["MirroringConfig"];
+            key: string;
+        };
+        MirroringProbe: {
+            backup: boolean;
+            content_type?: string | null;
+            /** Format: int64 */
+            elapsed_ms: number;
+            /** Format: uuid */
+            rule_id: string;
+            /** Format: int64 */
+            size?: number | null;
+            source: string;
+            source_key: string;
+        };
+        MirroringProbeInput: {
+            backup?: boolean;
+            config: components["schemas"]["MirroringConfig"];
+            key: string;
+            /** Format: int64 */
+            revision: number;
+        };
+        MirroringRule: {
+            add_prefix?: string;
+            backup?: components["schemas"]["MirroringSource"] | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            prefix?: string;
+            public_read?: boolean;
+            source: components["schemas"]["MirroringSource"];
+            strip_prefix?: boolean;
+        };
+        MirroringSource: {
+            allow_http?: boolean;
+            allow_private?: boolean;
+            follow_redirects?: boolean;
+            header_names?: string[];
+            /** @description Omitted on reads. Omit on update to retain unchanged-source headers; an empty map clears them. */
+            headers?: {
+                [key: string]: string;
+            } | null;
+            /** @enum {string} */
+            type: "http";
+            url: string;
+        } | {
+            /** Format: uuid */
+            external_id: string;
+            prefix?: string;
+            /** @enum {string} */
+            type: "s3";
+        };
+        MirroringTaskAction: {
+            resume: boolean;
+            /** Format: uuid */
+            task: string;
+        };
+        MirroringUpdate: {
+            config: components["schemas"]["MirroringConfig"];
+            /** Format: int64 */
+            revision: number;
+        };
+        MirroringView: {
+            config: components["schemas"]["MirroringConfig"];
+            /** Format: int64 */
+            revision: number;
         };
         /** @enum {string} */
         Mode: "metadata" | "head" | "full";
@@ -4325,6 +4532,9 @@ export interface components {
             /** Format: uuid */
             target_project: string;
         };
+        Unblock: {
+            key: string;
+        };
         UploadInput: {
             /** Format: uuid */
             client_id: string;
@@ -5166,6 +5376,196 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StyleImportResult"];
                 };
+            };
+        };
+    };
+    bucket_mirroring: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MirroringView"];
+                };
+            };
+        };
+    };
+    bucket_mirroring_save: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MirroringUpdate"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MirroringView"];
+                };
+            };
+        };
+    };
+    bucket_mirroring_blocks: {
+        parameters: {
+            query?: {
+                after?: string | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BlockPage"];
+                };
+            };
+        };
+    };
+    bucket_mirroring_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MirroringPreviewInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MirroringPreview"];
+                };
+            };
+        };
+    };
+    bucket_mirroring_tasks: {
+        parameters: {
+            query?: {
+                token?: string | null;
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobPage"];
+                };
+            };
+        };
+    };
+    bucket_mirroring_task_action: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MirroringTaskAction"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    bucket_mirroring_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MirroringProbeInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MirroringProbe"];
+                };
+            };
+        };
+    };
+    bucket_mirroring_unblock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Unblock"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
