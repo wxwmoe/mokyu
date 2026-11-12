@@ -36,21 +36,23 @@ async fn node_checks_verify_bodies_and_report_owned_sources() -> Result<()> {
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+    let identity_file = fixture_identity(&path).await?;
+
     let source: Fixture =
         serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_READ_FIXTURE")?).await?)?;
     let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
     let directory = path.parent().unwrap().join("checks-runtime");
     tokio::fs::create_dir(&directory).await?;
-    crate::cluster::identity::write_state(&directory.join("node.json"), &identity).await?;
+    crate::cluster::identity::write_identity(&directory.join("node.json"), &identity_file).await?;
     let config = format!(
         "[instance]\ncontrol_url='{url}'\ndata_path='{}'\n",
         directory.display()
     );
-    let mut context = NodeContext::new(NodeConfig::parse(&config, "data")?, "data").await?;
-    let dns = Dns::new().await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    Arc::get_mut(&mut context).unwrap().client = dns.client(&url, identity)?;
+    let controls = Controls::new().await?;
+    let context = controls
+        .context(NodeConfig::parse(&config, "data")?, "data")
+        .await?;
+    controls.choose(&[0]);
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
@@ -114,9 +116,10 @@ async fn node_checks_verify_bodies_and_report_owned_sources() -> Result<()> {
             expected
         );
     }
-    let worker: NodeState = serde_json::from_slice(&tokio::fs::read(&source.worker_path).await?)?;
+    let worker = fixture_identity(&source.worker_path).await?;
     assert_eq!(
-        dns.client(&url, worker)?
+        controls
+            .client(&url, worker)?
             .report_read(report.clone())
             .await
             .unwrap_err()
@@ -136,14 +139,14 @@ async fn node_checks_verify_bodies_and_report_owned_sources() -> Result<()> {
     .await?;
     fixture("checks-queued").await?;
     // Reconnect before retrying the committed report; its task identities remain stable.
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-    dns.resolver.clear_cache();
+    controls.choose(&[1]);
+
     context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("stop-first").await?;
     node_state(&mut states, |state| {
         state.phase == Phase::Ready
             && state.epoch > initial.epoch
-            && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            && state.peer == Some(controls.members[1].url.clone())
     })
     .await?;
     assert_eq!(

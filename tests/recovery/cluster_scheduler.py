@@ -15,7 +15,7 @@ def main():
     fixture, database = Fixture(), Database()
     assert fixture.backend and database.type == 'postgres'
     roots = [Path(value) for value in os.environ['MOKYU_TEST_SOURCE_FAULT_DIRS'].split(',')]
-    nodes = [uuid.UUID(json.loads((root.parent / 'data/node.json').read_text())['node_id']) for root in roots]
+    nodes = [uuid.UUID(json.loads((root.parent / 'data/node.json').read_text())['certificate']['claims']['node_id']) for root in roots]
     roles = database.query('SELECT role FROM nodes WHERE enabled')
     assert sum(row['role'] == 'data' for row in roles) >= 2
     assert any(row['role'] == 'worker' for row in roles)

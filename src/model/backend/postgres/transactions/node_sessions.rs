@@ -239,6 +239,7 @@ pub(in super::super) async fn open_node_session(
     state: &crate::cluster::NodeState,
     key: &crate::content::codec::Key,
     input: crate::model::session::Open,
+    endpoint: Option<crate::model::session::Advertisement<'_>>,
 ) -> Result<crate::model::session::Snapshot> {
     use crate::model::{
         Error,
@@ -317,6 +318,8 @@ pub(in super::super) async fn open_node_session(
             .execute(&mut *tx)
             .await?;
     }
+    sqlx::query("UPDATE nodes SET data_region=$2,data_url=$3 WHERE id=$1 AND (data_region IS DISTINCT FROM $2 OR data_url IS DISTINCT FROM $3)")
+        .bind(state.node_id).bind(endpoint.map(|e| e.region)).bind(endpoint.map(|e| e.url)).execute(&mut *tx).await?;
     queries::save_node_session(
         state.node_id,
         state.credential_generation,

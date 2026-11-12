@@ -185,21 +185,23 @@ async fn node_read_resources_renew_reconnect_and_release_automatically() -> Resu
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+    let identity_file = fixture_identity(&path).await?;
+
     let source: Fixture =
         serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_READ_FIXTURE")?).await?)?;
     let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
     let directory = path.parent().unwrap().join("resource-runtime");
     tokio::fs::create_dir(&directory).await?;
-    crate::cluster::identity::write_state(&directory.join("node.json"), &identity).await?;
+    crate::cluster::identity::write_identity(&directory.join("node.json"), &identity_file).await?;
     let config = format!(
         "[instance]\ncontrol_url='{url}'\ndata_path='{}'\n",
         directory.display()
     );
-    let mut context = NodeContext::new(NodeConfig::parse(&config, "data")?, "data").await?;
-    let dns = Dns::new().await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    Arc::get_mut(&mut context).unwrap().client = dns.client(&url, identity)?;
+    let controls = Controls::new().await?;
+    let context = controls
+        .context(NodeConfig::parse(&config, "data")?, "data")
+        .await?;
+    controls.choose(&[0]);
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
@@ -319,11 +321,8 @@ async fn node_read_resources_renew_reconnect_and_release_automatically() -> Resu
     fixture("assert-live-read").await?;
     tokio::fs::remove_file(fault).await?;
     fixture("assert-no-reads").await?;
-    *dns.answers.write().unwrap() = Some(vec![
-        Ipv4Addr::new(127, 0, 0, 2),
-        Ipv4Addr::new(127, 0, 0, 3),
-    ]);
-    dns.resolver.clear_cache();
+    controls.choose(&[0, 1]);
+
     context.client.addresses.lock().await.refresh_at = Instant::now();
     let started = Instant::now();
     let reply = context
@@ -351,7 +350,7 @@ async fn node_read_resources_renew_reconnect_and_release_automatically() -> Resu
     node_state(&mut states, |state| {
         state.phase == Phase::Ready
             && state.epoch > initial.epoch
-            && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            && state.peer == Some(controls.members[1].url.clone())
     })
     .await?;
     assert!(Arc::ptr_eq(&context.snapshot()?.lease, &snapshot.lease));
@@ -380,15 +379,14 @@ async fn node_read_plans_reuse_materials_fetch_s3_and_survive_lost_replies() -> 
         "isolated-only"
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let identity: NodeState =
-        serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_NODE_STATE")?).await?)?;
+    let identity = fixture_identity(std::env::var("MOKYU_TEST_NODE_STATE")?).await?;
     let setup: Fixture =
         serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_READ_FIXTURE")?).await?)?;
     let expected = tokio::fs::read(&setup.body_path).await?;
     let other = tokio::fs::read(&setup.other_path).await?;
-    let dns = Dns::new().await?;
+    let controls = Controls::new().await?;
     let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
-    let client = dns.client(&url, identity)?;
+    let client = controls.client(&url, identity)?;
     let boot = Uuid::new_v4();
     let mut session = client.open(boot, Uuid::new_v4(), 0).await?;
     let run = session.welcome.run.clone().unwrap();
@@ -572,8 +570,8 @@ async fn node_read_plans_reuse_materials_fetch_s3_and_survive_lost_replies() -> 
         assert_eq!(reply.outcome, r#type as i32);
         assert!(reply.grants.is_empty());
     }
-    let worker: NodeState = serde_json::from_slice(&tokio::fs::read(&setup.worker_path).await?)?;
-    let worker_client = dns.client(&url, worker)?;
+    let worker = fixture_identity(&setup.worker_path).await?;
+    let worker_client = controls.client(&url, worker)?;
     let worker_session = worker_client
         .open(Uuid::new_v4(), Uuid::new_v4(), 0)
         .await?;

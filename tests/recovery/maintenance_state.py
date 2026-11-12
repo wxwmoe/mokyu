@@ -41,7 +41,7 @@ def wait(predicate, description, seconds=45):
 
 def headers(node):
     state = json.loads(Path(node['state']).read_text())
-    return {'x-mokyu-node-id': state['node_id'], 'x-mokyu-node-credential': state['credential']}
+    return {'x-mokyu-node-id': state['certificate']['claims']['node_id'], 'x-mokyu-node-credential': state['credential']}
 
 
 def toggle(index, enabled):

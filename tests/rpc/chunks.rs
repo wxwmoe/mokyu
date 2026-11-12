@@ -83,16 +83,20 @@ async fn upload(
     Ok(receipts)
 }
 
-async fn origins(context: &NodeContext, dns: &Dns, values: Vec<Ipv4Addr>) {
-    *dns.answers.write().unwrap() = Some(values.clone());
-    dns.resolver.clear_cache();
+async fn origins(context: &NodeContext, controls: &Controls, values: Vec<usize>) {
+    controls.choose(&values);
+
     let ready = {
         let mut addresses = context.client.addresses.lock().await;
         addresses.refresh_at = Instant::now();
         addresses
             .peers
             .iter()
-            .filter(|peer| values.contains(&peer.address))
+            .filter(|peer| {
+                values
+                    .iter()
+                    .any(|i| controls.members[*i].certificate.claims.node_id == peer.address)
+            })
             .map(|peer| peer.health.lock().unwrap().retry_at)
             .max()
             .unwrap_or_else(Instant::now)
@@ -111,21 +115,23 @@ async fn node_chunk_batches_upload_once_replay_and_publish_over_rpc() -> Result<
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+    let identity_file = fixture_identity(&path).await?;
+
     let source: Fixture =
         serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_READ_FIXTURE")?).await?)?;
     let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
     let directory = path.parent().unwrap().join("chunk-runtime");
     tokio::fs::create_dir(&directory).await?;
-    crate::cluster::identity::write_state(&directory.join("node.json"), &identity).await?;
+    crate::cluster::identity::write_identity(&directory.join("node.json"), &identity_file).await?;
     let config = format!(
         "[instance]\ncontrol_url='{url}'\ndata_path='{}'\n",
         directory.display()
     );
-    let mut context = NodeContext::new(NodeConfig::parse(&config, "data")?, "data").await?;
-    let dns = Dns::new().await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    Arc::get_mut(&mut context).unwrap().client = dns.client(&url, identity)?;
+    let controls = Controls::new().await?;
+    let context = controls
+        .context(NodeConfig::parse(&config, "data")?, "data")
+        .await?;
+    controls.choose(&[0]);
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
@@ -218,12 +224,7 @@ async fn node_chunk_batches_upload_once_replay_and_publish_over_rpc() -> Result<
         parallelism: 2,
         cached: held.values().map(|(version, _)| version.clone()).collect(),
     };
-    origins(
-        &context,
-        &dns,
-        vec![Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)],
-    )
-    .await;
+    origins(&context, &controls, vec![0, 1]).await;
     fixture("chunks-lose-prepare").await?;
     let started = Instant::now();
     let prepared = context.client.prepare_chunks(request.clone()).await?;
@@ -257,12 +258,7 @@ async fn node_chunk_batches_upload_once_replay_and_publish_over_rpc() -> Result<
     assert_eq!(prepared.chunks, replay.chunks);
     let receipts = upload(&prepared, &held, &first).await?;
     assert_eq!(receipts.len(), 3);
-    origins(
-        &context,
-        &dns,
-        vec![Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)],
-    )
-    .await;
+    origins(&context, &controls, vec![0, 1]).await;
     fixture("chunks-lose-commit").await?;
     let commit = wire::CommitChunksRequest {
         packed_json: None,
@@ -288,7 +284,7 @@ async fn node_chunk_batches_upload_once_replay_and_publish_over_rpc() -> Result<
             .committed
     );
 
-    origins(&context, &dns, vec![Ipv4Addr::new(127, 0, 0, 2)]).await;
+    origins(&context, &controls, vec![0]).await;
     request.batch_id = 2;
     request.offset = prepared.end;
     request.chunks = vec![values[0].0.clone(), values[1].0.clone()];
@@ -343,12 +339,7 @@ async fn node_chunk_batches_upload_once_replay_and_publish_over_rpc() -> Result<
             chunks: receipts,
         })
         .await?;
-    origins(
-        &context,
-        &dns,
-        vec![Ipv4Addr::new(127, 0, 0, 2), Ipv4Addr::new(127, 0, 0, 3)],
-    )
-    .await;
+    origins(&context, &controls, vec![0, 1]).await;
     fixture("chunks-lose-publish").await?;
     let publish = wire::PublishWriteRequest {
         run: Some(run.clone()),
@@ -398,7 +389,7 @@ async fn node_chunk_batches_upload_once_replay_and_publish_over_rpc() -> Result<
     node_state(&mut states, |state| {
         state.phase == Phase::Ready
             && state.epoch > initial.epoch
-            && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            && state.peer == Some(controls.members[1].url.clone())
     })
     .await?;
     assert!(Arc::ptr_eq(&context.snapshot()?.lease, &snapshot.lease));

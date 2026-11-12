@@ -24,6 +24,9 @@ ssl_mode = "prefer"
 #password_file = "secrets/replica-password"
 
 [instance]
+# Required in single_control and cluster modes. Other nodes dial this TCP address.
+#node_url = "tcp://control-1.internal.example:9003"
+#listen_node = "0.0.0.0:9003"
 # Generate once with `mokyu tool keygen`; keep it on single/control only.
 deployment_key = "REPLACE_WITH_MOKYU_TOOL_KEYGEN_OUTPUT"
 # Control must set a unique name; the single container defaults to `single`.

@@ -26,6 +26,8 @@ mod node_reads;
 mod node_registry;
 #[path = "../../shared/node/requests.rs"]
 mod node_requests;
+#[path = "../../shared/node/rotation.rs"]
+mod node_rotation;
 #[path = "../../shared/node/work.rs"]
 mod node_work;
 #[path = "../../shared/node/writes.rs"]

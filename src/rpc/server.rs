@@ -4,17 +4,14 @@ use crate::{
     cluster::NodeState,
     model::{self, session},
 };
+use anyhow::Context as _;
 use std::{pin::Pin, sync::Arc, time::Duration};
-use tokio::sync::Semaphore;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
 use wire::{
-    node_control_server::{NodeControl, NodeControlServer},
-    node_multipart_server::{NodeMultipart, NodeMultipartServer},
-    node_objects_server::{NodeObjects, NodeObjectsServer},
-    node_reads_server::{NodeReads, NodeReadsServer},
-    node_sessions_server::{NodeSessions, NodeSessionsServer},
-    node_work_server::{NodeWork, NodeWorkServer},
-    node_writes_server::{NodeWrites, NodeWritesServer},
+    node_control_server::NodeControl, node_multipart_server::NodeMultipart,
+    node_objects_server::NodeObjects, node_reads_server::NodeReads,
+    node_work_server::NodeWork, node_writes_server::NodeWrites,
 };
 
 #[derive(Clone)]
@@ -22,306 +19,97 @@ struct Service {
     app: Arc<App>,
 }
 
-struct AdmittedBody {
-    inner: axum::body::Body,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl hyper::body::Body for AdmittedBody {
-    type Data = bytes::Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
-    }
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.inner.size_hint()
-    }
-}
-
-pub(crate) fn router(app: Arc<App>) -> axum::Router {
-    let unary = Arc::new(Semaphore::new((app.budget.data_slots * 4).clamp(4, 64)));
-    let sessions = Arc::new(Semaphore::new(app.budget.request_connections.min(1024)));
-    let service = Service { app };
-    tonic::service::Routes::new(
-        NodeControlServer::new(service.clone())
-            .max_decoding_message_size(super::OBSERVATION_LIMIT)
-            .max_encoding_message_size(MESSAGE_LIMIT),
-    )
-    .add_service(
-        NodeSessionsServer::new(service.clone())
-            .max_decoding_message_size(SESSION_LIMIT)
-            .max_encoding_message_size(SESSION_LIMIT),
-    )
-    .add_service(
-        NodeReadsServer::new(service.clone())
-            .max_decoding_message_size(super::read::REQUEST_LIMIT)
-            .max_encoding_message_size(MESSAGE_LIMIT),
-    )
-    .add_service(
-        NodeObjectsServer::new(service.clone())
-            .max_decoding_message_size(model::node_object::REQUEST_LIMIT)
-            .max_encoding_message_size(MESSAGE_LIMIT),
-    )
-    .add_service(
-        NodeMultipartServer::new(service.clone())
-            .max_decoding_message_size(model::node_complete::REQUEST_LIMIT)
-            .max_encoding_message_size(MESSAGE_LIMIT),
-    )
-    .add_service(
-        NodeWritesServer::new(service.clone())
-            .max_decoding_message_size(model::node_raw::PREPARE_LIMIT)
-            .max_encoding_message_size(MESSAGE_LIMIT),
-    )
-    .add_service(
-        NodeWorkServer::new(service)
-            .max_decoding_message_size(model::node_pack::RESULT_LIMIT)
-            .max_encoding_message_size(MESSAGE_LIMIT),
-    )
-    .into_axum_router()
-    .layer(axum::middleware::from_fn(
-        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
-            let limits = if request.uri().path() == "/mokyu.node.v1.NodeSessions/NodeSession" {
-                sessions.clone()
-            } else {
-                unary.clone()
-            };
-            async move {
-                let mut headers = Request::new(());
-                *headers.metadata_mut() =
-                    tonic::metadata::MetadataMap::from_headers(request.headers().clone());
-                let node = match identity(&headers) {
-                    Ok(node) => node,
-                    Err(status) => return status.into_http::<axum::body::Body>(),
-                };
-                request.extensions_mut().insert(node);
-                let permit = match limits.try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        return Status::resource_exhausted("node RPC capacity is full")
-                            .into_http::<axum::body::Body>();
-                    }
-                };
-                let response =
-                    match tokio::time::timeout(Duration::from_secs(15), next.run(request)).await {
-                        Ok(response) => response,
-                        Err(_) => {
-                            return Status::deadline_exceeded("node RPC request timed out")
-                                .into_http::<axum::body::Body>();
-                        }
-                    };
-                let (parts, inner) = response.into_parts();
-                axum::response::Response::from_parts(
-                    parts,
-                    axum::body::Body::new(AdmittedBody {
-                        inner,
-                        _permit: permit,
-                    }),
-                )
-            }
-        },
-    ))
-}
-
 fn identity<T>(request: &Request<T>) -> Result<NodeState, Status> {
-    let metadata = request.metadata();
-    if metadata
-        .iter()
-        .map(|entry| match entry {
-            tonic::metadata::KeyAndValueRef::Ascii(key, value) => {
-                key.as_str().len() + value.as_bytes().len()
-            }
-            tonic::metadata::KeyAndValueRef::Binary(key, value) => {
-                key.as_str().len() + value.as_encoded_bytes().len()
-            }
-        })
-        .sum::<usize>()
-        > 4096
-    {
-        return Err(Status::resource_exhausted("node metadata exceeds 4 KiB"));
-    }
-    let get = |name: &'static str| -> Result<&str, Status> {
-        let values = metadata.get_all(name);
-        let mut values = values.iter();
-        let value = values
-            .next()
-            .ok_or_else(|| Status::unauthenticated("node identity is required"))?;
-        if values.next().is_some() {
-            return Err(Status::unauthenticated("duplicate node metadata"));
-        }
-        value
-            .to_str()
-            .map_err(|_| Status::unauthenticated("invalid node metadata"))
-    };
-    let node = NodeState {
-        format: 1,
-        deployment_id: super::uuid(get("x-mokyu-deployment-id")?)?,
-        node_id: super::uuid(get("x-mokyu-node-id")?)?,
-        role: get("x-mokyu-node-role")?.to_owned(),
-        credential_generation: get("x-mokyu-credential-generation")?
-            .parse()
-            .map_err(|_| Status::unauthenticated("invalid node generation"))?,
-        credential: get("authorization")?
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| Status::unauthenticated("node credential is required"))?
-            .to_owned(),
-    };
-    node.validate()
-        .map_err(|_| Status::unauthenticated("invalid node identity"))?;
-    if !matches!(node.role.as_str(), "data" | "worker" | "node") {
-        return Err(Status::permission_denied(
-            "this protocol requires a data, worker or node identity",
-        ));
-    }
-    Ok(node)
+    request
+        .extensions()
+        .get::<NodeState>()
+        .cloned()
+        .ok_or_else(|| Status::unauthenticated("node identity is required"))
 }
 
-pub(super) fn failure(error: anyhow::Error) -> Status {
-    use model::Error;
-    let mut status = match model::error(&error) {
-        Some(Error::NodeAuthentication) => {
-            Status::unauthenticated("invalid node identity or credential")
+pub(crate) async fn native(
+    app: Arc<App>,
+    claims: &crate::cluster::certificate::Claims,
+    method: wire::NodeMethod,
+    mut stream: super::transport::connection::Stream,
+) {
+    use super::transport::{channel, message};
+    use tokio::io::AsyncReadExt;
+    let prepare = async {
+        let node = app
+            .node_sessions
+            .transport_identity(claims, &app.secrets.credential_key)
+            .await
+            .map_err(|_| Status::permission_denied("node identity is inactive"))?;
+        if !matches!(node.role.as_str(), "data" | "worker" | "node") {
+            return Err(Status::permission_denied(
+                "role cannot use this control method",
+            ));
         }
-        Some(Error::NodeInactive) => Status::permission_denied("node or deployment is inactive"),
-        Some(Error::NodeConflict) => Status::aborted("node is owned by another boot or session"),
-        Some(Error::NodeExpired) => Status::failed_precondition("node run is expired or retired"),
-        Some(Error::SourceUnavailable) => {
-            Status::failed_precondition("read source or payload revision is unavailable")
+        Ok(node)
+    };
+    let node = match tokio::time::timeout(Duration::from_secs(5), prepare)
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("control admission timed out")))
+    {
+        Ok(value) => value,
+        Err(status) => {
+            let _ = message::status(&mut stream, &status).await;
+            return;
         }
-        Some(Error::NodeSourcePending) => {
-            let mut status = Status::failed_precondition("node read source is not shared yet");
-            status
-                .metadata_mut()
-                .insert("mokyu-retryable", "source-pending".parse().unwrap());
-            status
-        }
-        Some(Error::NodeLimit) => {
-            Status::resource_exhausted("node boot history is full; rotate its credential")
-        }
-        Some(Error::NodeReadLimit) => {
-            Status::resource_exhausted("node read exceeds its resource or message budget")
-        }
-        Some(Error::NodeWriteLimit) => Status::resource_exhausted("node write capacity is full"),
-        Some(Error::NodeWorkLimit) => {
-            Status::resource_exhausted("node work exceeds its resource or message budget")
-        }
-        Some(Error::NodeWriteBusy | Error::ChunkBusy) => {
-            let mut status = Status::resource_exhausted("node write capacity is busy");
-            status
-                .metadata_mut()
-                .insert("mokyu-retryable", "write-capacity".parse().unwrap());
-            status
-        }
-        Some(Error::NodeOperationExpired) => {
-            Status::failed_precondition("node operation is outside its admission window")
-        }
-        Some(Error::NodeOperationConflict) => {
-            Status::already_exists("node operation parameters changed")
-        }
-        Some(Error::NodeOperationMissing) => Status::not_found("node operation was not found"),
-        Some(Error::RedundancyBacklog) => {
-            Status::resource_exhausted("redundancy pending key limit reached")
-        }
-        Some(Error::QuotaExceeded) => Status::resource_exhausted("storage quota exceeded"),
-        Some(Error::OperationAborted) => Status::aborted("operation was aborted"),
-        Some(Error::NodeReadBusy) => {
-            let mut status = Status::resource_exhausted("node read capacity is busy");
-            status
-                .metadata_mut()
-                .insert("mokyu-retryable", "read-capacity".parse().unwrap());
-            status
-        }
-        _ if error.downcast_ref::<s3s::S3Error>().is_some() => {
-            let code = error.downcast_ref::<s3s::S3Error>().unwrap().code();
-            match code {
-                s3s::S3ErrorCode::AccessDenied => Status::permission_denied("access denied"),
-                s3s::S3ErrorCode::NoSuchBucket => Status::not_found("bucket was not found"),
-                s3s::S3ErrorCode::NoSuchKey => Status::not_found("object was not found"),
-                s3s::S3ErrorCode::NoSuchUpload => Status::not_found("upload was not found"),
-                s3s::S3ErrorCode::SlowDown => {
-                    Status::resource_exhausted("multipart admission is busy")
-                }
-                s3s::S3ErrorCode::InvalidBucketState => {
-                    Status::failed_precondition("bucket cannot accept writes")
-                }
-                s3s::S3ErrorCode::OperationAborted => Status::aborted("operation was aborted"),
-                s3s::S3ErrorCode::PreconditionFailed => {
-                    Status::failed_precondition("write condition failed")
-                }
-                s3s::S3ErrorCode::IncompleteBody => {
-                    Status::failed_precondition("write body is incomplete")
-                }
-                s3s::S3ErrorCode::InvalidArgument
-                | s3s::S3ErrorCode::InvalidRequest
-                | s3s::S3ErrorCode::EntityTooLarge
-                | s3s::S3ErrorCode::EntityTooSmall
-                | s3s::S3ErrorCode::InvalidPart
-                | s3s::S3ErrorCode::InvalidPartOrder
-                | s3s::S3ErrorCode::BadDigest => Status::invalid_argument("invalid node request"),
-                _ => Status::unavailable("control operation is unavailable"),
+    };
+    let service = Service { app };
+    if method == wire::NodeMethod::NodeSessionsNodeSession {
+        let (rx, mut tx) = tokio::io::split(stream);
+        let mut request = Request::new(channel::receive(rx, SESSION_LIMIT));
+        request.extensions_mut().insert(node);
+        let run = async {
+            use futures_util::StreamExt;
+            let mut replies = service.node_session(request).await?.into_inner();
+            while let Some(reply) = replies.next().await {
+                message::send_message(&mut tx, &reply?, SESSION_LIMIT)
+                    .await
+                    .map_err(|_| Status::unavailable("node disconnected"))?;
             }
+            message::finish(&mut tx)
+                .await
+                .map_err(|_| Status::unavailable("node disconnected"))
+        };
+        if let Err(error) = run.await {
+            let _ = message::status(&mut tx, &error).await;
         }
-        _ if error
-            .downcast_ref::<sqlx::Error>()
-            .and_then(sqlx::Error::as_database_error)
-            .and_then(|error| error.code())
-            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014")) =>
-        {
-            Status::resource_exhausted("control database is busy")
-        }
-        _ => {
-            let database_code = error
-                .downcast_ref::<sqlx::Error>()
-                .and_then(sqlx::Error::as_database_error)
-                .and_then(|error| error.code());
-            let column = match error.downcast_ref::<sqlx::Error>() {
-                Some(sqlx::Error::ColumnDecode { index, .. }) => Some(index.as_str()),
-                _ => None,
-            };
-            tracing::warn!(?database_code, column, "node RPC database operation failed");
-            Status::unavailable("control operation is unavailable")
-        }
-    };
-    let business = match model::error(&error) {
-        Some(Error::RedundancyBacklog) => Some("SlowDown"),
-        Some(Error::QuotaExceeded) => Some("QuotaExceeded"),
-        Some(Error::OperationAborted) => Some("OperationAborted"),
-        _ => error
-            .downcast_ref::<s3s::S3Error>()
-            .and_then(|error| match error.code() {
-                s3s::S3ErrorCode::AccessDenied => Some("AccessDenied"),
-                s3s::S3ErrorCode::NoSuchBucket => Some("NoSuchBucket"),
-                s3s::S3ErrorCode::NoSuchKey => Some("NoSuchKey"),
-                s3s::S3ErrorCode::InvalidBucketState => Some("InvalidBucketState"),
-                s3s::S3ErrorCode::OperationAborted => Some("OperationAborted"),
-                s3s::S3ErrorCode::PreconditionFailed => Some("PreconditionFailed"),
-                s3s::S3ErrorCode::IncompleteBody => Some("IncompleteBody"),
-                s3s::S3ErrorCode::NoSuchUpload => Some("NoSuchUpload"),
-                s3s::S3ErrorCode::SlowDown => Some("SlowDown"),
-                s3s::S3ErrorCode::InvalidArgument => Some("InvalidArgument"),
-                s3s::S3ErrorCode::InvalidRequest => Some("InvalidRequest"),
-                s3s::S3ErrorCode::EntityTooLarge => Some("EntityTooLarge"),
-                s3s::S3ErrorCode::EntityTooSmall => Some("EntityTooSmall"),
-                s3s::S3ErrorCode::InvalidPart => Some("InvalidPart"),
-                s3s::S3ErrorCode::InvalidPartOrder => Some("InvalidPartOrder"),
-                s3s::S3ErrorCode::BadDigest => Some("BadDigest"),
-                _ => None,
-            }),
-    };
-    if let Some(code) = business {
-        status
-            .metadata_mut()
-            .insert("mokyu-s3-code", code.parse().unwrap());
+        return;
     }
-    status
+    let handle = async {
+        let flags = stream.read_u8().await.map_err(message::io)?;
+        if flags != 0 {
+            return Err(Status::invalid_argument("invalid control options"));
+        }
+        macro_rules! invoke {
+            ($name:ident) => {{
+                let mut request = Request::new(
+                    super::transport::control::input(&mut stream, method.input_limit()).await?,
+                );
+                request.extensions_mut().insert(node);
+                let reply = service.$name(request).await?.into_inner();
+                message::send_message(&mut stream, &reply, MESSAGE_LIMIT)
+                    .await
+                    .map_err(|_| Status::unavailable("node disconnected"))?;
+                message::finish(&mut stream)
+                    .await
+                    .map_err(|_| Status::unavailable("node disconnected"))
+            }};
+        }
+        wire::dispatch_control_unary!(method, invoke)
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), handle)
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("control request timed out")));
+    if let Err(error) = result {
+        let _ = message::status(&mut stream, &error).await;
+    }
 }
+
 
 #[tonic::async_trait]
 impl NodeObjects for Service {
@@ -904,6 +692,29 @@ fn state(snapshot: &session::Snapshot) -> wire::NodeState {
 
 #[tonic::async_trait]
 impl NodeControl for Service {
+    async fn probe(
+        &self,
+        request: Request<wire::LatencyProbe>,
+    ) -> Result<Response<wire::LatencyReply>, Status> {
+        let node = identity(&request)?;
+        let ticket = &request.get_ref().ticket;
+        let period = chrono::Utc::now().timestamp().div_euclid(60);
+        if ticket.len() != 32
+            || ![period, period - 1].into_iter().any(|slot| {
+                let expected = super::latency::probe_token(
+                    &self.app.secrets.credential_key.material,
+                    &node,
+                    slot,
+                );
+                aws_lc_rs::constant_time::verify_slices_are_equal(ticket, expected.as_bytes())
+                    .is_ok()
+            })
+        {
+            return Err(Status::unauthenticated("invalid latency probe"));
+        }
+        Ok(Response::new(wire::LatencyReply {}))
+    }
+
     async fn close_node(
         &self,
         request: Request<wire::CloseNodeRequest>,
@@ -1071,15 +882,13 @@ impl NodeControl for Service {
     }
 }
 
-#[tonic::async_trait]
-impl NodeSessions for Service {
-    type NodeSessionStream =
-        Pin<Box<dyn futures_util::Stream<Item = Result<wire::SessionReply, Status>> + Send>>;
-
+type SessionReplies =
+    Pin<Box<dyn futures_util::Stream<Item = Result<wire::SessionReply, Status>> + Send>>;
+impl Service {
     async fn node_session(
         &self,
-        request: Request<Streaming<wire::SessionRequest>>,
-    ) -> Result<Response<Self::NodeSessionStream>, Status> {
+        request: Request<super::transport::channel::Receiver<wire::SessionRequest>>,
+    ) -> Result<Response<SessionReplies>, Status> {
         let node = request
             .extensions()
             .get::<NodeState>()
@@ -1109,10 +918,27 @@ impl NodeSessions for Service {
             previous_epoch: hello.previous_epoch as i64,
         };
         let app = self.app.clone();
-        let snapshot = bounded(app.node_sessions.open_session(
+        let endpoint = match (hello.node_url.as_deref(), hello.region.as_deref()) {
+            (Some(url), Some(region)) if matches!(node.role.as_str(), "node" | "data") => {
+                crate::cluster::directory::address(url)
+                    .map_err(|_| Status::invalid_argument("invalid node address"))?;
+                if bounded(app.node_sessions.node_endpoint(node.node_id))
+                    .await?
+                    .is_some_and(|e| e.url != url)
+                {
+                    return Err(Status::permission_denied(
+                        "node address differs from its registration",
+                    ));
+                }
+                Some(session::Advertisement { url, region })
+            }
+            _ => None,
+        };
+        let snapshot = bounded(app.node_sessions.open_advertised_session(
             &node,
             &app.secrets.credential_key,
             open,
+            endpoint,
         ))
         .await?;
         let consumer = crate::model::notification::Consumer {
@@ -1136,7 +962,7 @@ impl NodeSessions for Service {
             let epoch = snapshot.epoch;
             yield wire::SessionReply { message: Some(wire::session_reply::Message::Welcome(wire::Welcome {
                 run: Some(wire::Run { boot_id: run.boot.to_string(), fence: run.fence.to_string() }),
-                epoch: epoch as u64, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)), control_id,
+                epoch: epoch as u64, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)), control_id, region: app.config.instance.region.clone(),
             })) };
             let mut sent_hints = crate::cluster::notifications::Hints::default();
             let mut pending = false;
@@ -1665,4 +1491,144 @@ impl NodeWork for Service {
         crate::faults::point("node-work-exchanged").await;
         Ok(Response::new(super::work::reply(value)?))
     }
+}
+
+pub(super) fn failure(error: anyhow::Error) -> Status {
+    use model::Error;
+    let mut status = match model::error(&error) {
+        Some(Error::NodeAuthentication) => {
+            Status::unauthenticated("invalid node identity or credential")
+        }
+        Some(Error::NodeInactive) => Status::permission_denied("node or deployment is inactive"),
+        Some(Error::NodeConflict) => Status::aborted("node is owned by another boot or session"),
+        Some(Error::NodeExpired) => Status::failed_precondition("node run is expired or retired"),
+        Some(Error::SourceUnavailable) => {
+            Status::failed_precondition("read source or payload revision is unavailable")
+        }
+        Some(Error::NodeSourcePending) => {
+            let mut status = Status::failed_precondition("node read source is not shared yet");
+            status
+                .metadata_mut()
+                .insert("mokyu-retryable", "source-pending".parse().unwrap());
+            status
+        }
+        Some(Error::NodeLimit) => {
+            Status::resource_exhausted("node boot history is full; rotate its credential")
+        }
+        Some(Error::NodeReadLimit) => {
+            Status::resource_exhausted("node read exceeds its resource or message budget")
+        }
+        Some(Error::NodeWriteLimit) => Status::resource_exhausted("node write capacity is full"),
+        Some(Error::NodeWorkLimit) => {
+            Status::resource_exhausted("node work exceeds its resource or message budget")
+        }
+        Some(Error::NodeWriteBusy | Error::ChunkBusy) => {
+            let mut status = Status::resource_exhausted("node write capacity is busy");
+            status
+                .metadata_mut()
+                .insert("mokyu-retryable", "write-capacity".parse().unwrap());
+            status
+        }
+        Some(Error::NodeOperationExpired) => {
+            Status::failed_precondition("node operation is outside its admission window")
+        }
+        Some(Error::NodeOperationConflict) => {
+            Status::already_exists("node operation parameters changed")
+        }
+        Some(Error::NodeOperationMissing) => Status::not_found("node operation was not found"),
+        Some(Error::RedundancyBacklog) => {
+            Status::resource_exhausted("redundancy pending key limit reached")
+        }
+        Some(Error::QuotaExceeded) => Status::resource_exhausted("storage quota exceeded"),
+        Some(Error::OperationAborted) => Status::aborted("operation was aborted"),
+        Some(Error::NodeReadBusy) => {
+            let mut status = Status::resource_exhausted("node read capacity is busy");
+            status
+                .metadata_mut()
+                .insert("mokyu-retryable", "read-capacity".parse().unwrap());
+            status
+        }
+        _ if error.downcast_ref::<s3s::S3Error>().is_some() => {
+            let code = error.downcast_ref::<s3s::S3Error>().unwrap().code();
+            match code {
+                s3s::S3ErrorCode::AccessDenied => Status::permission_denied("access denied"),
+                s3s::S3ErrorCode::NoSuchBucket => Status::not_found("bucket was not found"),
+                s3s::S3ErrorCode::NoSuchKey => Status::not_found("object was not found"),
+                s3s::S3ErrorCode::NoSuchUpload => Status::not_found("upload was not found"),
+                s3s::S3ErrorCode::SlowDown => {
+                    Status::resource_exhausted("multipart admission is busy")
+                }
+                s3s::S3ErrorCode::InvalidBucketState => {
+                    Status::failed_precondition("bucket cannot accept writes")
+                }
+                s3s::S3ErrorCode::OperationAborted => Status::aborted("operation was aborted"),
+                s3s::S3ErrorCode::PreconditionFailed => {
+                    Status::failed_precondition("write condition failed")
+                }
+                s3s::S3ErrorCode::IncompleteBody => {
+                    Status::failed_precondition("write body is incomplete")
+                }
+                s3s::S3ErrorCode::InvalidArgument
+                | s3s::S3ErrorCode::InvalidRequest
+                | s3s::S3ErrorCode::EntityTooLarge
+                | s3s::S3ErrorCode::EntityTooSmall
+                | s3s::S3ErrorCode::InvalidPart
+                | s3s::S3ErrorCode::InvalidPartOrder
+                | s3s::S3ErrorCode::BadDigest => Status::invalid_argument("invalid node request"),
+                _ => Status::unavailable("control operation is unavailable"),
+            }
+        }
+        _ if error
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|error| error.code())
+            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014")) =>
+        {
+            Status::resource_exhausted("control database is busy")
+        }
+        _ => {
+            let database_code = error
+                .downcast_ref::<sqlx::Error>()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|error| error.code());
+            let column = match error.downcast_ref::<sqlx::Error>() {
+                Some(sqlx::Error::ColumnDecode { index, .. }) => Some(index.as_str()),
+                _ => None,
+            };
+            tracing::warn!(?database_code, column, "node RPC database operation failed");
+            Status::unavailable("control operation is unavailable")
+        }
+    };
+    let business = match model::error(&error) {
+        Some(Error::RedundancyBacklog) => Some("SlowDown"),
+        Some(Error::QuotaExceeded) => Some("QuotaExceeded"),
+        Some(Error::OperationAborted) => Some("OperationAborted"),
+        _ => error
+            .downcast_ref::<s3s::S3Error>()
+            .and_then(|error| match error.code() {
+                s3s::S3ErrorCode::AccessDenied => Some("AccessDenied"),
+                s3s::S3ErrorCode::NoSuchBucket => Some("NoSuchBucket"),
+                s3s::S3ErrorCode::NoSuchKey => Some("NoSuchKey"),
+                s3s::S3ErrorCode::InvalidBucketState => Some("InvalidBucketState"),
+                s3s::S3ErrorCode::OperationAborted => Some("OperationAborted"),
+                s3s::S3ErrorCode::PreconditionFailed => Some("PreconditionFailed"),
+                s3s::S3ErrorCode::IncompleteBody => Some("IncompleteBody"),
+                s3s::S3ErrorCode::NoSuchUpload => Some("NoSuchUpload"),
+                s3s::S3ErrorCode::SlowDown => Some("SlowDown"),
+                s3s::S3ErrorCode::InvalidArgument => Some("InvalidArgument"),
+                s3s::S3ErrorCode::InvalidRequest => Some("InvalidRequest"),
+                s3s::S3ErrorCode::EntityTooLarge => Some("EntityTooLarge"),
+                s3s::S3ErrorCode::EntityTooSmall => Some("EntityTooSmall"),
+                s3s::S3ErrorCode::InvalidPart => Some("InvalidPart"),
+                s3s::S3ErrorCode::InvalidPartOrder => Some("InvalidPartOrder"),
+                s3s::S3ErrorCode::BadDigest => Some("BadDigest"),
+                _ => None,
+            }),
+    };
+    if let Some(code) = business {
+        status
+            .metadata_mut()
+            .insert("mokyu-s3-code", code.parse().unwrap());
+    }
+    status
 }

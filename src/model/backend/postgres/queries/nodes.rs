@@ -217,6 +217,116 @@ impl ClusterStore for Backend {
 
 #[async_trait::async_trait]
 impl crate::model::cluster::NodeSessions for Backend {
+    async fn request_rekey(
+        &self,
+        principal: &Principal,
+        node: Uuid,
+        generation: i64,
+    ) -> Result<crate::model::node_rotation::Rotation> {
+        super::super::node_rotation::request(self, principal, node, generation).await
+    }
+    async fn advance_rekey(
+        &self,
+        claims: &crate::cluster::certificate::Claims,
+        change: crate::model::node_rotation::Change<'_>,
+        key: &crate::content::codec::Key,
+    ) -> Result<Option<crate::model::node_rotation::Rotation>> {
+        super::super::node_rotation::advance(self, claims, change, key).await
+    }
+    async fn pin_node_key(
+        &self,
+        state: &crate::cluster::NodeState,
+        key: &crate::content::codec::Key,
+        public: &str,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        self.fence_control(&mut tx).await?;
+        transactions::validate_node(&mut tx, state, &state.role, key).await?;
+        let pin = super::node_key(state.node_id).fetch_one(&mut *tx).await?;
+        if pin.0 == Some(state.credential_generation) {
+            anyhow::ensure!(
+                pin.1.as_deref() == Some(public),
+                crate::model::Error::NodeAuthentication
+            );
+        } else {
+            super::set_node_key(state.node_id, state.credential_generation, public)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn control_directory(&self) -> Result<Vec<(i64, Option<String>)>> {
+        Ok(super::control_directory().fetch_all(&self.pool).await?)
+    }
+    async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>> {
+        super::registered_endpoint(self, id).await
+    }
+
+    async fn announce_node_endpoint(
+        &self,
+        state: &crate::cluster::NodeState,
+        key: &crate::content::codec::Key,
+        endpoint: &crate::cluster::directory::Endpoint,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        self.fence_control(&mut tx).await?;
+        super::super::transactions::validate_node(&mut tx, state, &state.role, key).await?;
+        let claims = &endpoint.certificate.claims;
+        anyhow::ensure!(
+            claims.node_id == state.node_id
+                && claims.credential_generation == state.credential_generation
+                && claims.deployment_id == state.deployment_id
+                && claims.role == state.role,
+            crate::model::Error::NodeAuthentication
+        );
+        super::publish_endpoint(
+            state.node_id,
+            state.credential_generation,
+            &serde_json::to_string(endpoint)?,
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn transport_identity(
+        &self,
+        claims: &crate::cluster::certificate::Claims,
+        key: &crate::content::codec::Key,
+    ) -> Result<crate::cluster::NodeState> {
+        let mut tx = self.pool.begin().await?;
+        let row = super::registered_node(claims.node_id, false)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(crate::model::Error::NodeAuthentication)?;
+        anyhow::ensure!(row.enabled, crate::model::Error::NodeInactive);
+        let pin = super::node_key(claims.node_id).fetch_one(&mut *tx).await?;
+        anyhow::ensure!(
+            pin.0 == Some(claims.credential_generation)
+                && pin.1.as_ref() == Some(&claims.public_key),
+            crate::model::Error::NodeAuthentication
+        );
+        anyhow::ensure!(
+            !super::super::queries::node_rotation::fenced(
+                claims.node_id,
+                claims.credential_generation
+            )
+            .fetch_one(&mut *tx)
+            .await?,
+            crate::model::Error::NodeInactive
+        );
+        let state = crate::cluster::identity::authorized_state(
+            claims,
+            &row.role,
+            row.credential_generation,
+            row.deployment_id,
+            row.credential_encrypted.as_deref(),
+            key,
+        )?;
+        tx.commit().await?;
+        Ok(state)
+    }
     async fn provision_node(
         &self,
         principal: &Principal,
@@ -252,13 +362,14 @@ impl crate::model::cluster::NodeSessions for Backend {
     ) -> Result<bool> {
         transactions::report_node_session(self, node, key, run, report, sample_interval).await
     }
-    async fn open_session(
+    async fn open_advertised_session(
         &self,
         node: &crate::cluster::NodeState,
         key: &crate::content::codec::Key,
         input: crate::model::session::Open,
+        endpoint: Option<crate::model::session::Advertisement<'_>>,
     ) -> Result<crate::model::session::Snapshot> {
-        transactions::open_node_session(self, node, key, input).await
+        transactions::open_node_session(self, node, key, input, endpoint).await
     }
     async fn sync_node(
         &self,

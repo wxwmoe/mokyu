@@ -153,3 +153,55 @@ pub(in super::super) fn active_grants() -> Scalar<'static, bool> {
         "SELECT EXISTS(SELECT 1 FROM node_reads WHERE expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)) OR EXISTS(SELECT 1 FROM node_writes WHERE phase='preparing' OR phase='active' AND expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)) OR EXISTS(SELECT 1 FROM storage_permits WHERE expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER))",
     )
 }
+
+pub(in super::super) fn control_directory() -> Rows<'static, (i64, Option<String>)> {
+    sqlx::query_as(
+        "SELECT m.node_directory_revision,n.node_endpoint FROM mokyu_meta m LEFT JOIN nodes n ON n.role='control' AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation WHERE m.id=1 ORDER BY n.id LIMIT 33",
+    )
+}
+
+pub(in super::super) fn publish_endpoint(
+    id: Uuid,
+    generation: i64,
+    endpoint: &str,
+) -> Statement<'_> {
+    sqlx::query("UPDATE nodes SET node_endpoint=?,endpoint_generation=? WHERE id=?")
+        .bind(endpoint)
+        .bind(generation)
+        .bind(id)
+}
+
+pub(in super::super) async fn directory_rows(
+    backend: &Backend,
+) -> Result<Vec<(i64, Option<String>)>> {
+    Ok(control_directory().fetch_all(&backend.read).await?)
+}
+
+pub(in super::super) fn node_key(id: Uuid) -> Rows<'static, (Option<i64>, Option<String>)> {
+    sqlx::query_as("SELECT key_generation,node_public_key FROM nodes WHERE id=?").bind(id)
+}
+
+pub(in super::super) fn set_node_key(id: Uuid, generation: i64, public: &str) -> Statement<'_> {
+    sqlx::query("UPDATE nodes SET node_public_key=?,key_generation=? WHERE id=?")
+        .bind(public)
+        .bind(generation)
+        .bind(id)
+}
+
+pub(in super::super) fn advertise(
+    id: Uuid,
+    endpoint: Option<crate::model::session::Advertisement<'_>>,
+) -> Statement<'_> {
+    sqlx::query("UPDATE nodes SET data_region=?,data_url=? WHERE id=?")
+        .bind(endpoint.map(|e| e.region))
+        .bind(endpoint.map(|e| e.url))
+        .bind(id)
+}
+
+pub(in super::super) async fn registered_endpoint(
+    backend: &Backend,
+    id: Uuid,
+) -> anyhow::Result<Option<crate::cluster::directory::Endpoint>> {
+    let json:Option<String>=sqlx::query_scalar("SELECT n.node_endpoint FROM nodes n WHERE n.id=? AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND n.key_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing')").bind(id).fetch_optional(&backend.read).await?;
+    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
+}

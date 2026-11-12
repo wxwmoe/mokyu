@@ -9,6 +9,33 @@ use uuid::Uuid;
 
 #[async_trait]
 pub(crate) trait NodeSessions: Send + Sync {
+    async fn request_rekey(
+        &self,
+        principal: &Principal,
+        node: Uuid,
+        generation: i64,
+    ) -> Result<super::node_rotation::Rotation>;
+    async fn advance_rekey(
+        &self,
+        claims: &crate::cluster::certificate::Claims,
+        change: super::node_rotation::Change<'_>,
+        key: &Key,
+    ) -> Result<Option<super::node_rotation::Rotation>>;
+    async fn pin_node_key(&self, state: &NodeState, key: &Key, public: &str) -> Result<()>;
+    async fn control_directory(&self) -> Result<Vec<(i64, Option<String>)>>;
+    async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>>;
+
+    async fn announce_node_endpoint(
+        &self,
+        state: &NodeState,
+        key: &Key,
+        endpoint: &crate::cluster::directory::Endpoint,
+    ) -> Result<()>;
+    async fn transport_identity(
+        &self,
+        claims: &crate::cluster::certificate::Claims,
+        key: &Key,
+    ) -> Result<NodeState>;
     async fn provision_node(
         &self,
         principal: &Principal,
@@ -36,6 +63,16 @@ pub(crate) trait NodeSessions: Send + Sync {
         node: &NodeState,
         key: &Key,
         input: super::session::Open,
+    ) -> Result<super::session::Snapshot> {
+        self.open_advertised_session(node, key, input, None).await
+    }
+
+    async fn open_advertised_session(
+        &self,
+        node: &NodeState,
+        key: &Key,
+        input: super::session::Open,
+        endpoint: Option<super::session::Advertisement<'_>>,
     ) -> Result<super::session::Snapshot>;
     async fn sync_node(
         &self,

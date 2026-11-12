@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261111193000.
+-- Generated from the complete postgres migration chain through 20261112120000.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -25,6 +25,15 @@ BEGIN
     NEW.settings_revision:=OLD.settings_revision+1;
     RETURN NEW;
 END $$;
+
+CREATE FUNCTION public.bump_node_directory() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE singleton;
+    RETURN NEW;
+END;
+$$;
 
 CREATE FUNCTION public.catalog_category(key text, mime text) RETURNS text
     LANGUAGE sql IMMUTABLE
@@ -1598,6 +1607,7 @@ CREATE TABLE public.mokyu_meta (
     deployment_mode_revision bigint DEFAULT 1 NOT NULL,
     control_epoch bigint DEFAULT 0 NOT NULL,
     remote_work boolean DEFAULT false NOT NULL,
+    node_directory_revision bigint DEFAULT 1 NOT NULL,
     CONSTRAINT mokyu_meta_control_epoch_check CHECK ((control_epoch >= 0)),
     CONSTRAINT mokyu_meta_deployment_key_fingerprint_check CHECK (((deployment_key_fingerprint IS NULL) OR (octet_length(deployment_key_fingerprint) = 32))),
     CONSTRAINT mokyu_meta_deployment_mode_check CHECK ((deployment_mode = ANY (ARRAY['single'::text, 'single_control'::text, 'cluster'::text]))),
@@ -1654,6 +1664,17 @@ CREATE TABLE public.node_completions (
     manifest_hash text NOT NULL,
     conditions jsonb NOT NULL,
     summary jsonb NOT NULL
+);
+
+CREATE TABLE public.node_key_rotations (
+    node_id uuid NOT NULL,
+    operation_id uuid NOT NULL,
+    expected_generation bigint NOT NULL,
+    phase text NOT NULL,
+    previous_key character varying(43) NOT NULL,
+    public_key character varying(43),
+    retire_after bigint,
+    CONSTRAINT node_key_rotations_phase_check CHECK ((phase = ANY (ARRAY['requested'::text, 'prepared'::text, 'fencing'::text, 'committed'::text])))
 );
 
 CREATE TABLE public.node_multipart_operations (
@@ -1933,6 +1954,12 @@ CREATE TABLE public.nodes (
     recovery_required boolean DEFAULT false NOT NULL,
     lease_expires_at timestamp with time zone,
     credential_generation bigint DEFAULT 1 NOT NULL,
+    data_region text,
+    data_url text,
+    node_public_key character varying(43),
+    key_generation bigint,
+    node_endpoint text,
+    endpoint_generation bigint,
     CONSTRAINT nodes_credential_generation_check CHECK ((credential_generation > 0)),
     CONSTRAINT nodes_name_check CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 128))),
     CONSTRAINT nodes_role_check CHECK ((role = ANY (ARRAY['control'::text, 'worker'::text, 'data'::text, 'node'::text])))
@@ -3317,6 +3344,12 @@ ALTER TABLE ONLY public.node_completion_parts
 ALTER TABLE ONLY public.node_completions
     ADD CONSTRAINT node_completions_pkey PRIMARY KEY (upload_id);
 
+ALTER TABLE ONLY public.node_key_rotations
+    ADD CONSTRAINT node_key_rotations_operation_id_key UNIQUE (operation_id);
+
+ALTER TABLE ONLY public.node_key_rotations
+    ADD CONSTRAINT node_key_rotations_pkey PRIMARY KEY (node_id);
+
 ALTER TABLE ONLY public.node_multipart_operations
     ADD CONSTRAINT node_multipart_operations_pkey PRIMARY KEY (node_id, operation_id);
 
@@ -3818,6 +3851,8 @@ CREATE INDEX node_writes_cleanup ON public.node_writes USING btree (node_id, cre
 
 CREATE INDEX node_writes_key ON public.node_writes USING btree (block_key_id) WHERE ((state = 'active'::text) AND (block_key_id IS NOT NULL));
 
+CREATE INDEX nodes_data_region ON public.nodes USING btree (data_region);
+
 CREATE INDEX nodes_role_enabled ON public.nodes USING btree (role, enabled);
 
 CREATE INDEX notification_targets_pending ON public.notification_targets USING btree (node_id, generation, notification_id) WHERE ((applied_at IS NULL) AND (retired_at IS NULL));
@@ -4087,6 +4122,8 @@ CREATE TRIGGER journal_stream AFTER UPDATE OF payload_revision, metadata, checks
 CREATE TRIGGER journal_update AFTER UPDATE ON public.objects FOR EACH ROW WHEN ((old.stream_id IS DISTINCT FROM new.stream_id)) EXECUTE FUNCTION public.journal_object_change();
 
 CREATE TRIGGER member_authorization AFTER INSERT OR DELETE OR UPDATE ON public.project_members FOR EACH ROW EXECUTE FUNCTION public.invalidate_member_authorization();
+
+CREATE TRIGGER nodes_directory_update AFTER UPDATE OF node_endpoint, enabled, credential_generation ON public.nodes FOR EACH ROW WHEN (((old.role = 'control'::text) AND ((old.node_endpoint IS DISTINCT FROM new.node_endpoint) OR (old.enabled <> new.enabled) OR (old.credential_generation <> new.credential_generation)))) EXECUTE FUNCTION public.bump_node_directory();
 
 CREATE TRIGGER objects_capture AFTER INSERT OR DELETE OR UPDATE OF stream_id ON public.objects FOR EACH ROW EXECUTE FUNCTION public.mokyu_capture_object();
 
@@ -4398,6 +4435,9 @@ ALTER TABLE ONLY public.node_completion_parts
 
 ALTER TABLE ONLY public.node_completions
     ADD CONSTRAINT node_completions_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES public.uploads(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.node_key_rotations
+    ADD CONSTRAINT node_key_rotations_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.node_multipart_operations
     ADD CONSTRAINT node_multipart_operations_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id) ON DELETE CASCADE;

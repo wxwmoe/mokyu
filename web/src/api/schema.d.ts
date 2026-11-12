@@ -928,6 +928,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cluster/nodes/{id}/key-rotation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cluster_rekey_node"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cluster/nodes/{id}/runtime": {
         parameters: {
             query?: never;
@@ -2540,10 +2556,24 @@ export interface components {
             at: string;
             usage: components["schemas"]["StorageUsage"];
         };
+        Certificate: {
+            claims: components["schemas"]["Claims"];
+            signature: string;
+        };
         ChunkPage: {
             items: components["schemas"]["ObjectChunk"][];
             next_cursor?: string | null;
             payload_type: string;
+        };
+        Claims: {
+            /** Format: int64 */
+            credential_generation: number;
+            /** Format: uuid */
+            deployment_id: string;
+            /** Format: uuid */
+            node_id: string;
+            public_key: string;
+            role: string;
         };
         ClusterOverview: components["schemas"]["ClusterStatus"] & {
             nodes: components["schemas"]["NodeCount"][];
@@ -2843,6 +2873,15 @@ export interface components {
         /** @enum {string} */
         Format: "source" | "jpeg" | "png" | "webp" | "jxl" | "avif" | "auto";
         Id: string;
+        IdentityFile: {
+            authority: string;
+            certificate: components["schemas"]["Certificate"];
+            credential: string;
+            /** Format: int32 */
+            format: number;
+            pending?: components["schemas"]["PendingKey"] | null;
+            private_key: string;
+        };
         ImageExport: {
             after?: string | null;
             names?: string[] | null;
@@ -3462,18 +3501,6 @@ export interface components {
             /** Format: int64 */
             uptime_seconds: number;
         };
-        NodeState: {
-            credential: string;
-            /** Format: int64 */
-            credential_generation: number;
-            /** Format: uuid */
-            deployment_id: string;
-            /** Format: int32 */
-            format: number;
-            /** Format: uuid */
-            node_id: string;
-            role: string;
-        };
         NodeStatus: {
             /** Format: uuid */
             boot_id?: string | null;
@@ -3688,6 +3715,12 @@ export interface components {
             current_password: string;
             new_password: string;
         };
+        PendingKey: {
+            certificate?: components["schemas"]["Certificate"] | null;
+            /** Format: uuid */
+            operation: string;
+            private_key: string;
+        };
         PhysicalUsage: {
             chunk_objects: string;
             gc_bytes: string;
@@ -3867,6 +3900,10 @@ export interface components {
         RefreshInput: {
             refresh_token: string;
         };
+        Rekey: {
+            /** Format: int64 */
+            generation: number;
+        };
         ReleaseInput: {
             confirm?: boolean;
         };
@@ -3967,6 +4004,16 @@ export interface components {
         RotateCredential: {
             expires_in?: string | null;
             overlap: string;
+        };
+        Rotation: {
+            /** Format: int64 */
+            expected_generation: number;
+            /** Format: uuid */
+            operation_id: string;
+            phase: string;
+            public_key?: string | null;
+            /** Format: int64 */
+            retire_after?: number | null;
         };
         RuntimeCounter: {
             key: string;
@@ -6405,7 +6452,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["NodeState"];
+                    "application/json": components["schemas"]["IdentityFile"];
                 };
             };
         };
@@ -6427,6 +6474,31 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NodeConfig"];
+                };
+            };
+        };
+    };
+    cluster_rekey_node: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Rekey"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Rotation"];
                 };
             };
         };
@@ -6496,7 +6568,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["NodeState"];
+                    "application/json": components["schemas"]["IdentityFile"];
                 };
             };
         };

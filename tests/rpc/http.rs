@@ -419,11 +419,12 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+    let identity_file = fixture_identity(&path).await?;
+
     let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
     let directory = path.parent().unwrap().join("http-runtime");
     tokio::fs::create_dir(&directory).await?;
-    crate::cluster::identity::write_state(&directory.join("node.json"), &identity).await?;
+    crate::cluster::identity::write_identity(&directory.join("node.json"), &identity_file).await?;
     let config = format!(
         "[instance]\ncontrol_url='{url}'\ndata_path='{}'\nresponse_cache_size='{}'\ncache_size='16MiB'\ncache_entries=128\n",
         directory.display(),
@@ -442,10 +443,11 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
     } else {
         config
     };
-    let mut context = NodeContext::new(NodeConfig::parse(&config, "data")?, "data").await?;
-    let dns = Dns::new().await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    Arc::get_mut(&mut context).unwrap().client = dns.client(&url, identity)?;
+    let controls = Controls::new().await?;
+    let context = controls
+        .context(NodeConfig::parse(&config, "data")?, "data")
+        .await?;
+    controls.choose(&[0]);
     let mut states = context.subscribe();
     let running = context.clone();
     let driver = tokio::spawn(async move {
@@ -538,17 +540,21 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("part-cache-seed").await?;
         let peer_directory = path.parent().unwrap().join("part-peer-runtime");
         tokio::fs::create_dir(&peer_directory).await?;
-        let peer_identity: NodeState = serde_json::from_slice(
-            &tokio::fs::read(path.parent().unwrap().join("part-peer.json")).await?,
-        )?;
-        crate::cluster::identity::write_state(&peer_directory.join("node.json"), &peer_identity)
-            .await?;
+        let peer_identity_file =
+            fixture_identity(path.parent().unwrap().join("part-peer.json")).await?;
+
+        crate::cluster::identity::write_identity(
+            &peer_directory.join("node.json"),
+            &peer_identity_file,
+        )
+        .await?;
         let peer_config = config.replace(
             &directory.display().to_string(),
             &peer_directory.display().to_string(),
         );
-        let mut peer = NodeContext::new(NodeConfig::parse(&peer_config, "data")?, "data").await?;
-        Arc::get_mut(&mut peer).unwrap().client = dns.client(&url, peer_identity)?;
+        let peer = controls
+            .context(NodeConfig::parse(&peer_config, "data")?, "data")
+            .await?;
         let mut peer_states = peer.subscribe();
         let running = peer.clone();
         let peer_driver = tokio::spawn(async move { running.run().await });
@@ -597,12 +603,12 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), peer_driver).await???;
         peer_server.abort();
         fixture("part-cache-matrix").await?;
-        *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-        dns.resolver.clear_cache();
+        controls.choose(&[1]);
+
         context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
-            state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
         })
         .await?;
         fixture("part-cache-reconnected").await?;
@@ -640,12 +646,12 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         worker = tokio::spawn(crate::node::work::Worker::new(context.clone())?.run());
         fixture("write-cache-restarted").await?;
         fixture("write-cache-lost").await?;
-        *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-        dns.resolver.clear_cache();
+        controls.choose(&[1]);
+
         context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
-            state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
         })
         .await?;
         fixture("write-cache-replayed").await?;
@@ -661,19 +667,22 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         let setup: Fixture = serde_json::from_slice(
             &tokio::fs::read(std::env::var("MOKYU_TEST_READ_FIXTURE")?).await?,
         )?;
-        let identity: NodeState =
-            serde_json::from_slice(&tokio::fs::read(setup.worker_path).await?)?;
+        let identity_file = fixture_identity(setup.worker_path).await?;
+
         let worker_directory = directory.join("worker");
         tokio::fs::create_dir(&worker_directory).await?;
-        crate::cluster::identity::write_state(&worker_directory.join("node.json"), &identity)
-            .await?;
+        crate::cluster::identity::write_identity(
+            &worker_directory.join("node.json"),
+            &identity_file,
+        )
+        .await?;
         let config = format!(
             "[instance]\ncontrol_url='{url}'\ndata_path='{}'\n",
             worker_directory.display()
         );
-        let mut background =
-            NodeContext::new(NodeConfig::parse(&config, "worker")?, "worker").await?;
-        Arc::get_mut(&mut background).unwrap().client = dns.client(&url, identity)?;
+        let background = controls
+            .context(NodeConfig::parse(&config, "worker")?, "worker")
+            .await?;
         let mut background_states = background.subscribe();
         let running = background.clone();
         let background_driver = tokio::spawn(async move { running.run().await });
@@ -738,17 +747,17 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
             fixture("migration-conflicts").await?;
             fixture("migration-reply-seed").await?;
             fixture("migration-committed").await?;
-            *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-            dns.resolver.clear_cache();
+            controls.choose(&[1]);
+
             context.client.addresses.lock().await.refresh_at = Instant::now();
             background.client.addresses.lock().await.refresh_at = Instant::now();
             fixture("stop-first").await?;
             node_state(&mut states, |state| {
-                state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+                state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
             })
             .await?;
             node_state(&mut background_states, |state| {
-                state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+                state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
             })
             .await?;
             fixture("migration-replayed").await?;
@@ -775,16 +784,16 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("conversion-packing").await?;
         fixture("conversion-reply-seed").await?;
         fixture("conversion-committed").await?;
-        *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-        dns.resolver.clear_cache();
+        controls.choose(&[1]);
+
         context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
-            state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
         })
         .await?;
         node_state(&mut background_states, |state| {
-            state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
         })
         .await?;
         fixture("conversion-replayed").await?;
@@ -812,12 +821,12 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("processing-shared").await?;
         fixture("processing-replay-seed").await?;
         fixture("processing-committed").await?;
-        *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-        dns.resolver.clear_cache();
+        controls.choose(&[1]);
+
         context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
-            state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
         })
         .await?;
         fixture("processing-replayed").await?;
@@ -844,12 +853,12 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("packing-packed").await?;
         fixture("packing-unpack-seed").await?;
         fixture("packing-unpack-committed").await?;
-        *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-        dns.resolver.clear_cache();
+        controls.choose(&[1]);
+
         context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
-            state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
         })
         .await?;
         fixture("packing-unpacked").await?;
@@ -880,12 +889,12 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("rewrite-chunks-check").await?;
         fixture("rewrite-pack-seed").await?;
         fixture("rewrite-pack-committed").await?;
-        *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-        dns.resolver.clear_cache();
+        controls.choose(&[1]);
+
         context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
-            state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
         })
         .await?;
         fixture("rewrite-pack-check").await?;
@@ -1079,11 +1088,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
     } else {
         None
     };
-    *dns.answers.write().unwrap() = Some(vec![
-        Ipv4Addr::new(127, 0, 0, 2),
-        Ipv4Addr::new(127, 0, 0, 3),
-    ]);
-    dns.resolver.clear_cache();
+    controls.choose(&[0, 1]);
+
     context.client.addresses.lock().await.refresh_at = Instant::now();
     if let Some(publishing) = publishing {
         publishing.await??;
@@ -1106,7 +1112,7 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
     }
     fixture("stop-first").await?;
     node_state(&mut states, |state| {
-        state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+        state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
     })
     .await?;
     if complete {

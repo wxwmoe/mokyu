@@ -402,7 +402,7 @@ runtime settings 首次从空数据库启动时由当前配置生成，之后由
 
 节点丢失 `node.json` 时先释放旧节点，再重启对应角色完成本机注册。节点凭据不会出现在 URL、列表或普通 API 响应中。
 
-创建和轮换要求群集模式、管理员权限及最近验证密码；system Token 遵守相同管理权限。专门的一次性响应包含 `format`、`deployment_id`、`node_id`、`role`、`credential_generation`、`credential`，应作为秘密文件保存。名称为 1～128 字节，不含首尾空白、控制字符或 `/`。control 身份通过本机恢复流程管理。节点 gRPC 使用独立认证，见[节点 RPC](node-rpc.md)。
+创建和轮换要求群集模式、管理员权限及最近验证密码；system Token 遵守相同管理权限。一次性交付的节点身份文件包含格式、部署信任根、签发证书、本节点的静态私钥和凭据，应作为秘密文件保存。名称为 1～128 字节，不含首尾空白、控制字符或 `/`。control 身份通过本机恢复流程管理。节点直连使用独立认证，见[节点 RPC](node-rpc.md)。
 
 ## 整理工作台与服务诊断
 
@@ -495,3 +495,8 @@ metadata 检查对象映射与区块身份，head 增加存储存在性和长度
 没有单独的正文修复 API。普通 S3/Web 上传持有同存储、同长度及同 BLAKE3 的完整区块时，可以为仅有隔离来源的逻辑区块生成并完整验证新编码。沿用原上传权限和最终发布条件，不能通过 Copy 或解除隔离接口跳过回读。恢复审计使用 `source.recover`，记录逻辑区块、新编码及旧来源摘要，不包含正文或密钥。
 
 运行设置 `requests` 包含 `cors_cache_size` 和 `cors_cache_entries`，分别限制每节点的 CORS 总内存和共享策略数量，保存后重启生效；后端 profile 的 `cors_cache_enabled` 可独立启用 CORS 后台验证。预算、失效与回源边界见[配置参考](configuration.md#cors-共享缓存)。
+
+
+## 节点发现
+
+群集的管理端口提供 `GET /api/v1/node/controls`。响应含签名的 control 清单，节点使用本地身份文件验证后直接连接相应节点地址。[节点 RPC](node-rpc.md)

@@ -1,7 +1,66 @@
 syntax = "proto3";
 package mokyu.node.v1;
 
+// Stable wire numbers. Keep retired numbers reserved.
+enum NodeMethod {
+  NODE_METHOD_UNSPECIFIED = 0;
+  NODE_METHOD_NODE_CONTROL_PROBE = 257;
+  NODE_METHOD_NODE_CONTROL_PREPARE_REQUEST = 259;
+  NODE_METHOD_NODE_CONTROL_SYNC_NODE = 260;
+  NODE_METHOD_NODE_CONTROL_REPORT_NODE = 261;
+  NODE_METHOD_NODE_CONTROL_CLOSE_NODE = 262;
+  NODE_METHOD_NODE_CONTROL_REPORT_OBSERVATIONS = 263;
+  NODE_METHOD_NODE_SESSIONS_NODE_SESSION = 513;
+  NODE_METHOD_NODE_WORK_EXCHANGE = 769;
+  NODE_METHOD_NODE_WORK_CHECKPOINT_RAW_PAGES = 770;
+  NODE_METHOD_NODE_WORK_CHECKPOINT_TRANSFER = 771;
+  NODE_METHOD_NODE_WORK_READ_MIGRATION = 772;
+  NODE_METHOD_NODE_WORK_BEGIN_MIRROR = 773;
+  NODE_METHOD_NODE_WORK_PROGRESS_MIRROR = 774;
+  NODE_METHOD_NODE_WORK_READ_TRANSFER = 775;
+  NODE_METHOD_NODE_READS_OPEN_READ = 1025;
+  NODE_METHOD_NODE_READS_MIRROR_READ = 1026;
+  NODE_METHOD_NODE_READS_REPORT_ORIGIN = 1027;
+  NODE_METHOD_NODE_READS_REFRESH_READS = 1028;
+  NODE_METHOD_NODE_READS_READ_WINDOW = 1029;
+  NODE_METHOD_NODE_READS_REPORT_READ = 1030;
+  NODE_METHOD_NODE_WRITES_BEGIN_WRITE = 1281;
+  NODE_METHOD_NODE_WRITES_WRITE_STATUS = 1282;
+  NODE_METHOD_NODE_WRITES_ABORT_WRITE = 1283;
+  NODE_METHOD_NODE_WRITES_PREPARE_CHUNKS = 1284;
+  NODE_METHOD_NODE_WRITES_COMMIT_CHUNKS = 1285;
+  NODE_METHOD_NODE_WRITES_COPY_REFERENCES = 1286;
+  NODE_METHOD_NODE_WRITES_PREPARE_RAW = 1287;
+  NODE_METHOD_NODE_WRITES_STAGE_RAW_PAGES = 1288;
+  NODE_METHOD_NODE_WRITES_PREPARE_LOCAL_PART = 1289;
+  NODE_METHOD_NODE_WRITES_COMMIT_RAW = 1290;
+  NODE_METHOD_NODE_WRITES_CHECK_RAW_FILES = 1291;
+  NODE_METHOD_NODE_WRITES_PREPARE_TAIL = 1292;
+  NODE_METHOD_NODE_WRITES_COMMIT_TAIL = 1293;
+  NODE_METHOD_NODE_WRITES_PUBLISH_WRITE = 1294;
+  NODE_METHOD_NODE_OBJECTS_CHANGE_OBJECTS = 1537;
+  NODE_METHOD_NODE_MULTIPART_CREATE_MULTIPART = 1793;
+  NODE_METHOD_NODE_MULTIPART_ABORT_MULTIPART = 1794;
+  NODE_METHOD_NODE_MULTIPART_BEGIN_COMPLETE = 1795;
+  NODE_METHOD_NODE_MULTIPART_READ_COMPLETE = 1796;
+  NODE_METHOD_NODE_MULTIPART_COMPLETE_STATUS = 1797;
+  NODE_METHOD_NODE_MULTIPART_CLAIM_NATIVE = 1798;
+  NODE_METHOD_NODE_MULTIPART_FINISH_NATIVE = 1799;
+  NODE_METHOD_NODE_MULTIPART_CHECK_LOCAL_FILES = 1800;
+  NODE_METHOD_NODE_MULTIPART_PREPARE_NATIVE_COMPLETE = 1801;
+  NODE_METHOD_NODE_MULTIPART_STAGE_NATIVE_PAGES = 1802;
+  NODE_METHOD_NODE_MULTIPART_ADOPT_NATIVE_COMPLETE = 1803;
+  NODE_METHOD_NODE_IDENTITY_REGISTER = 3073;
+  NODE_METHOD_NODE_IDENTITY_ROTATION = 3074;
+  NODE_METHOD_NODE_IDENTITY_CONFIRM = 3075;
+  NODE_METHOD_NODE_TRANSPORT_ECHO = 3329;
+}
+
+message LatencyProbe { bytes ticket = 1; }
+message LatencyReply {}
+
 service NodeControl {
+  rpc Probe(LatencyProbe) returns (LatencyReply);
   rpc PrepareRequest(PrepareRequestInput) returns (RequestReply);
   rpc SyncNode(SyncRequest) returns (SyncReply);
   rpc ReportNode(NodeReportRequest) returns (NodeReportReply);
@@ -617,6 +676,8 @@ message Run {
 }
 
 message Hello {
+  optional string node_url = 6;
+  optional string region = 5;
   uint32 protocol = 1;
   string boot_id = 2;
   string connection_id = 3;
@@ -624,6 +685,7 @@ message Hello {
 }
 
 message Pulse {
+  uint32 latency_policy = 7;
   uint64 sequence = 1;
   bool draining = 2;
   repeated GrantRef renew = 3;
@@ -670,6 +732,7 @@ message NodeState {
 }
 
 message Welcome {
+  optional string region = 6;
   Run run = 1;
   uint64 epoch = 2;
   uint64 valid_for_ms = 3;
@@ -927,4 +990,49 @@ message ReadReply {
   string source_key = 18;
   optional bytes origin_work_json = 19;
   optional bytes origin_range_json = 20;
+}
+
+message NodeFailure {
+  uint32 code = 1;
+  string message = 2;
+  optional string service_code = 3;
+  optional uint32 retry_after_seconds = 4;
+  optional string retry_reason = 5;
+}
+
+message NodeEcho { fixed64 nonce = 1; }
+service NodeTransport {
+  rpc Echo(NodeEcho) returns (NodeEcho);
+}
+
+service NodeIdentity {
+  rpc Register(NodeRegistration) returns (NodeRegistrationReply);
+  rpc Rotation(KeyRotation) returns (KeyRotationReply);
+  rpc Confirm(KeyProof) returns (KeyRotationReply);
+}
+
+message NodeRegistration {
+  optional string url = 1;
+  optional string region = 2;
+}
+
+message NodeRegistrationReply {
+  string control_id = 1;
+  optional string region = 2;
+}
+
+message KeyRotation {
+  string operation = 1;
+  optional string public_key = 2;
+}
+
+message KeyProof { string operation = 1; }
+
+message KeyRotationReply {
+  string operation = 1;
+  string phase = 2;
+  int64 generation = 3;
+  bytes certificate_json = 4;
+  optional int64 retry_at = 5;
+  optional string credential = 6;
 }

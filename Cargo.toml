@@ -40,7 +40,7 @@ md-5 = "0.10"
 md5-checkpoint = { package = "md-5", version = "=0.11.0" }
 object_store = { version = "=0.14.2", default-features = false, features = ["aws", "fs"] }
 rusqlite = { version = "=0.39.0", features = ["uuid"] }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "compat"] }
 rpassword = "7.5"
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "=0.23.45", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -50,6 +50,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "mysql", "mysql-rsa", "sqlite", "uuid", "chrono", "json", "macros", "migrate"] }
+socket2 = { version = "0.6", features = ["all"] }
+snow = { version = "=0.10.3", default-features = false, features = ["std", "ring-accelerated", "use-getrandom"] }
 subtle = "2"
 tempfile = "=3.27.0"
 tokio = { version = "=1.53.1", features = ["macros", "rt-multi-thread", "net", "fs", "io-util", "time", "signal", "sync", "process"] }
@@ -63,9 +65,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 utoipa = { version = "=6.0.0", features = ["chrono", "uuid", "axum_extras"] }
 utoipa-axum = "=0.3.0"
+yamux = "=0.14.1"
 zstd = { version = "=0.14.0", features = ["experimental"] }
 
 [build-dependencies]
+prost-build = "0.14"
 tonic-prost-build = "=0.14.6"
 
 [profile.release]

@@ -81,6 +81,7 @@ async fn run_single(app: Arc<app::App>) -> Result<()> {
         result = serve_router(control_listener, control::router(app.clone()), connections.clone(), app.clone()) => result?,
         result = crate::worker::scheduler::prune_write_receipts(&app), if app.deployment_mode() == "single_control" && app.config.database.backend == crate::config::DatabaseType::Postgres => result?,
         result = crate::worker::scheduler::recover_remote(app.clone()), if app.deployment_mode() == "single_control" => result?,
+        result = crate::rpc::transport::control::serve(app.clone()), if app.deployment_mode() == "single_control" => result?,
         result = cluster::report::run(app.clone(), false), if app.deployment_mode() == "single_control" => result?,
         result = cluster::report::aggregate(app.clone()), if app.deployment_mode() == "single_control" => result?,
         result = cluster::notifications::run(app.clone()), if app.deployment_mode() == "single_control" => result?,
@@ -130,6 +131,7 @@ async fn run_control(app: Arc<app::App>) -> Result<()> {
         .context("control listener")?;
     let connections = Arc::new(Semaphore::new(app.budget.request_connections));
     tokio::select! {
+        result = crate::rpc::transport::control::serve(app.clone()) => result?,
         result = cluster::report::run(app.clone(), false) => result?,
         result = cluster::control_loop(app.clone()) => result?,
         result = crate::worker::scheduler::prune_write_receipts(&app) => result?,
@@ -184,5 +186,6 @@ async fn run_single_mismatch(app: Arc<app::App>) -> Result<()> {
 pub(super) async fn shutdown_signal() {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("SIGTERM handler");
-    tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+    let mut reload = super::RELOAD.subscribe();
+    tokio::select! { _=term.recv()=>{}, _=tokio::signal::ctrl_c()=>{}, _=reload.wait_for(|pending| *pending)=>{} }
 }

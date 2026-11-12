@@ -157,7 +157,7 @@ impl NodeContext {
         self.current.send_modify(|state| {
             state.phase = Phase::Recovering;
             state.epoch = session.welcome.epoch;
-            state.peer = Some(session.peer);
+            state.peer = Some(session.address.clone());
             state.control_id = Uuid::parse_str(&session.welcome.control_id).ok();
         });
         session

@@ -1,4 +1,6 @@
 pub(crate) mod client;
+pub(crate) mod latency;
+mod method;
 mod metrics;
 mod multipart;
 mod native;
@@ -8,6 +10,7 @@ pub(crate) mod read;
 mod request;
 pub(crate) mod server;
 mod session;
+pub(crate) mod transport;
 mod work;
 mod write;
 

@@ -1,10 +1,10 @@
 # 群集部署
 
-Mokyu 可部署一个主容器，或在 PostgreSQL 上部署多个平等的 control。data 提供 S3 和公共读，worker 处理共享后台任务，node 兼任两者。远端节点通过 HTTPS gRPC 取得元数据和任务，再直接读写后端存储。只有控制面连接元数据库并持有部署密钥。
+Mokyu 可部署一个主容器，或在 PostgreSQL 上部署多个平等的 control。data 提供 S3 和公共读，worker 处理共享后台任务，node 兼任两者。远端节点读取签名的 control 宣告，在经过双向认证的节点连接上取得元数据和任务，再直接读写后端存储。只有控制面连接元数据库并持有部署密钥。
 
 ## 单主控群集
 
-`single_control` 的英文名称是 **Single Control Cluster**。一个主容器运行 `mokyu`，负责管理、S3、公共读和元数据。PostgreSQL、MySQL、MariaDB 或 SQLite 均可作为元数据库。主容器以独占运行权访问它，远端 data、worker 和 node 使用现有的 `control_url`、gRPC 和共享 S3 存储。
+`single_control` 的英文名称是 **Single Control Cluster**。一个主容器运行 `mokyu`，负责管理、S3、公共读和元数据。PostgreSQL、MySQL、MariaDB 或 SQLite 均可作为元数据库。主容器以独占运行权访问它，远端 data、worker 和 node 使用`control_url` 发现控制面，通过节点端口通信，使用 S3 或 Mokyu 存储群集。
 
 | 已接入的远端角色 | 接受数据流量 | 处理共享后台任务 |
 | --- | --- | --- |
@@ -28,25 +28,26 @@ PostgreSQL 还支持多控制节点的 `cluster`。两种群集之间切换时�
 ## 拓扑与配置
 
 ```text
-data / worker / node -> control.example.com -> control-a / control-b -> PostgreSQL
-      |                                    |
-      +---------- shared S3 storage -------+
+节点发现    data / worker / node -> control.example.com -> control:9002
+运行 RPC    data / worker / node -> control:9003（node_url）
+后端读写    获准的数据节点 -> 桶配置的 S3 后端
+元数据      control-a / control-b -> PostgreSQL
 
-S3 clients -> s3.example.com    -> data / node
-Public GET -> media.example.com -> data / node
-Management -> control.example.com -> control nodes
+S3 clients -> s3.example.com      -> data / node:9000
+Public GET -> media.example.com   -> data / node:9001
+Management -> control.example.com -> control:9002
 ```
 
 | 角色 | 启动配置 | 入口和职责 |
 | --- | --- | --- |
-| `mokyu control` | database、deployment_key、唯一 instance.name，可选 replica_database | 同一 listen_control 端口提供管理页面、管理 API、CLI 和节点 gRPC；处理数据库任务、授权、调度与租约 |
+| `mokyu control` | database、deployment_key、唯一 instance.name，可选 replica_database | 管理端口提供管理页面、管理 API、CLI 与只读节点宣告；节点端口提供运行 RPC；处理数据库任务、授权、调度与租约 |
 | `mokyu data` | control_url、本机预算和数据目录、预创建 node.json | 提供 S3/公共读、正文传输并执行依赖本机文件的后台工作；本机 status |
 | `mokyu worker` | control_url、本机预算和数据目录、预创建 node.json | 执行来源已在共享后端就绪的后台工作；本机 status |
 | `mokyu node` | control_url、本机预算和数据目录、预创建 node.json | node (data + worker)：同时提供 data 与 worker 的能力，共用一份身份、会话、目录与资源预算；本机 status |
 
 每个进程使用独立配置和持久 data 目录。control 使用 [`config.example.toml`](../config.example.toml)，data/worker/node 使用 [`config.node.example.toml`](../config.node.example.toml)。节点禁止配置 database、replica_database、deployment_key 和数据库连接预算；名称由预创建身份确定。数据库只需允许 control 访问。后端 S3 应允许相应节点直接访问。
 
-data/worker/node 主动连接 `control_url`；节点状态查询、CLI 和容器健康检查默认监听 `127.0.0.1:9002`，无需向 control 或公网开放。节点示例省略 `listen_control`；需要外部监控采集时，可显式设置监听地址。
+data、node 及各 control 配置可由对端直接拨号的 `instance.node_url` 和本机 `instance.listen_node`。纯 worker 可仅发起出站连接。远端容器的本机状态与 CLI 默认监听 `127.0.0.1:9002`。
 
 control 执行 usage、桶 purge 和历史清理等数据库任务。普通共享任务由 worker 或 node 执行；依赖 data/node 本机文件的上传、转换和处理任务只交给所属节点，断线或租约过期也不会转派。只有所需来源全部在共享后端就绪并确认后，后续工作才能作为共享任务领取；多个 control 通过持久任务租约协调。数据库高可用、主备切换及旧主库隔离由部署环境负责。
 
@@ -63,19 +64,15 @@ control.example.com A <control-a-public-ip>
 control.example.com A <control-b-public-ip>
 ```
 
-客户端最多保留 32 个 A 地址，按 DNS TTL 在 1–300 秒内刷新并复用健康地址的连接；DNS 临时失败时，已知集合在原刷新时间之后最多继续使用 300 秒。Unary 在地址间轮转，NodeSession 使用独立持久连接；连接和安全重试共用总期限。TCP 连接目标是选中的 IP，TLS SNI、证书校验和 HTTP authority 始终使用原域名。删除地址会触发该地址会话恢复，业务运行权由 control 确认。
+首次发现通过 HTTPS 访问 control 域名。节点验证宣告的部署、签名、序号和有效期，随后直接拨号到清单中的地址。为各节点单独开放 TCP 9003，或开放配置的节点端口。
 
 S3/公共读域名也可以有多个 data/node 地址；这是面向 S3 客户端的入口选择，客户端需处理不可用节点并遵守重试规则。
 
 ### Nginx 与 Cloudflare
 
-[`nginx.example.conf`](../nginx.example.conf) 在公网终止 TLS：普通管理、S3 和公共读以 `proxy_http_version 2` 使用 h2c 回源；`/mokyu.node.` 命名空间以 `grpc_pass grpc://` 转发到同一个 control 端口。使用 Nginx 1.30.6+ 或 1.31.7+，启用 HTTP/2 和 gRPC 模块，并安装安全补丁。替换域名、证书和 upstream 后执行 `nginx -t`；control_url 的域名须与 control server_name 一致。[HTTP/2 回源](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)、[gRPC 模块](https://nginx.org/en/docs/http/ngx_http_grpc_module.html)、[安全公告](https://nginx.org/en/security_advisories.html)
+Nginx 可为管理、S3、公共读取以及只读宣告终止 TLS。示例使用 HTTP/2 回源，并保留原始 Host、URI 和查询串。[Nginx 示例](../nginx.example.conf)
 
-管理 HTTP 和 gRPC 使用各自的 upstream keepalive 池，两者仍指向同一个 `listen_control` 地址；不要把示例的 `mokyu_control` 和 `mokyu_control_rpc` 合并，以免不同代理模块复用不相容的连接状态。
-
-代理保留原始 Host、URI、查询参数、gRPC metadata 和 trailers；节点路径禁止缓存、重写和交互式挑战。Unary 重试由节点的幂等协议处理，代理不自动重发。NodeSession 的应用心跳与 HTTP/2 PING 独立，代理读写超时须覆盖心跳间隔。
-
-接入 Cloudflare 时使用代理记录，在 Network 中启用 gRPC；源站入口使用 443、TLS 和通过 ALPN 声明的 HTTP/2，SSL/TLS 使用 Full (strict)。客户端均衡的是 DNS 返回的边缘 IP，Cloudflare 到源站的选择由 Cloudflare 管理，二者不是同一层均衡。节点凭据继续由 Mokyu 验证，管理页面的访问策略不能阻断节点 RPC。[Cloudflare gRPC 要求及限制](https://developers.cloudflare.com/network/grpc-connections/)
+管理和发现域名可以经 CDN 接入。节点宣告的 TCP 地址必须直接到达相应容器，可用单独的 DNS 记录或 IP。
 
 ## 安装与启动
 
@@ -98,7 +95,7 @@ S3/公共读域名也可以有多个 data/node 地址；这是面向 S3 客户�
 
 ## 节点身份与恢复
 
-control 首次启动通过 PostgreSQL 注册，使用自己的 node.json 恢复。data/worker/node 必须事先取得身份，不会自行注册；缺文件或角色不符会拒绝启动。连接不可用时保留本机状态入口并有界重连；复制同一身份启动另一个活跃进程会产生所有权冲突，不能同时服务。
+多 control 部署在首次启动时通过 PostgreSQL 登记 control，之后使用各自的 `node.json` 恢复。data、worker、node 和 storage 使用预签发的身份读取 9002 的签名宣告，再经 9003 登记运行会话。缺少身份文件或角色不符会拒绝启动。连接中断时可查询本机状态，同一身份的两个活跃进程会产生所有权冲突。
 
 把每个节点的 node.json 和 pending 目录纳入与数据库一致的备份；cache 可丢弃，无需备份。重建时恢复对应身份和 pending 文件并确保原进程已停止，目录布局见[存储格式](storage-format.md#本地目录和缓存)。data/worker/node 身份文件不可恢复时，在 control 执行 `cluster rotate NAME --confirm`，安全保存返回文件并替换后重启；该操作保留节点 UUID、递增凭据代次、隔离旧会话并撤销旧任务租约。它不能恢复已经丢失的本机唯一正文。control 文件丢失时先恢复备份；无法恢复则释放原 control 身份后重新注册。
 
@@ -106,11 +103,18 @@ control 首次启动通过 PostgreSQL 注册，使用自己的 node.json 恢复�
 | --- | --- |
 | `cluster status` | 部署模式和修订、远端登记数、就绪能力、共享任务归属和 local 存储数 |
 | `cluster nodes` | 节点身份、角色、启用状态及最近报告 |
-| `cluster create NAME data/worker/node` | 预创建身份并返回 node.json |
-| `cluster rotate NAME --confirm` | 更换 data/worker/node 凭据并返回 node.json |
+| `cluster handoff UUID` | 查看准备进度、修订和仍依赖该节点的工作 |
+| `cluster handoff UUID prepare --revision N` | 停止接收新请求，交接本机唯一数据并等现有工作结束 |
+| `cluster handoff UUID cancel --revision N` | 取消准备。存储节点停止在途自动搬运，已切换的分片留在目标盘 |
+| `cluster handoff UUID resume --revision N` | 恢复已交接的节点，上线核对后重新接单 |
+| `cluster create NAME data/worker/node/storage` | 为远端节点签发长期 node.json |
+| `cluster rekey UUID --generation N` | 通过已认证的连接轮换密钥，并在节点本机更新 node.json |
+| `cluster rotate NAME --confirm` | 强制重发远端节点身份，返回需要重新交付的 node.json |
 | `cluster release NAME --confirm` | 检查节点本机唯一文件和保护，安全释放后重新调度共享工作 |
 
-启用后端写缓存时，确认规则取决于 storage 的持久性档位；待上传唯一文件保留在所属节点。其他节点等待共享来源就绪，超时返回既有 `503 SlowDown`；HEAD 和列表不等待正文。释放或轮换前应在 control 完成 `cache flush`，不能把释放节点当成迁移本机文件。正常 SIGTERM 停止新准入并继续续租、任务结果确认和本机上传排空；超过退出期限会报告未完成项，后续依赖原目录恢复。
+启用后端写缓存时，确认规则取决于 storage 的持久性档位；待上传唯一文件保留在所属节点。其他节点可通过持有者的节点直连地址读取所需范围。持有者不可达且桶后端暂无该版本时，正文请求返回 `503 SlowDown` 和 `Retry-After: 60`。HEAD、列表和命中 ETag 的条件请求可直接使用元数据。释放或轮换前应在 control 完成 `cache flush`，不能把释放节点当成迁移本机文件。正常 SIGTERM 停止新准入并继续续租、任务结果确认和本机上传排空；超过退出期限会报告未完成项，后续依赖原目录恢复。
+
+临时停止 data、worker 或 node 时，在群集面板的节点详情选择「准备下线」，或从 control 运行上述命令。修订取自刚查询到的状态。只有显示「可安全下线」时才停止容器；重启会保留停接状态，直至恢复服务。离线或后端不可用时，未完成的交接继续等待。准备下线不会删除身份，也不会替你调整外部负载均衡。
 
 ## 模式切换和恢复
 

@@ -33,7 +33,7 @@ impl NodeConfig {
                 && config.instance.database_read_connections.is_none(),
             "data, worker and node must not configure deployment_key or database budgets"
         );
-        crate::rpc::client::control_uri(
+        crate::cluster::directory::origin(
             config
                 .instance
                 .control_url

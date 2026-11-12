@@ -8,14 +8,13 @@ async fn node_read_replicas_validate_markers_and_fall_back() -> Result<()> {
         "isolated-only"
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let identity: NodeState =
-        serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_NODE_STATE")?).await?)?;
+    let identity = fixture_identity(std::env::var("MOKYU_TEST_NODE_STATE")?).await?;
     let setup: Fixture =
         serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_READ_FIXTURE")?).await?)?;
     let expected = tokio::fs::read(&setup.body_path).await?;
-    let dns = Dns::new().await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    let client = dns.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
+    let controls = Controls::new().await?;
+    controls.choose(&[0]);
+    let client = controls.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
     let boot = Uuid::new_v4();
     let mut session = client.open(boot, Uuid::new_v4(), 0).await?;
     let run = session.welcome.run.clone().unwrap();
@@ -35,11 +34,8 @@ async fn node_read_replicas_validate_markers_and_fall_back() -> Result<()> {
         "peer",
     ] {
         if case == "peer" {
-            *dns.answers.write().unwrap() = Some(vec![
-                Ipv4Addr::new(127, 0, 0, 2),
-                Ipv4Addr::new(127, 0, 0, 3),
-            ]);
-            dns.resolver.clear_cache();
+            controls.choose(&[0, 1]);
+
             client.addresses.lock().await.refresh_at = Instant::now();
             let epoch = session.welcome.epoch;
             drop(session);

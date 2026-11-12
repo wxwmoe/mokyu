@@ -11,13 +11,13 @@ async fn node_sessions_push_reports_and_close() -> Result<()> {
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-    let dns = Dns::new().await?;
-    let client = dns.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
+    let identity = fixture_identity(&path).await?;
+    let controls = Controls::new().await?;
+    let client = controls.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
     let boot = Uuid::new_v4();
     let connection = Uuid::new_v4();
     let mut session = client.open(boot, connection, 0).await?;
-    assert_eq!(session.peer, Ipv4Addr::new(127, 0, 0, 2));
+    assert_eq!(session.peer, controls.members[0].certificate.claims.node_id);
     let run = session.welcome.run.clone().unwrap();
     let control = session.welcome.control_id.clone();
     let deadline = session.valid_until;

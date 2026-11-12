@@ -14,7 +14,7 @@
 
 构建会安装并编译 Vue 静态资源，再嵌入 Rust 二进制；运行不需要 Node.js。`--api-only` 省略内嵌前端，标签为 `:api` / 版本号加 `-api`；与 `--alpine` 组合使用 `:alpine-api` / 版本号加 `-alpine-api`。仓库不包含构建后的镜像。
 
-Rust 构建还需要 `protoc`，由 `src/rpc/proto/node.proto` 生成 gRPC 类型。两个 Dockerfile 均在构建层安装；运行镜像不需要 Protocol Buffers 编译器。
+Rust 构建还需要 `protoc`，由 `src/rpc/proto/node.proto` 生成节点 RPC 消息类型。两个 Dockerfile 均在构建层安装；运行镜像不需要 Protocol Buffers 编译器。
 
 可压缩的内嵌资源同时保存 gzip、Brotli 和 Zstandard 构建产物，按 `Accept-Encoding` 的 q 值选择，同权重时依次优先 zstd、br、gzip、identity。未提供或为空时返回原始表示；原始 ETag 为强标签，压缩变体使用同值弱标签，并发送 `Vary: Accept-Encoding`。公开 OpenAPI JSON 使用有界流式压缩，其余管理 API 保持原有响应与缓存策略。
 
@@ -63,7 +63,7 @@ Rust 构建还需要 `protoc`，由 `src/rpc/proto/node.proto` 生成 gRPC 类�
 
 MySQL 启用 binlog 时，初始化和涉及触发器的迁移需要符合服务器的触发器创建权限。请在维护窗口由 DBA 授权，建表完成后收回临时权限。日常连接可限定在本部署的库和主容器来源地址。[MySQL 触发器权限](https://dev.mysql.com/doc/refman/8.4/en/create-trigger.html)
 
-一个 MySQL 或 MariaDB 库由一个主容器独占。主容器启动时取得连接级锁，锁连接丢失时退出。单容器可使用 local 或 S3。在单主控群集内使用共享 S3，远端 data、worker 和 node 通过 gRPC 接入。
+一个 MySQL 或 MariaDB 库由一个主容器独占。主容器启动时取得连接级锁，锁连接丢失时退出。单容器可使用 local 或 S3。在单主控群集内使用共享 S3，远端 data、worker 和 node 通过节点 RPC 接入。
 
 ### SQLite 单容器模式
 
@@ -103,7 +103,7 @@ docker exec mokyu mokyu cli domain set media.example.com media
 
 S3 客户端使用网关 endpoint、逻辑桶和生成的凭据，签名 region 与 runtime `requests.s3_region` 一致。寻址、ACL 和上传限制见[S3 兼容性](s3-compatibility.md)。反代配置见[Nginx 示例](../nginx.example.conf)，需替换域名、证书和上游。
 
-示例禁用 nginx gzip，并将 `Accept-Encoding` 传给 Mokyu；`Content-Encoding`、`Vary`、`ETag` 和 `Cache-Control` 随响应透传。额外安装的 Brotli、Zstandard 或 gunzip 过滤器也应在这些入口关闭，避免二次转换。TLS 和 HTTP/3 由反向代理终止；Mokyu 监听器同时支持 HTTP/1.1 与明文 HTTP/2（h2c prior knowledge）。示例使用 `proxy_http_version 2` 回源，control 的节点路径使用 `grpc_pass grpc://`。使用包含 HTTP/2、gRPC 模块的 Nginx 1.30.6+ 或 1.31.7+，并持续安装对应分支的安全补丁。[HTTP/2 回源](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)、[安全公告](https://nginx.org/en/security_advisories.html)
+示例禁用 nginx gzip，并将 `Accept-Encoding` 传给 Mokyu；`Content-Encoding`、`Vary`、`ETag` 和 `Cache-Control` 随响应透传。额外安装的 Brotli、Zstandard 或 gunzip 过滤器也应在这些入口关闭，避免二次转换。TLS 和 HTTP/3 由反向代理终止；Mokyu 监听器同时支持 HTTP/1.1 与明文 HTTP/2（h2c prior knowledge）。示例使用 `proxy_http_version 2` 回源，节点运行 RPC 直接连接宣告地址。使用包含 HTTP/2 模块的 Nginx 1.30.6+ 或 1.31.7+，并持续安装对应分支的安全补丁。[HTTP/2 回源](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)、[安全公告](https://nginx.org/en/security_advisories.html)
 
 本地 raw 的匿名 S3/Web GET 可交给 Nginx 或 Apache 读取只读目录，完整初始化和回退配置见[SQLite 与本地代理交付](local-nginx-deployment.md)。通用 Nginx 示例中的 `mokyu_control` 还提供可选的有界面板资源缓存，只缓存哈希资源的公开 immutable 成功响应；启用时取消两个标记块的注释并准备可写缓存目录。页面、管理 API、固定文件名和缺失资源不缓存，压缩变体继续按 Vary 区分。
 

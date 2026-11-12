@@ -20,7 +20,7 @@ def main():
                         aws_secret_access_key=fixture.credentials['secret_key'],
                         config=fixture.client.meta.config.merge(Config(retries={'total_max_attempts': 1})))
     roots = [Path(value) for value in os.environ['MOKYU_TEST_SOURCE_FAULT_DIRS'].split(',')]
-    nodes = [uuid.UUID(json.loads((root.parent / 'data' / 'node.json').read_text())['node_id']) for root in roots]
+    nodes = [uuid.UUID(json.loads((root.parent / 'data' / 'node.json').read_text())['certificate']['claims']['node_id']) for root in roots]
     signals = Path(os.environ['MOKYU_TEST_CONFIG']).parent / 'replacement-control'
     signals.mkdir(exist_ok=True)
     storage = uuid.UUID(fixture.store['id'])

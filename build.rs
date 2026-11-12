@@ -4,9 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "src/rpc/proto/methods.rs"]
+mod methods;
+
 fn main() {
     println!("cargo:rerun-if-changed=src/rpc/proto");
-    tonic_prost_build::configure()
+    prost_build::Config::new()
+        .service_generator(Box::new(methods::Generator::new()))
         .compile_protos(&["src/rpc/proto/node.proto"], &["src/rpc/proto"])
         .expect("compile node protocol");
     for backend in ["postgres", "mysql", "sqlite"] {

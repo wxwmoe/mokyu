@@ -1,0 +1,207 @@
+use super::{
+    noise::{Link, RECORD_LIMIT},
+    stream::Usage,
+};
+use anyhow::Result;
+use std::sync::{Arc, atomic::Ordering};
+use std::{
+    future::poll_fn,
+    task::{Poll, ready},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{mpsc, oneshot},
+};
+use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
+
+pub(crate) use super::stream::Stream;
+type Opening = oneshot::Sender<Result<Stream, tonic::Status>>;
+
+#[derive(Clone)]
+pub(crate) struct Connection {
+    opens: mpsc::Sender<Opening>,
+    pub(super) congestion: Option<String>,
+    usage: Arc<Usage>,
+    stop: watch::Sender<bool>,
+}
+
+impl Connection {
+    pub(crate) fn in_flight(&self) -> usize {
+        self.usage.in_flight()
+    }
+    pub(crate) fn queued(&self) -> usize {
+        self.opens.max_capacity() - self.opens.capacity()
+    }
+    pub(crate) fn wait_samples(&self) -> u64 {
+        self.usage.waits.load(Ordering::Relaxed)
+    }
+    pub(crate) fn bytes(&self) -> u64 {
+        self.usage.bytes.load(Ordering::Relaxed)
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.opens.same_channel(&other.opens)
+    }
+    pub(crate) fn close(&self) {
+        self.stop.send_replace(true);
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.opens.is_closed()
+    }
+
+    pub(crate) async fn open(&self) -> Result<Stream, tonic::Status> {
+        let (tx, rx) = oneshot::channel();
+        let started = tokio::time::Instant::now();
+        self.opens.try_send(tx).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                self.usage.waits.fetch_add(1, Ordering::Relaxed);
+                tonic::Status::resource_exhausted("node stream queue is full")
+            }
+            mpsc::error::TrySendError::Closed(_) => {
+                tonic::Status::unavailable("node connection closed")
+            }
+        })?;
+        let result = rx
+            .await
+            .map_err(|_| tonic::Status::unavailable("node stream closed before opening"))?;
+        if started.elapsed() >= std::time::Duration::from_millis(1) || result.is_err() {
+            self.usage.waits.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    pub(crate) fn start(
+        link: Link,
+        initiated: bool,
+        max_streams: usize,
+    ) -> (Self, mpsc::Receiver<Stream>) {
+        Self::with_budget(
+            link,
+            initiated,
+            max_streams,
+            Arc::new(Semaphore::new(max_streams)),
+            None,
+        )
+    }
+
+    pub(super) fn with_budget(
+        link: Link,
+        initiated: bool,
+        max_streams: usize,
+        global: Arc<Semaphore>,
+        physical: Option<OwnedSemaphorePermit>,
+    ) -> (Self, mpsc::Receiver<Stream>) {
+        let max_streams = max_streams.clamp(1, 64);
+        let (stop, mut stopping) = watch::channel(false);
+        let usage = Arc::new(Usage {
+            maximum: max_streams,
+            local: Arc::new(Semaphore::new(max_streams)),
+            global,
+            bytes: Default::default(),
+            waits: Default::default(),
+        });
+        let (opens, requests) = mpsc::channel(max_streams);
+        let (send, incoming) = mpsc::channel(max_streams);
+        let (socket, pipe) = tokio::io::duplex(RECORD_LIMIT);
+        let (mut plain_rx, mut plain_tx) = tokio::io::split(pipe);
+        let congestion = link.congestion;
+        let (mut rx, mut tx) = (link.reader, link.writer);
+        let mut config = yamux::Config::default();
+        config
+            .set_max_num_streams(max_streams)
+            .set_max_connection_receive_window(Some(max_streams * 256 * 1024));
+        let mode = if initiated {
+            yamux::Mode::Client
+        } else {
+            yamux::Mode::Server
+        };
+        let session = yamux::Connection::new(socket.compat(), config, mode);
+        let meter = usage.clone();
+        tokio::spawn(async move {
+            let _physical = physical;
+            let encrypt = async {
+                let mut buf = vec![0; RECORD_LIMIT];
+                loop {
+                    let n = plain_rx.read(&mut buf).await?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    tx.write(&buf[..n]).await?;
+                }
+            };
+            let decrypt = async {
+                let mut buf = vec![0; RECORD_LIMIT];
+                loop {
+                    let n = rx.read(&mut buf).await?;
+                    plain_tx.write_all(&buf[..n]).await?;
+                }
+            };
+            let result: Result<()> = tokio::select! {
+                r = drive(session, requests, send, meter) => r,
+                _ = stopping.wait_for(|stop| *stop) => Ok(()),
+                r = encrypt => r,
+                r = decrypt => r,
+            };
+            if let Err(error) = result {
+                tracing::debug!(%error, "node connection closed");
+            }
+        });
+        (
+            Self {
+                opens,
+                usage,
+                stop,
+                congestion,
+            },
+            incoming,
+        )
+    }
+}
+
+async fn drive(
+    mut connection: yamux::Connection<Compat<tokio::io::DuplexStream>>,
+    mut requests: mpsc::Receiver<Opening>,
+    incoming: mpsc::Sender<Stream>,
+    usage: Arc<Usage>,
+) -> Result<()> {
+    let mut pending = None;
+    loop {
+        let active = poll_fn(|cx| {
+            if pending.is_none() {
+                match requests.poll_recv(cx) {
+                    Poll::Ready(Some(open)) => pending = Some(open),
+                    Poll::Ready(None) => return Poll::Ready(Ok(false)),
+                    Poll::Pending => {}
+                }
+            }
+            if pending.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                pending = None;
+                cx.waker().wake_by_ref();
+            }
+            if pending.is_some()
+                && let Poll::Ready(stream) = connection.poll_new_outbound(cx)
+            {
+                let stream = stream?;
+                let stream = usage
+                    .wrap(stream)
+                    .ok_or_else(|| tonic::Status::resource_exhausted("node stream budget is full"));
+                let _ = pending.take().unwrap().send(stream);
+                cx.waker().wake_by_ref();
+            }
+            match ready!(connection.poll_next_inbound(cx)) {
+                Some(Ok(stream)) => {
+                    if let Some(stream) = usage.wrap(stream) {
+                        let _ = incoming.try_send(stream);
+                    }
+                    Poll::Ready(Ok(true))
+                }
+                Some(Err(error)) => Poll::Ready(Err(error)),
+                None => Poll::Ready(Ok(false)),
+            }
+        })
+        .await?;
+        if !active {
+            return Ok(());
+        }
+    }
+}

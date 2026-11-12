@@ -40,7 +40,7 @@ def wait(predicate, timeout=60):
 def rpc(command, state=None, status=200):
     state = state or json.loads(Path(fixture['control_state']).read_text())
     reply = requests.post(url + '/api/v1/cli', json=command,
-                          headers={'x-mokyu-node-id': state['node_id'],
+                          headers={'x-mokyu-node-id': state['certificate']['claims']['node_id'],
                                    'x-mokyu-node-credential': state['credential']}, timeout=30)
     assert reply.status_code == status, (reply.status_code, reply.text)
     return reply.json().get('result')
@@ -130,9 +130,9 @@ if phase == 'live':
 elif phase == 'rejoin':
     checkpoint = json.loads(saved.read_text())
     state = json.loads(Path(fixture['worker_state']).read_text())
-    assert state['node_id'] == checkpoint['worker']
+    assert state['certificate']['claims']['node_id'] == checkpoint['worker']
     wait(lambda: rpc({'Cluster': 'Status'})['enabled_nodes'] == 3)
-    assert not db.execute('SELECT recovery_required FROM nodes WHERE id=%s', (state['node_id'],)).fetchone()[0]
+    assert not db.execute('SELECT recovery_required FROM nodes WHERE id=%s', (state['certificate']['claims']['node_id'],)).fetchone()[0]
     assert hashlib.sha256(s3.get_object(Bucket=fixture['bucket'], Key='cluster-source')['Body'].read()).hexdigest() == checkpoint['digest']
     print('PASS released worker rejoins with the same registry ID and shared objects remain readable', flush=True)
 elif phase == 'recover':
@@ -145,7 +145,7 @@ elif phase == 'recover':
                              json={'confirm': True}, timeout=30)
     assert restored.status_code == 200, (restored.status_code, restored.text)
     current = json.loads(Path(fixture['control_state']).read_text())
-    assert current['node_id'] == checkpoint['old_control']['node_id']
+    assert current['certificate']['claims']['node_id'] == checkpoint['old_control']['certificate']['claims']['node_id']
     assert current['credential'] != checkpoint['old_control']['credential']
     rpc({'Status': {'ready': True}}, checkpoint['old_control'], status=500)
     print('PASS missing control identity requires explicit deployment-key recovery and rotates the credential', flush=True)

@@ -597,6 +597,12 @@ pub enum Keys {
 }
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Cluster {
+    Rekey {
+        node: Uuid,
+        #[arg(long)]
+        generation: i64,
+    },
+
     Status,
     Create {
         name: String,

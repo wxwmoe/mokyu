@@ -1,4 +1,4 @@
--- Generated from the complete sqlite migration chain through 20261111193000.
+-- Generated from the complete sqlite migration chain through 20261112120000.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 PRAGMA defer_foreign_keys = ON;
@@ -765,7 +765,7 @@ CREATE TABLE mokyu_meta (
     pack_creation_paused INTEGER NOT NULL DEFAULT 0 CHECK(pack_creation_paused IN (0,1))
 , deployment_mode TEXT NOT NULL DEFAULT 'single'
     CHECK (deployment_mode IN ('single', 'single_control')), deployment_mode_revision INTEGER NOT NULL DEFAULT 1
-    CHECK (deployment_mode_revision > 0), control_epoch INTEGER NOT NULL DEFAULT 0 CHECK (control_epoch >= 0), remote_work INTEGER NOT NULL DEFAULT 0 CHECK(remote_work IN (0,1))) STRICT;
+    CHECK (deployment_mode_revision > 0), control_epoch INTEGER NOT NULL DEFAULT 0 CHECK (control_epoch >= 0), remote_work INTEGER NOT NULL DEFAULT 0 CHECK(remote_work IN (0,1)), node_directory_revision INTEGER NOT NULL DEFAULT 1) STRICT;
 
 CREATE TABLE multipart_files (
     id BLOB NOT NULL PRIMARY KEY CHECK (length(id)=16),
@@ -839,6 +839,17 @@ CREATE TABLE node_completions (
     summary TEXT NOT NULL,
     FOREIGN KEY (upload_id) REFERENCES uploads(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
+
+CREATE TABLE node_key_rotations (
+    node_id BLOB NOT NULL PRIMARY KEY CHECK (length(node_id)=16),
+    operation_id BLOB NOT NULL UNIQUE CHECK (length(operation_id)=16),
+    expected_generation INTEGER NOT NULL,
+    phase TEXT NOT NULL CHECK (phase IN ('requested','prepared','fencing','committed')),
+    previous_key TEXT NOT NULL,
+    public_key TEXT,
+    retire_after INTEGER,
+    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
+) STRICT;
 
 CREATE TABLE node_native_work (
     node_id BLOB NOT NULL,
@@ -1037,7 +1048,7 @@ CREATE TABLE nodes (
     report TEXT CHECK (report IS NULL OR json_valid(report)),
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
     last_seen_at INTEGER
-, reported_at INTEGER) STRICT, WITHOUT ROWID;
+, reported_at INTEGER, data_region TEXT, data_url TEXT, node_public_key TEXT, key_generation INTEGER, node_endpoint TEXT, endpoint_generation INTEGER) STRICT, WITHOUT ROWID;
 
 CREATE TABLE nonce_counters (
     block_key_id BLOB NOT NULL REFERENCES managed_keys(id),
@@ -2211,6 +2222,8 @@ CREATE INDEX node_writes_retention ON node_writes(phase,updated_at);
 
 CREATE UNIQUE INDEX nodes_active_control ON nodes(role) WHERE role='control';
 
+CREATE INDEX nodes_data_region ON nodes(data_region);
+
 CREATE INDEX objects_catalog_modified ON objects(bucket_id,catalog_modified,object_key);
 
 CREATE INDEX objects_catalog_size ON objects(bucket_id,catalog_size,object_key);
@@ -2552,6 +2565,12 @@ BEGIN
             s.payload_revision,CASE WHEN s.id IS NOT NULL THEN JSON_OBJECT('size',s.size,'etag',s.etag,'metadata',json(s.metadata),'checksums',json(s.checksums),'payload',s.payload_type,'modified_us',s.touched_at) END
         FROM journal_buckets j LEFT JOIN streams s ON s.id=NEW.stream_id
         WHERE j.bucket_id=NEW.bucket_id AND (SELECT journal_mode FROM bucket_change_gates WHERE bucket_id=NEW.bucket_id)=1;
+END;
+
+CREATE TRIGGER nodes_directory_update AFTER UPDATE OF node_endpoint,enabled,credential_generation ON nodes
+WHEN OLD.role='control' AND (OLD.node_endpoint IS NOT NEW.node_endpoint OR OLD.enabled<>NEW.enabled OR OLD.credential_generation<>NEW.credential_generation)
+BEGIN
+    UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1;
 END;
 
 CREATE TRIGGER notice_publish INSTEAD OF INSERT ON notice_changes

@@ -18,6 +18,12 @@ pub(crate) struct Open {
     pub previous_epoch: i64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Advertisement<'a> {
+    pub region: &'a str,
+    pub url: &'a str,
+}
+
 #[derive(sqlx::FromRow)]
 pub(crate) struct Session {
     pub credential_generation: i64,

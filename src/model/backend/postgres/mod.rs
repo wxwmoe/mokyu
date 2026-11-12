@@ -1,3 +1,5 @@
+#[path = "../../shared/node/rotation.rs"]
+mod node_rotation;
 pub(crate) const USER_LOCK: i64 = 734922709851002;
 
 mod connection;

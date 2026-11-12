@@ -194,17 +194,30 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
             Ok(status)
         }
         Command::Cluster(command) => match command {
-            Cluster::Create { name, role } => Ok(serde_json::to_value(
+            Cluster::Rekey { node, generation } => Ok(serde_json::to_value(
                 app.node_sessions
-                    .provision_node(principal, &name, &role, &app.secrets.credential_key)
+                    .request_rekey(principal, node, generation)
                     .await?,
+            )?),
+            Cluster::Create { name, role } => Ok(serde_json::to_value(
+                crate::cluster::IdentityFile::provision(
+                    app,
+                    app.node_sessions
+                        .provision_node(principal, &name, &role, &app.secrets.credential_key)
+                        .await?,
+                )
+                .await?,
             )?),
             Cluster::Rotate { name, confirm } => {
                 ensure!(confirm, "node credential rotation requires --confirm");
                 Ok(serde_json::to_value(
-                    app.node_sessions
-                        .rotate_node(principal, &name, &app.secrets.credential_key)
-                        .await?,
+                    crate::cluster::IdentityFile::provision(
+                        app,
+                        app.node_sessions
+                            .rotate_node(principal, &name, &app.secrets.credential_key)
+                            .await?,
+                    )
+                    .await?,
                 )?)
             }
             Cluster::Status => Ok(serde_json::to_value(

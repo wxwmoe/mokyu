@@ -101,7 +101,7 @@ def main():
         held = arm('raw-upload-before-process')
         fixture.client.put_object(Bucket=fixture.name, Key='cached', Body=original, ACL='public-read')
         source = mapping('cached')['id']
-        first = uuid.UUID(json.loads((roots[0].parent / 'data' / 'node.json').read_text())['node_id'])
+        first = uuid.UUID(json.loads((roots[0].parent / 'data' / 'node.json').read_text())['certificate']['claims']['node_id'])
         assert mapping('cached')['pending_upload']
         assert path(source).read_bytes() == original
         assert queued()[0]['node_id'] == first

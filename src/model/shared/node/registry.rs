@@ -279,6 +279,103 @@ async fn snapshot(tx: &mut q::Tx<'_>, lease: &Lease, node: Uuid) -> Result<Snaps
 
 #[async_trait::async_trait]
 impl NodeSessions for Backend {
+    async fn request_rekey(
+        &self,
+        principal: &Principal,
+        node: Uuid,
+        generation: i64,
+    ) -> Result<crate::model::node_rotation::Rotation> {
+        super::node_rotation::request(self, principal, node, generation).await
+    }
+    async fn advance_rekey(
+        &self,
+        claims: &crate::cluster::certificate::Claims,
+        change: crate::model::node_rotation::Change<'_>,
+        key: &crate::content::codec::Key,
+    ) -> Result<Option<crate::model::node_rotation::Rotation>> {
+        super::node_rotation::advance(self, claims, change, key).await
+    }
+    async fn pin_node_key(&self, state: &NodeState, key: &Key, public: &str) -> Result<()> {
+        let mut tx = q::begin(self).await?;
+        authenticated(&mut tx, state, key).await?;
+        let pin = q::node_key(state.node_id).fetch_one(&mut *tx).await?;
+        if pin.0 == Some(state.credential_generation) {
+            ensure!(pin.1.as_deref() == Some(public), Error::NodeAuthentication);
+        } else {
+            q::set_node_key(state.node_id, state.credential_generation, public)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn control_directory(&self) -> Result<Vec<(i64, Option<String>)>> {
+        q::directory_rows(self).await
+    }
+    async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>> {
+        q::registered_endpoint(self, id).await
+    }
+
+    async fn announce_node_endpoint(
+        &self,
+        state: &NodeState,
+        key: &Key,
+        endpoint: &crate::cluster::directory::Endpoint,
+    ) -> Result<()> {
+        let mut tx = q::begin(self).await?;
+        authenticated(&mut tx, state, key).await?;
+        let claims = &endpoint.certificate.claims;
+        ensure!(
+            claims.node_id == state.node_id
+                && claims.credential_generation == state.credential_generation
+                && claims.deployment_id == state.deployment_id
+                && claims.role == state.role,
+            Error::NodeAuthentication
+        );
+        q::publish_endpoint(
+            state.node_id,
+            state.credential_generation,
+            &serde_json::to_string(endpoint)?,
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn transport_identity(
+        &self,
+        claims: &crate::cluster::certificate::Claims,
+        key: &Key,
+    ) -> Result<NodeState> {
+        let mut tx = q::begin(self).await?;
+        let row = q::node(claims.node_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NodeAuthentication)?;
+        ensure!(row.enabled, Error::NodeInactive);
+        let pin = q::node_key(claims.node_id).fetch_one(&mut *tx).await?;
+        ensure!(
+            pin.0 == Some(claims.credential_generation)
+                && pin.1.as_ref() == Some(&claims.public_key),
+            Error::NodeAuthentication
+        );
+        anyhow::ensure!(
+            !super::queries::node_rotation::fenced(claims.node_id, claims.credential_generation)
+                .fetch_one(&mut *tx)
+                .await?,
+            crate::model::Error::NodeInactive
+        );
+        let state = crate::cluster::identity::authorized_state(
+            claims,
+            &row.role,
+            row.credential_generation,
+            row.deployment_id,
+            row.credential_encrypted.as_deref(),
+            key,
+        )?;
+        tx.commit().await?;
+        Ok(state)
+    }
     async fn register(
         &self,
         name: &str,
@@ -413,7 +510,13 @@ impl NodeSessions for Backend {
         tx.commit().await?;
         Ok(())
     }
-    async fn open_session(&self, state: &NodeState, key: &Key, input: Open) -> Result<Snapshot> {
+    async fn open_advertised_session(
+        &self,
+        state: &NodeState,
+        key: &Key,
+        input: Open,
+        endpoint: Option<session::Advertisement<'_>>,
+    ) -> Result<Snapshot> {
         ensure!(
             !input.boot.is_nil()
                 && !input.connection.is_nil()
@@ -508,6 +611,9 @@ impl NodeSessions for Backend {
             .execute(&mut *tx)
             .await?;
         let reply = snapshot(&mut tx, &lease, state.node_id).await?;
+        q::advertise(state.node_id, endpoint)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(reply)
     }

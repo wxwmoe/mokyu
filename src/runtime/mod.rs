@@ -21,7 +21,30 @@ fn set_process_title(role: &str) {
 }
 #[cfg(not(target_os = "linux"))]
 fn set_process_title(_role: &str) {}
+static RELOAD: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+pub(crate) fn reload_identity() {
+    RELOAD.send_replace(true);
+}
+
 pub(crate) fn run() -> Result<()> {
+    let result = run_once();
+    if *RELOAD.borrow() {
+        use std::os::unix::process::CommandExt;
+        if let Err(error) = result {
+            tracing::warn!(%error, "node drain ended during identity rotation");
+        }
+        let error = std::process::Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        anyhow::bail!("could not restart with the new node identity: {error}");
+    }
+    result
+}
+
+fn run_once() -> Result<()> {
+
     let args = Args::parse();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -81,7 +104,7 @@ pub(crate) fn run() -> Result<()> {
             .max_blocking_threads((budget.cpu_jobs * 2).max(8))
             .enable_all()
             .build()?
-            .block_on(node::run(config, role));
+            .block_on(node::run(config, role, budget));
     }
     let (settings, installation) = if testing {
         anyhow::ensure!(

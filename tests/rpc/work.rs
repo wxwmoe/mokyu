@@ -13,20 +13,22 @@ async fn node_work_batches_recover_results_and_preserve_read_pins() -> Result<()
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-    assert_eq!(identity.role, "worker");
+    let identity_file = fixture_identity(&path).await?;
+    let identity = identity_file.clone();
+    assert_eq!(identity.certificate.claims.role, "worker");
     let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
     let directory = path.parent().unwrap().join("work-runtime");
     tokio::fs::create_dir(&directory).await?;
-    crate::cluster::identity::write_state(&directory.join("node.json"), &identity).await?;
+    crate::cluster::identity::write_identity(&directory.join("node.json"), &identity_file).await?;
     let config = format!(
         "[instance]\ncontrol_url='{url}'\ndata_path='{}'\n",
         directory.display()
     );
-    let mut context = NodeContext::new(NodeConfig::parse(&config, "worker")?, "worker").await?;
-    let dns = Dns::new().await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    Arc::get_mut(&mut context).unwrap().client = dns.client(&url, identity)?;
+    let controls = Controls::new().await?;
+    let context = controls
+        .context(NodeConfig::parse(&config, "worker")?, "worker")
+        .await?;
+    controls.choose(&[0]);
     let mut states = context.subscribe();
     let current = context.clone();
     let driver = tokio::spawn(async move {
@@ -51,12 +53,12 @@ async fn node_work_batches_recover_results_and_preserve_read_pins() -> Result<()
     fixture("work-seed").await?;
     let mut worker = tokio::spawn(Worker::new(context.clone())?.run());
     fixture("work-wait-commit").await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-    dns.resolver.clear_cache();
+    controls.choose(&[1]);
+
     context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("stop-first").await?;
     node_state(&mut states, |state| {
-        state.phase == Phase::Ready && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+        state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
     })
     .await?;
     fixture("work-check").await?;
@@ -105,8 +107,7 @@ async fn node_raw_checkpoints_require_current_runs_and_permits() -> Result<()> {
         "isolated-only"
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let identity: NodeState =
-        serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_NODE_STATE")?).await?)?;
+    let identity = fixture_identity(std::env::var("MOKYU_TEST_NODE_STATE")?).await?;
     let value: serde_json::Value = serde_json::from_slice(
         &tokio::fs::read(std::env::var("MOKYU_TEST_TRANSFER_CHECKPOINT")?).await?,
     )?;
@@ -124,8 +125,8 @@ async fn node_raw_checkpoints_require_current_runs_and_permits() -> Result<()> {
         operation_id: string("operation")?,
         progress_json: serde_json::to_vec(&value["progress"])?,
     };
-    let dns = Dns::new().await?;
-    let client = dns.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
+    let controls = Controls::new().await?;
+    let client = controls.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
     client.checkpoint_transfer(input.clone()).await?;
     client.checkpoint_transfer(input.clone()).await?;
     let mut stale = input.clone();
@@ -177,8 +178,7 @@ async fn node_import_parts_reject_stale_runs_and_changed_seals() -> Result<()> {
         "isolated-only"
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let identity: NodeState =
-        serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_NODE_STATE")?).await?)?;
+    let identity = fixture_identity(std::env::var("MOKYU_TEST_NODE_STATE")?).await?;
     let value: serde_json::Value =
         serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_IMPORT_PART")?).await?)?;
     let string = |name: &str| {
@@ -191,8 +191,8 @@ async fn node_import_parts_reject_stale_runs_and_changed_seals() -> Result<()> {
         boot_id: string("boot")?,
         fence: string("fence")?,
     });
-    let dns = Dns::new().await?;
-    let client = dns.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
+    let controls = Controls::new().await?;
+    let client = controls.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
     let lookup = wire::WriteRequest {
         run: run.clone(),
         operation_id: string("write")?,

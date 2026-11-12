@@ -1,4 +1,4 @@
--- Generated from the complete mysql migration chain through 20261111193000.
+-- Generated from the complete mysql migration chain through 20261112120000.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET @mokyu_schema_foreign_keys=@@foreign_key_checks;
@@ -979,6 +979,7 @@ CREATE TABLE `mokyu_meta` (
   `deployment_mode_revision` bigint NOT NULL DEFAULT '1',
   `control_epoch` bigint NOT NULL DEFAULT '0',
   `remote_work` tinyint(1) NOT NULL DEFAULT '0',
+  `node_directory_revision` bigint NOT NULL DEFAULT '1',
   PRIMARY KEY (`id`),
   CONSTRAINT `mokyu_meta_chk_1` CHECK ((`deployment_mode_revision` > 0)),
   CONSTRAINT `mokyu_meta_chk_2` CHECK ((`control_epoch` >= 0)),
@@ -1081,6 +1082,20 @@ CREATE TABLE `node_completions` (
   `summary` json NOT NULL,
   PRIMARY KEY (`upload_id`),
   CONSTRAINT `node_completions_ibfk_1` FOREIGN KEY (`upload_id`) REFERENCES `uploads` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `node_key_rotations` (
+  `node_id` binary(16) NOT NULL,
+  `operation_id` binary(16) NOT NULL,
+  `expected_generation` bigint NOT NULL,
+  `phase` varchar(12) COLLATE utf8mb4_bin NOT NULL,
+  `previous_key` varchar(43) COLLATE utf8mb4_bin NOT NULL,
+  `public_key` varchar(43) COLLATE utf8mb4_bin DEFAULT NULL,
+  `retire_after` bigint DEFAULT NULL,
+  PRIMARY KEY (`node_id`),
+  UNIQUE KEY `operation_id` (`operation_id`),
+  CONSTRAINT `node_key_rotations_ibfk_1` FOREIGN KEY (`node_id`) REFERENCES `nodes` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `node_key_rotations_chk_1` CHECK ((`phase` in (_utf8mb4'requested',_utf8mb4'prepared',_utf8mb4'fencing',_utf8mb4'committed')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `node_native_work` (
@@ -1308,9 +1323,16 @@ CREATE TABLE `nodes` (
   `last_seen_at` datetime(6) DEFAULT NULL,
   `control_slot` tinyint GENERATED ALWAYS AS (if((`role` = _ascii'control'),1,NULL)) STORED,
   `reported_at` datetime(6) DEFAULT NULL,
+  `data_region` varchar(128) COLLATE utf8mb4_bin DEFAULT NULL,
+  `data_url` text COLLATE utf8mb4_bin,
+  `node_public_key` varchar(43) COLLATE utf8mb4_bin DEFAULT NULL,
+  `key_generation` bigint DEFAULT NULL,
+  `node_endpoint` text COLLATE utf8mb4_bin,
+  `endpoint_generation` bigint DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `name` (`name`),
   UNIQUE KEY `control_slot` (`control_slot`),
+  KEY `nodes_data_region` (`data_region`),
   CONSTRAINT `nodes_chk_1` CHECK ((`role` in (_ascii'control',_ascii'data',_ascii'worker',_ascii'node'))),
   CONSTRAINT `nodes_chk_2` CHECK ((`credential_generation` > 0))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
@@ -2848,6 +2870,8 @@ CREATE TRIGGER `journal_update` AFTER UPDATE ON `objects` FOR EACH ROW BEGIN
         END IF;
     END IF;
 END;
+
+CREATE TRIGGER `nodes_directory_update` AFTER UPDATE ON `nodes` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND OLD.role='control' AND (NOT (BINARY OLD.node_endpoint <=> BINARY NEW.node_endpoint) OR OLD.enabled<>NEW.enabled OR OLD.credential_generation<>NEW.credential_generation);
 
 CREATE TRIGGER `objects_capture_delete` AFTER DELETE ON `objects` FOR EACH ROW BEGIN
     DECLARE readers INTEGER DEFAULT 0;

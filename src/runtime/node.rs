@@ -111,7 +111,11 @@ async fn drained(node: &NodeContext, connections: &Semaphore, role: Role) -> Res
     }
 }
 
-pub(super) async fn run(config: NodeConfig, role: Role) -> Result<()> {
+pub(super) async fn run(
+    config: NodeConfig,
+    role: Role,
+    start_budget: crate::config::Budget,
+) -> Result<()> {
     let node = NodeContext::new(config, role.title()).await?;
     tracing::info!(version=env!("CARGO_PKG_VERSION"), role=role.title(), node_id=%node.client.identity.node_id, "starting Mokyu node");
     let status_listener = TcpListener::bind(&node.config.instance.listen_control)
@@ -141,8 +145,18 @@ pub(super) async fn run(config: NodeConfig, role: Role) -> Result<()> {
         std::future::pending::<()>().await;
     };
     tokio::pin!(driver);
+    let identity =
+        crate::cluster::identity::read_identity(&node.config.instance.data_path.join("node.json"))
+            .await?
+            .context("node.json is required")?;
+    let (pool, incoming) = crate::rpc::transport::pool::Pool::new(&start_budget);
+    node.client
+        .node_pool
+        .set(pool.clone())
+        .map_err(|_| anyhow::anyhow!("node transport already active"))?;
     let mut workers: BoxFuture<'_, Result<()>> = Box::pin(background(node.clone()));
     let result = tokio::select! {
+        result = crate::rpc::transport::participant::run(&node.config.instance, identity, pool, incoming, &start_budget,node.client.discovery.clone()) => result,
         result = &mut status => { status = Box::pin(std::future::pending()); result },
         result = &mut services => result,
         result = &mut workers => { workers = Box::pin(std::future::pending()); result.and_then(|_| anyhow::bail!("node workers stopped")) },

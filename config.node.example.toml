@@ -4,6 +4,10 @@
 # Node names come from the provisioned identity.
 [instance]
 control_url = "https://control.example.com"
+#region = "dc-1" # Region of the instance performing storage I/O.
+# Required for data and node. Standalone workers only open outgoing connections.
+#node_url = "tcp://data-1.internal.example:9003"
+#listen_node = "0.0.0.0:9003"
 listen_web = "0.0.0.0:9001"
 listen_s3 = "0.0.0.0:9000"
 data_path = "/data"

@@ -1,13 +1,14 @@
 use super::*;
-use hickory_resolver::{
-    config::{ConnectionConfig, NameServerConfig, ResolverConfig},
-    net::runtime::TokioRuntimeProvider,
-    proto::{
-        op::{Message, ResponseCode},
-        rr::{Record, rdata::A},
+use crate::{
+    cluster::{
+        certificate,
+        directory::{Announcement, Directory},
+        identity::credential,
     },
+    content::codec::Key,
 };
 use std::{path::PathBuf, sync::RwLock};
+use tokio::net::TcpListener;
 use tonic::Code;
 
 #[path = "reads.rs"]
@@ -20,73 +21,130 @@ mod work;
 #[path = "rotation.rs"]
 mod rotation;
 
-struct Dns {
-    answers: Arc<RwLock<Option<Vec<Ipv4Addr>>>>,
-    resolver: TokioResolver,
+async fn fixture_identity(
+    path: impl AsRef<std::path::Path>,
+) -> Result<crate::cluster::IdentityFile> {
+    crate::cluster::identity::read_identity(path.as_ref())
+        .await?
+        .context("node identity fixture is missing")
+}
+
+struct Controls {
+    members: Vec<Endpoint>,
+    visible: Arc<RwLock<(i64, Vec<usize>)>>,
+    path: tempfile::TempDir,
+    origin: String,
     task: tokio::task::JoinHandle<()>,
 }
 
-impl Dns {
+impl Controls {
     async fn new() -> Result<Self> {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
-        let port = socket.local_addr()?.port();
-        let answers = Arc::new(RwLock::new(Some(vec![
-            Ipv4Addr::new(127, 0, 0, 2),
-            Ipv4Addr::new(127, 0, 0, 3),
-        ])));
-        let shared = answers.clone();
-        let task = tokio::spawn(async move {
-            let mut buffer = [0; 4096];
-            while let Ok((length, peer)) = socket.recv_from(&mut buffer).await {
-                let request = Message::from_vec(&buffer[..length]).unwrap();
-                let mut response = Message::response(request.metadata.id, request.metadata.op_code);
-                response.queries = request.queries.clone();
-                response.metadata.recursion_available = true;
-                response.edns = request.edns.clone();
-                if let Some(answers) = shared.read().unwrap().as_ref() {
-                    for query in &request.queries {
-                        for address in answers {
-                            response.answers.push(Record::from_rdata(
-                                query.name().clone(),
-                                1,
-                                RData::A(A(*address)),
-                            ));
-                        }
+        let url = crate::cluster::directory::origin(&std::env::var("MOKYU_TEST_CONTROL_URL")?)?;
+        let announcement: Announcement = serde_json::from_slice(
+            &reqwest::Client::builder()
+                .no_proxy()
+                .build()?
+                .get(url)
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await?,
+        )?;
+        let (_, secrets, _) = crate::config::Config::load(std::path::Path::new(&std::env::var(
+            "MOKYU_TEST_CONTROL_CONFIG",
+        )?))?;
+        Self::serve(announcement.directory.controls, secrets.credential_key).await
+    }
+
+    async fn serve(mut members: Vec<Endpoint>, key: Key) -> Result<Self> {
+        members.sort_by_key(|p| p.certificate.claims.node_id);
+        let deployment = members[0].certificate.claims.deployment_id;
+        let signer = Arc::new(certificate::signer(&key, deployment)?);
+        let visible = Arc::new(RwLock::new((1, (0..members.len()).collect::<Vec<_>>())));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (set, all) = (visible.clone(), members.clone());
+        let router = axum::Router::new().route(
+            crate::cluster::directory::PATH,
+            axum::routing::get(move || {
+                let (signer, set, all) = (signer.clone(), set.clone(), all.clone());
+                async move {
+                    let (revision, ordered) = set.read().unwrap().clone();
+                    if ordered.is_empty() {
+                        return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
                     }
-                } else {
-                    response.metadata.response_code = ResponseCode::ServFail;
+                    let directory = Directory {
+                        deployment,
+                        revision,
+                        expires_at: chrono::Utc::now().timestamp() + 1,
+                        controls: ordered.iter().map(|i| all[*i].clone()).collect(),
+                    };
+                    let signature =
+                        certificate::sign(&signer, certificate::ANNOUNCEMENT, &directory).unwrap();
+                    Ok(axum::Json(Announcement {
+                        directory,
+                        signature,
+                    }))
                 }
-                socket
-                    .send_to(&response.to_vec().unwrap(), peer)
-                    .await
-                    .unwrap();
-            }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
         });
-        let mut connection = ConnectionConfig::udp();
-        connection.port = port;
-        let config = ResolverConfig::from_name_servers(vec![NameServerConfig::new(
-            Ipv4Addr::LOCALHOST.into(),
-            true,
-            vec![connection],
-        )]);
-        let resolver =
-            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default()).build()?;
         Ok(Self {
-            answers,
-            resolver,
+            members,
+            visible,
+            path: tempfile::tempdir()?,
+            origin,
             task,
         })
     }
 
-    fn client(&self, url: &str, identity: NodeState) -> Result<Client> {
-        let mut client = Client::new(url, identity)?;
-        client.resolver = self.resolver.clone();
-        client.cursor.store(0, Ordering::Relaxed);
+    fn choose(&self, indices: &[usize]) {
+        let mut set = self.visible.write().unwrap();
+        set.0 += 1;
+        set.1 = indices.to_vec();
+    }
+
+    fn client(&self, _origin: &str, file: IdentityFile) -> Result<Client> {
+        let path = self
+            .path
+            .path()
+            .join(file.certificate.claims.node_id.to_string());
+        std::fs::create_dir_all(&path)?;
+        let client = Client::new(&self.origin, &path, file)?;
+        self.attach(&client);
         Ok(client)
     }
-}
 
-impl Drop for Dns {
+    async fn context(
+        &self,
+        mut config: crate::config::node::NodeConfig,
+        role: &str,
+    ) -> Result<Arc<crate::node::NodeContext>> {
+        config.instance.control_url = Some(self.origin.clone());
+        let context = crate::node::NodeContext::new(config, role).await?;
+        self.attach(&context.client);
+        Ok(context)
+    }
+
+    fn attach(&self, client: &Client) {
+        let (pool, mut incoming) = super::super::transport::pool::Pool::bounded(16, 64);
+        client.node_pool.set(pool).ok().unwrap();
+        client.cursor.store(0, Ordering::Relaxed);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(call)=incoming.control.recv()=>super::super::transport::participant::dispatch(call).await,
+                    Some(call)=incoming.data.recv()=>super::super::transport::participant::dispatch(call).await,
+                    else=>break,
+                }
+            }
+        });
+    }
+}
+impl Drop for Controls {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -95,18 +153,32 @@ impl Drop for Dns {
 #[tokio::test]
 async fn node_rpc_waits_for_cooling_address() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let dns = Dns::new().await?;
-    let client = dns.client(
-        "https://control.example",
-        NodeState {
-            format: 1,
-            deployment_id: Uuid::new_v4(),
-            node_id: Uuid::new_v4(),
-            role: "data".into(),
-            credential_generation: 1,
-            credential: "A".repeat(64),
-        },
-    )?;
+    let deployment = Uuid::new_v4();
+    let key = Key::new("aes-256-gcm", [31; 32])?;
+    let file = |role: &str| -> Result<IdentityFile> {
+        IdentityFile::issue(
+            &NodeState {
+                format: 1,
+                deployment_id: deployment,
+                node_id: Uuid::new_v4(),
+                role: role.to_owned(),
+                credential_generation: 1,
+                credential: credential()?,
+            },
+            &key,
+        )
+    };
+    let mut members = Vec::new();
+    for port in [9003, 9004] {
+        members.push(Endpoint {
+            certificate: file("control")?.certificate,
+            region: None,
+            url: format!("tcp://127.0.0.1:{port}"),
+        });
+    }
+    let data = file("data")?;
+    let controls = Controls::serve(members, key).await?;
+    let client = controls.client(&controls.origin, data)?;
     let peers = client.peers().await?;
     let excluded = HashSet::from([peers[0].address]);
     let retry_at = Instant::now() + Duration::from_millis(150);
@@ -182,11 +254,12 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+    let identity_file = fixture_identity(&path).await?;
+
     let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
     let directory = path.parent().unwrap().join("node-runtime");
     tokio::fs::create_dir(&directory).await?;
-    crate::cluster::identity::write_state(&directory.join("node.json"), &identity).await?;
+    crate::cluster::identity::write_identity(&directory.join("node.json"), &identity_file).await?;
     let configuration = format!(
         "[instance]\ncontrol_url='{url}'\ndata_path='{}'\n",
         directory.display()
@@ -196,14 +269,15 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
             .await
             .is_err()
     );
-    let mut context = NodeContext::new(NodeConfig::parse(&configuration, "data")?, "data").await?;
+    let controls = Controls::new().await?;
+    let context = controls
+        .context(NodeConfig::parse(&configuration, "data")?, "data")
+        .await?;
     assert!(
         NodeContext::new(NodeConfig::parse(&configuration, "data")?, "data")
             .await
             .is_err()
     );
-    let dns = Dns::new().await?;
-    Arc::get_mut(&mut context).unwrap().client = dns.client(&url, identity.clone())?;
     let mut states = context.subscribe();
     assert!(context.snapshot().is_err());
 
@@ -212,14 +286,14 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
     assert_eq!(initial.epoch, 2);
-    assert_eq!(initial.peer, Some(Ipv4Addr::new(127, 0, 0, 3)));
+    assert_eq!(initial.peer, Some(controls.members[1].url.clone()));
     let held = context.snapshot()?.lease.clone();
     assert_eq!(context.budget.get().unwrap().database_connections, 0);
     fixture("resume-welcome").await?;
     fixture("session-internal").await?;
 
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    dns.resolver.clear_cache();
+    controls.choose(&[0]);
+
     context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("session-internal-retried").await?;
     assert!(!driver.is_finished());
@@ -229,16 +303,13 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     let moved = node_state(&mut states, |state| {
         state.phase == Phase::Ready
             && state.epoch > initial.epoch
-            && state.peer == Some(Ipv4Addr::new(127, 0, 0, 2))
+            && state.peer == Some(controls.members[0].url.clone())
     })
     .await?;
     assert!(Arc::ptr_eq(&context.snapshot()?.lease, &held));
 
-    *dns.answers.write().unwrap() = Some(vec![
-        Ipv4Addr::new(127, 0, 0, 2),
-        Ipv4Addr::new(127, 0, 0, 3),
-    ]);
-    dns.resolver.clear_cache();
+    controls.choose(&[0, 1]);
+
     context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("stop-first").await?;
     // Unary is still usable while the separate session connection recovers.
@@ -254,7 +325,7 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     node_state(&mut states, |state| {
         state.phase == Phase::Ready
             && state.epoch > moved.epoch
-            && state.peer == Some(Ipv4Addr::new(127, 0, 0, 3))
+            && state.peer == Some(controls.members[1].url.clone())
     })
     .await?;
     assert!(Arc::ptr_eq(&context.snapshot()?.lease, &held));
@@ -297,13 +368,13 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     .await?;
     fresh.check()?;
     fixture("start-first").await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 2)]);
-    dns.resolver.clear_cache();
+    controls.choose(&[0]);
+
     context.client.addresses.lock().await.refresh_at = Instant::now();
     node_state(&mut states, |state| {
         state.phase == Phase::Draining
             && state.epoch > draining.epoch
-            && state.peer == Some(Ipv4Addr::new(127, 0, 0, 2))
+            && state.peer == Some(controls.members[0].url.clone())
     })
     .await?;
     fresh.check()?;
@@ -316,10 +387,12 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     context.stop();
     drop(context);
 
-    let rotated: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-    crate::cluster::identity::write_state(&directory.join("node.json"), &rotated).await?;
-    let mut context = NodeContext::new(NodeConfig::parse(&configuration, "data")?, "data").await?;
-    Arc::get_mut(&mut context).unwrap().client = dns.client(&url, rotated)?;
+    let rotated_file = fixture_identity(&path).await?;
+
+    crate::cluster::identity::write_identity(&directory.join("node.json"), &rotated_file).await?;
+    let context = controls
+        .context(NodeConfig::parse(&configuration, "data")?, "data")
+        .await?;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     node_state(&mut states, |state| state.phase == Phase::Ready).await?;
@@ -368,278 +441,77 @@ async fn fixture(action: &str) -> Result<()> {
     Ok(())
 }
 
-async fn raw_channel(client: &Client) -> Result<Channel> {
-    Ok(client
-        .endpoint(Ipv4Addr::new(127, 0, 0, 3))?
-        .connect()
-        .await?)
-}
-
 #[tokio::test]
-#[ignore = "requires two isolated controls and TLS origins; see tests/README.md"]
-async fn node_rpc_balances_tls_origins_and_recovers_sessions() -> Result<()> {
-    assert_eq!(
-        std::env::var("MOKYU_TEST_ALLOW_STATE_CHANGES")?,
-        "isolated-only"
-    );
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let path = PathBuf::from(std::env::var("MOKYU_TEST_NODE_STATE")?);
-    let identity: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-    let url = std::env::var("MOKYU_TEST_CONTROL_URL")?;
-    let dns = Dns::new().await?;
-    let client = dns.client(&url, identity.clone())?;
-    let boot = Uuid::new_v4();
-    let connection = Uuid::new_v4();
+#[ignore = "requires two isolated native controls and an issued data identity"]
+async fn node_rpc_balances_controls_and_recovers_sessions() -> Result<()> {
+    ensure!(std::env::var("MOKYU_TEST_ALLOW_STATE_CHANGES")? == "isolated-only");
+    let controls = Controls::new().await?;
+    let file = fixture_identity(std::env::var("MOKYU_TEST_NODE_STATE")?).await?;
+    let client = controls.client(&controls.origin, file)?;
+    let (boot, connection) = (Uuid::new_v4(), Uuid::new_v4());
     let mut first = client.open(boot, connection, 0).await?;
-    assert_eq!(first.peer, Ipv4Addr::new(127, 0, 0, 2));
     let run = first.welcome.run.clone().unwrap();
-    let initial_epoch = first.welcome.epoch;
-    assert!(!first.pulse(1, false).await?.draining);
-    for _ in 0..12 {
-        let reply = client.sync(run.clone(), vec![]).await?;
-        assert_eq!(reply.settings.len(), 5);
+    first.pulse(1, false).await?;
+    for result in
+        futures_util::future::join_all((0..16).map(|_| client.sync(run.clone(), vec![]))).await
+    {
+        assert_eq!(result?.settings.len(), 5);
     }
-    let full = client.sync(run.clone(), vec![]).await?;
-    let revisions = full.state.unwrap().revisions;
-    assert!(
-        client
-            .sync(run.clone(), revisions.clone())
-            .await?
-            .settings
-            .is_empty()
-    );
-    fixture("change-settings").await?;
-    let changed = client.sync(run.clone(), revisions).await?;
-    assert_eq!(changed.settings.len(), 1);
-    assert_eq!(
-        changed.settings[0].version.as_ref().unwrap().section,
-        wire::Section::Requests as i32
-    );
-    let parallel =
-        futures_util::future::join_all((0..24).map(|_| client.sync(run.clone(), vec![]))).await;
-    for reply in parallel {
-        assert_eq!(reply?.settings.len(), 5);
-    }
-    client.cursor.store(1, Ordering::Relaxed);
-    let mut replacement = client.open(boot, connection, 0).await?;
-    assert_eq!(replacement.peer, Ipv4Addr::new(127, 0, 0, 3));
-    assert_eq!(replacement.welcome.epoch, initial_epoch + 1);
+    let peer = client
+        .peers()
+        .await?
+        .into_iter()
+        .find(|p| p.address != first.peer)
+        .context("second control required")?;
+    let index = controls
+        .members
+        .iter()
+        .position(|e| e.certificate.claims.node_id == peer.address)
+        .unwrap();
+    client.cursor.store(index as u64, Ordering::Relaxed);
+    let mut replacement = client
+        .open(boot, Uuid::new_v4(), first.welcome.epoch)
+        .await?;
+    assert_eq!(replacement.peer, peer.address);
     assert_eq!(replacement.welcome.run.as_ref().unwrap().fence, run.fence);
+    assert!(replacement.welcome.epoch > first.welcome.epoch);
     assert_eq!(
         first.pulse(2, false).await.unwrap_err().code(),
         Code::Aborted
     );
     replacement.pulse(1, false).await?;
-    let competing = client.open(Uuid::new_v4(), Uuid::new_v4(), 0).await;
-    assert_eq!(competing.err().unwrap().code(), Code::Aborted);
-    for invalid in [
-        NodeState {
-            credential_generation: identity.credential_generation + 1,
-            ..identity.clone()
-        },
-        NodeState {
-            deployment_id: Uuid::new_v4(),
-            ..identity.clone()
-        },
-        NodeState {
-            node_id: Uuid::new_v4(),
-            ..identity.clone()
-        },
-        NodeState {
-            role: "worker".into(),
-            ..identity.clone()
-        },
-    ] {
-        let invalid = dns.client(&url, invalid)?;
-        assert_eq!(
-            invalid.sync(run.clone(), vec![]).await.unwrap_err().code(),
-            Code::Unauthenticated
-        );
-        assert!(
-            invalid
-                .peers()
-                .await?
-                .iter()
-                .all(|peer| peer.health.lock().unwrap().failures == 0)
-        );
-    }
-    let raw = raw_channel(&client).await?;
-    let mut unary = wire::node_control_client::NodeControlClient::new(raw.clone())
-        .max_encoding_message_size(MESSAGE_LIMIT * 2);
-    let mut duplicate = client.request(wire::SyncRequest {
-        run: Some(run.clone()),
-        cached: vec![],
-    });
-    duplicate
-        .metadata_mut()
-        .append("x-mokyu-node-id", identity.node_id.to_string().parse()?);
     assert_eq!(
-        unary.sync_node(duplicate).await.unwrap_err().code(),
-        Code::Unauthenticated
-    );
-    let mut large_headers = client.request(wire::SyncRequest {
-        run: Some(run.clone()),
-        cached: vec![],
-    });
-    large_headers
-        .metadata_mut()
-        .insert("x-padding", "x".repeat(8192).parse()?);
-    assert_eq!(
-        unary.sync_node(large_headers).await.unwrap_err().code(),
-        Code::ResourceExhausted
-    );
-    let too_large = wire::SyncRequest {
-        run: Some(wire::Run {
-            boot_id: "x".repeat(MESSAGE_LIMIT + 1),
-            fence: run.fence.clone(),
-        }),
-        cached: vec![],
-    };
-    assert_eq!(
-        unary
-            .sync_node(Request::new(too_large.clone()))
+        client
+            .open(Uuid::new_v4(), Uuid::new_v4(), 0)
             .await
-            .unwrap_err()
+            .err()
+            .unwrap()
             .code(),
-        Code::Unauthenticated
+        Code::Aborted
     );
-    assert!(matches!(
-        unary
-            .sync_node(client.request(too_large))
-            .await
-            .unwrap_err()
-            .code(),
-        Code::OutOfRange | Code::ResourceExhausted
-    ));
-    let mut sessions = wire::node_sessions_client::NodeSessionsClient::new(raw.clone());
-    for (protocol, previous_epoch, code) in [
-        (PROTOCOL + 1, 0, Code::Unimplemented),
-        (PROTOCOL, u64::MAX, Code::InvalidArgument),
-    ] {
-        let hello = wire::SessionRequest {
-            message: Some(wire::session_request::Message::Hello(wire::Hello {
-                protocol,
-                boot_id: boot.to_string(),
-                connection_id: connection.to_string(),
-                previous_epoch,
-            })),
-        };
-        assert_eq!(
-            sessions
-                .node_session(client.request(futures_util::stream::iter([hello])))
-                .await
-                .unwrap_err()
-                .code(),
-            code,
-        );
-    }
-    let too_large = wire::SessionRequest {
-        message: Some(wire::session_request::Message::Hello(wire::Hello {
-            protocol: PROTOCOL,
-            boot_id: "x".repeat(SESSION_LIMIT + 1),
-            connection_id: connection.to_string(),
-            previous_epoch: 0,
-        })),
-    };
-    let stream = futures_util::stream::iter([too_large]);
-    assert!(matches!(
-        sessions
-            .node_session(client.request(stream))
-            .await
-            .unwrap_err()
-            .code(),
-        Code::OutOfRange | Code::ResourceExhausted
-    ));
-    let mut grpc = tonic::client::Grpc::new(raw);
-    grpc.ready().await?;
-    let unknown: Result<tonic::Response<wire::SyncReply>, Status> = grpc
-        .unary(
-            client.request(wire::SyncRequest {
-                run: Some(run.clone()),
-                cached: vec![],
-            }),
-            axum::http::uri::PathAndQuery::from_static("/mokyu.node.v1.Unknown/NoMethod"),
-            tonic_prost::ProstCodec::default(),
-        )
-        .await;
-    assert_eq!(unknown.unwrap_err().code(), Code::Unimplemented);
-    fixture("stop-first").await?;
-    let peers = client.peers().await?;
-    peers[0].succeeded();
-    // A recovered backup may retain a cooldown from the preceding outage.
-    peers[1].health.lock().unwrap().retry_at = Instant::now() + Duration::from_secs(2);
-    client.cursor.store(0, Ordering::Relaxed);
-    let started = Instant::now();
-    assert_eq!(client.sync(run.clone(), vec![]).await?.settings.len(), 5);
-    assert!(started.elapsed() < DEADLINE);
-    replacement.pulse(2, false).await?;
-    fixture("start-first").await?;
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(!client.contains(Ipv4Addr::new(127, 0, 0, 2)).await);
-    assert!(client.contains(Ipv4Addr::new(127, 0, 0, 3)).await);
-    *dns.answers.write().unwrap() = Some(vec![
-        Ipv4Addr::new(127, 0, 0, 2),
-        Ipv4Addr::new(127, 0, 0, 3),
-    ]);
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(client.peers().await?.len(), 2);
-    *dns.answers.write().unwrap() = None;
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert_eq!(client.peers().await?.len(), 2);
-    {
-        let mut state = client.addresses.lock().await;
-        state.stale_at = Instant::now() - Duration::from_secs(1);
-        state.refresh_at = state.stale_at;
-    }
-    assert!(client.peers().await.is_err());
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 3)]);
-    dns.resolver.clear_cache();
+    controls.choose(&[index]);
+    client.discovery.controls(&client.file, true).await?;
     client.addresses.lock().await.refresh_at = Instant::now();
+    assert_eq!(client.peers().await?.len(), 1);
+    controls.choose(&[]);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(client.sync(run.clone(), vec![]).await?.settings.len(), 5);
-    let bad_name = url.replace("control.rpc.test", "wrong.rpc.test");
-    let bad = dns.client(&bad_name, identity.clone())?;
-    assert!(bad.sync(run.clone(), vec![]).await.is_err());
-    *dns.answers.write().unwrap() = Some(vec![Ipv4Addr::new(127, 0, 0, 4)]);
-    dns.resolver.clear_cache();
-    let bad_certificate = dns.client(&url, identity.clone())?;
-    assert!(bad_certificate.sync(run.clone(), vec![]).await.is_err());
-    *dns.answers.write().unwrap() = Some(vec![
-        Ipv4Addr::new(127, 0, 0, 2),
-        Ipv4Addr::new(127, 0, 0, 3),
-    ]);
-    dns.resolver.clear_cache();
-    drop(replacement);
-    fixture("lose-welcome").await?;
-    let recovery = dns.client(&url, identity.clone())?;
-    let recovered = recovery
-        .open(boot, Uuid::new_v4(), initial_epoch + 1)
-        .await?;
-    assert_eq!(recovered.peer, Ipv4Addr::new(127, 0, 0, 3));
-    assert_eq!(recovered.welcome.run.as_ref().unwrap().fence, run.fence);
-    assert_eq!(recovered.welcome.epoch, initial_epoch + 3);
-    fixture("resume-welcome").await?;
-    drop(recovered);
-    fixture("rotate-node").await?;
-    assert_eq!(
-        client.sync(run.clone(), vec![]).await.unwrap_err().code(),
-        Code::Unauthenticated
-    );
-    let rotated: NodeState = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
-    assert_eq!(rotated.node_id, identity.node_id);
-    let rotated = dns.client(&url, rotated)?;
-    let session = rotated.open(Uuid::new_v4(), Uuid::new_v4(), 0).await?;
-    fixture("disable-node").await?;
-    assert_eq!(
-        rotated
-            .sync(session.welcome.run.clone().unwrap(), vec![])
+    let conn = client.connection(&peer).await?;
+    let mut raw = conn.open().await?;
+    use tokio::io::AsyncWriteExt;
+    raw.write_u16(u16::MAX).await?;
+    let error =
+        super::super::transport::message::receive::<_, wire::SyncReply>(&mut raw, MESSAGE_LIMIT)
             .await
-            .unwrap_err()
-            .code(),
-        Code::PermissionDenied
+            .unwrap_err();
+    assert_eq!(error.code(), Code::Unimplemented);
+    client.pool()?.retire(&peer.endpoint.certificate);
+    assert_eq!(
+        client.connection(&peer).await.err().unwrap().code(),
+        Code::Unavailable
     );
-    println!(
-        "PASS TLS A balancing, authority, bounded messages, cached settings, session fencing, origin loss, DNS changes, failed DNS grace, invalid certificates and credential rotation"
-    );
+    controls.choose(&[index]);
+    client.discovery.controls(&client.file, true).await?;
+    client.close(run).await?;
     Ok(())
 }

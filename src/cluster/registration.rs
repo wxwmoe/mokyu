@@ -1,8 +1,8 @@
-use super::identity::{credential, node_state_path, read_state, role_name, write_state};
+use super::identity::{IdentityFile, credential, node_state_path, role_name, write_identity};
 use crate::app::App;
 use anyhow::{Result, ensure};
 
-pub async fn initialize(app: &App, role: &str) -> Result<()> {
+pub async fn initialize(app: &std::sync::Arc<App>, role: &str) -> Result<()> {
     if app.ensure_mode().is_err() || !app.shared_storage_only() {
         return Ok(());
     }
@@ -13,8 +13,8 @@ pub async fn initialize(app: &App, role: &str) -> Result<()> {
     );
     let role = "control";
     let path = node_state_path(app);
-    let state = if let Some(state) = read_state(&path).await? {
-        state
+    let file = if let Some(file) = super::identity::read_identity(&path).await? {
+        file
     } else {
         let name = if embedded {
             app.config
@@ -34,9 +34,28 @@ pub async fn initialize(app: &App, role: &str) -> Result<()> {
                 .store(true, std::sync::atomic::Ordering::Release);
             return Ok(());
         };
-        write_state(&path, &state).await?;
-        state
+        let file = IdentityFile::issue(&state, &app.secrets.credential_key)?;
+        write_identity(&path, &file).await?;
+        file
     };
+    let state = file.state()?;
+    use aws_lc_rs::signature::KeyPair;
+    use base64::Engine;
+    let root = super::certificate::signer(&app.secrets.credential_key, state.deployment_id)?;
+    ensure!(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(root.public_key().as_ref())
+            == file.authority,
+        "control identity belongs to a different deployment authority"
+    );
+    let file = crate::rpc::transport::rotation::resume_control(app.clone(), file).await?;
+    let state = file.state()?;
+    app.node_sessions
+        .pin_node_key(
+            &state,
+            &app.secrets.credential_key,
+            &file.certificate.claims.public_key,
+        )
+        .await?;
     app.node_sessions
         .heartbeat(&state, role, &app.secrets.credential_key)
         .await?;
@@ -75,7 +94,7 @@ pub async fn initialize(app: &App, role: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn recover(app: &App) -> Result<()> {
+pub async fn recover(app: &std::sync::Arc<App>) -> Result<()> {
     let cluster = app.cluster()?;
     ensure!(
         app.role == "control",

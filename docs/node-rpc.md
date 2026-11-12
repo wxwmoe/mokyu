@@ -1,20 +1,16 @@
 # 节点 RPC
 
-control 在 `instance.listen_control` 同一端口提供管理 HTTP 和 gRPC。协议定义为 [`src/rpc/proto/node.proto`](../src/rpc/proto/node.proto)，包名 `mokyu.node.v1`；节点 RPC 不经过管理 API 的 Cookie、JSON 或响应压缩中间件。反向代理必须保留 gRPC 路径、HTTP/2、请求元数据和响应 trailers，并禁止缓存。
+群集使用两个入口。control 的管理端口（默认 TCP 9002）提供只读发现接口 `GET /api/v1/node/controls`，返回带部署签名、有效期和序号的 control 地址清单。节点按身份文件中的部署信任根验证宣告，再连接其中的 `tcp://主机:端口`。注册、配置同步、控制请求和消息流都走节点直连端口（默认 TCP 9003）。[消息与方法编号](../src/rpc/proto/node.proto)
 
 ## 身份与限制
 
-节点凭据由管理员的 `cluster create` / `cluster rotate` 取得，见 [CLI](cli-reference.md)。每次 RPC 都携带下列 metadata，由 control 验证当前部署、启用状态、节点角色、凭据代次和凭据。
+管理员用 `mokyu cli cluster create NAME ROLE` 签发长期 `node.json`，保存到节点数据目录并仅允许运行用户读写。文件保存本节点的静态私钥、部署签发的节点身份证明和信任根。节点持有自己的身份即可访问获准的对端。每次新连接执行普通 `Noise_IK_25519_AESGCM_SHA256`，双方验证节点、部署、角色和身份代次，分别派生本次连接的双向流量密钥。
 
-| Metadata | 值 |
-| --- | --- |
-| `x-mokyu-deployment-id` | 部署 UUID |
-| `x-mokyu-node-id` | 节点 UUID |
-| `x-mokyu-node-role` | `data`、`worker` 或 `node` |
-| `x-mokyu-credential-generation` | 正整数凭据代次 |
-| `authorization` | `Bearer <credential>` |
+计划内换钥使用 `mokyu cli cluster rekey UUID --generation N`。节点通过已认证 RPC 协商下一代密钥，将待办状态和私钥原子写入本地，再完成切换。重启会继续未完成的轮换。切换时节点会暂时退出就绪状态。control 按数据库时钟保留 91 秒，覆盖已签发的 90 秒运行租约和写租约，随后节点以新代次重新接入。需要重发身份时，管理员使用 `cluster rotate NAME --confirm` 将新文件交给对应节点。部署密钥留在控制面。[CLI 命令](cli-reference.md)
 
-拒绝重复身份字段；全部 metadata 键和值合计最多 4 KiB。Unary 响应最多 4 MiB，SyncNode 请求最多 1 KiB，读取请求最多 128 KiB，NodeSession 消息最多 64 KiB；在解码之前检查身份格式和独立并发额度，额度持续到响应结束或取消。开始请求的服务端期限为 15 秒。节点凭据不授予管理 API 权限。
+控制流和数据流分别复用 TCP 连接，每个活跃对端在空闲时各保留一条。负载增加时，控制连接上限为 4 条，数据连接上限为 8 条。各连接在系统支持时使用 BBR，拥塞算法可从运行报告查看。运行租约、操作授权、并发额度和消息上限仍按方法检查。
+
+节点使用经过认证的会话传输控制消息。
 
 ## 方法
 
@@ -71,7 +67,7 @@ control 状态中的 `notifications` 提供订阅状态、重连次数、会话�
 
 ## 读取计划与缓存
 
-`include` 必须明确指定：`OBJECT` 请求对象信息，`MAPPING` 请求正文读取计划及其必要依赖，`POLICY` 请求桶所用存储的读取策略；HEAD 接受 `OBJECT` 和 `POLICY`。读取策略包含存储身份、修订、读取校验策略、有效 CORS 缓存开关及公共快照的刷新间隔和最大有效期，不携带存储连接或密钥。control 在同一事务内检查权限、条件和 Range，选择物理来源并登记保护，再返回有界结果。节点完成初始化后，首次 OpenRead 即可取得访问远端 S3 所需的对象映射、存储连接及所需块密钥；DNS、TLS 和会话建立另计。
+`include` 必须明确指定：`OBJECT` 请求对象信息，`MAPPING` 请求正文读取计划及其必要依赖，`POLICY` 请求桶所用存储的读取策略；HEAD 接受 `OBJECT` 和 `POLICY`。读取策略包含存储身份、修订、读取校验策略、有效 CORS 缓存开关及公共快照的刷新间隔和最大有效期，不携带存储连接或密钥。control 在同一事务内检查权限、条件和 Range，选择物理来源并登记保护，再返回有界结果。节点完成初始化后，首次 OpenRead 即可取得访问远端 S3 所需的对象映射、存储连接及所需块密钥；地址发现与节点握手的耗时另计。
 
 `cached` 最多 256 项，每项包含材料类型、ID 和 32 字节修订。修订绑定部署、用途、身份与具体内容；响应携带材料或 `reuse`；类型为 `RAW_PAGES` 的材料在 `binary` 字段返回连续的 32 字节页摘要，其修订绑定来源身份、版本、范围和内容。节点须在请求期间持有声明的材料，收到 `reuse` 时只能使用对应修订。桶已缓存而对象未缓存时，只补齐对象及未持有的依赖；配置、权限和来源有效性仍按当前状态检查。
 
@@ -217,13 +213,19 @@ worker/node 通过 `NodeWork/Exchange` 领取回源任务与受保护的来源�
 
 ## 地址选择
 
-客户端要求 HTTPS 域名 origin，不接受 IP、用户信息、路径或 query。解析完整 A 集合（最多 32 个），按 TTL 刷新，刷新间隔限制在 1～300 秒；DNS 失败时仅在上一次集合到期后的 300 秒内继续使用已知地址。
+`Hello` 和 `Welcome` 交换可选的 `instance.region`。同地区先用低延迟档，跨地区先用合并档，地区缺省先用基准档。会话从匹配的 Ping/Pong 取样，Unary 在使用中的各地址每十秒至多补一次独立探测。Probe 使用已认证会话签发的短期票据，无需查询数据库。响应的 control 身份变动时重新采样，代理逐请求选择实例时使用基准窗口。
 
-Unary 在可用地址间轮询，每个地址复用自己的 Channel；失败地址按退避暂停选择。NodeSession 使用独立 TCP/TLS 连接。连接实际 IP 时，仍使用原域名做 TLS SNI、证书验证与 HTTP authority。连接期限 3 秒，每次尝试最多 5 秒，整个操作最多 15 秒，传输失败最多尝试 3 个地址；`Unavailable`、`DeadlineExceeded` 和可识别的客户端传输超时进入有限重试，服务端主动取消不重试。
+取得五个样本后按 RTT 中位数选择档位，30 ms 以内取低延迟档，60 ms 以上取合并档。随后须连续两组各五个样本越过同一阈值才换档，连续 60 秒没有样本即回到基准档。节点状态的 `rpc.session_path` 和 `rpc.peers` 可分别查看会话和 Unary 的实际处理方、样本及当前档位。
+
+节点状态的 `rpc.peers[].control_id` 来自该地址最近一次成功 Unary 的响应。会话对端由 Welcome 单独标识。启用 `mokyu::rpc::timing=trace` 可用同一请求 ID 对照各次传输、实际 control、处理耗时和消息字节数。
+
+节点从 HTTPS 的 `control_url` 读取部署签名的地址清单，按有效期与递增序号更新。已验证的直连地址可用 DNS 名或 IP。发现服务短时中断时，节点在现有租约及有效宣告范围内继续工作。
+
+短请求在健康的已认证 control 连接间选择，断开后按有界退避重新拨号。业务身份取自握手验证的公钥和节点证书。
 
 暂时没有读取、窗口或存储并发额度时，control 返回带 `mokyu-retryable: read-capacity` 的 `ResourceExhausted`；区块领取、未完成批次窗口或上传额度繁忙使用 `write-capacity`。客户端保持操作身份，在原 15 秒总期限内退避重试，不把业务繁忙记为源站故障。消息大小或单次资源数量超限不带该标记，直接返回错误。
 
-| gRPC 状态 | 处理 |
+| RPC 状态 | 处理 |
 | --- | --- |
 | `Unauthenticated` | 身份或凭据无效，停止使用并由管理员恢复 |
 | `PermissionDenied` | 节点被禁用、角色不适用、部署不在群集模式或业务权限不足 |
@@ -234,6 +236,6 @@ Unary 在可用地址间轮询，每个地址复用自己的 Channel；失败地
 | `NotFound` | 指定写操作或桶不存在 |
 | `Unavailable` / `DeadlineExceeded` | 在有限期限和退避内尝试其他地址 |
 
-消息长度超限也可能由 gRPC 解码器返回 `OutOfRange`。写入准入的权限、桶、配额及请求错误通过 `mokyu-s3-code` 响应 metadata 保留 S3 业务码，调用方不依赖错误文案区分配额不足和节点容量不足。业务身份和状态错误不应触发地址轮换重试。
+消息超限或格式无效会在解码和调度边界被拒绝。写入准入错误保留 S3 业务码；调用方据此区分容量、权限与请求问题。
 
-代理返回的 HTTP 429、502、503、504 转为 `Unavailable`，在解码正文前丢弃 HTML 错误页；HTTP 401/403 保留认证/权限失败语义，不轮换重试。
+只读发现按 HTTP 状态处理代理故障，运行期调用使用直连协议的状态和重试提示。

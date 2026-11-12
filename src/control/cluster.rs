@@ -253,32 +253,57 @@ pub(crate) struct CreateNodeInput {
     role: String,
 }
 
-#[utoipa::path(post, operation_id = "cluster_create_node", path = "/api/v1/cluster/nodes", request_body = CreateNodeInput, responses((status = 200, body = crate::cluster::NodeState)))]
+#[utoipa::path(post, operation_id = "cluster_create_node", path = "/api/v1/cluster/nodes", request_body = CreateNodeInput, responses((status = 200, body = crate::cluster::IdentityFile)))]
 pub(crate) async fn create_node(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Json(input): Json<CreateNodeInput>,
-) -> Result<Json<crate::cluster::NodeState>, HttpError> {
+) -> Result<Json<crate::cluster::IdentityFile>, HttpError> {
+    admin(&actor, &app).await?;
+    Ok(Json(
+        crate::cluster::IdentityFile::provision(
+            app.as_ref(),
+            app.cluster()?
+                .provision_node(
+                    &actor.principal,
+                    &input.name,
+                    &input.role,
+                    &app.secrets.credential_key,
+                )
+                .await?,
+        )
+        .await?,
+    ))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Rekey {
+    generation: i64,
+}
+
+#[utoipa::path(post, operation_id = "cluster_rekey_node", path = "/api/v1/cluster/nodes/{id}/key-rotation", params(("id" = Uuid, Path)), request_body = Rekey, responses((status = 200, body = crate::model::node_rotation::Rotation)))]
+pub(crate) async fn rekey_node(
+    State(app): State<Arc<App>>,
+    Extension(actor): Extension<Identity>,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Rekey>,
+) -> Result<Json<crate::model::node_rotation::Rotation>, HttpError> {
     admin(&actor, &app).await?;
     Ok(Json(
         app.cluster()?
-            .provision_node(
-                &actor.principal,
-                &input.name,
-                &input.role,
-                &app.secrets.credential_key,
-            )
+            .request_rekey(&actor.principal, id, input.generation)
             .await?,
     ))
 }
 
-#[utoipa::path(post, operation_id = "cluster_rotate_node", path = "/api/v1/cluster/nodes/{name}/credentials", params(("name" = String, Path)), request_body = ReleaseInput, responses((status = 200, body = crate::cluster::NodeState)))]
+#[utoipa::path(post, operation_id = "cluster_rotate_node", path = "/api/v1/cluster/nodes/{name}/credentials", params(("name" = String, Path)), request_body = ReleaseInput, responses((status = 200, body = crate::cluster::IdentityFile)))]
 pub(crate) async fn rotate_node(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Path(name): Path<String>,
     Json(input): Json<ReleaseInput>,
-) -> Result<Json<crate::cluster::NodeState>, HttpError> {
+) -> Result<Json<crate::cluster::IdentityFile>, HttpError> {
     admin(&actor, &app).await?;
     if !input.confirm {
         return Err(s3s::s3_error!(
@@ -288,8 +313,12 @@ pub(crate) async fn rotate_node(
         .into());
     }
     Ok(Json(
-        app.cluster()?
-            .rotate_node(&actor.principal, &name, &app.secrets.credential_key)
-            .await?,
+        crate::cluster::IdentityFile::provision(
+            app.as_ref(),
+            app.cluster()?
+                .rotate_node(&actor.principal, &name, &app.secrets.credential_key)
+                .await?,
+        )
+        .await?,
     ))
 }

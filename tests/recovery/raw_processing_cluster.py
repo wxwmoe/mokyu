@@ -124,7 +124,7 @@ def main():
         wait(lambda: marker.with_suffix('.hit').exists(), 'disabled-owner work did not pause')
         before = mapping('disabled-owner')
         owner = next(path for path in marker.paths if path.with_suffix('.hit').exists())
-        node = uuid.UUID(json.loads((owner.parent.parent / 'data/node.json').read_text())['node_id'])
+        node = uuid.UUID(json.loads((owner.parent.parent / 'data/node.json').read_text())['certificate']['claims']['node_id'])
         database.query('UPDATE nodes SET enabled=false WHERE id=%s', node)
         try:
             owner.unlink()

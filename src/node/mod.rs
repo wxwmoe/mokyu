@@ -103,7 +103,7 @@ pub(crate) struct State {
     mode_revision: Option<u64>,
     pub(crate) phase: Phase,
     pub(crate) epoch: u64,
-    pub(crate) peer: Option<std::net::Ipv4Addr>,
+    pub(crate) peer: Option<String>,
     pub(crate) snapshot: Option<Arc<Snapshot>>,
     pub(crate) maintenance: bool,
     pub(crate) draining: bool,
@@ -141,11 +141,11 @@ impl NodeContext {
     pub(crate) async fn new(config: NodeConfig, role: &str) -> Result<Arc<Self>> {
         let lock = crate::runtime::lock_directory(&config.instance.data_path)?;
         let identity =
-            crate::cluster::identity::read_state(&config.instance.data_path.join("node.json"))
+            crate::cluster::identity::read_identity(&config.instance.data_path.join("node.json"))
                 .await?
                 .context("node.json is required; provision this node on control first")?;
         ensure!(
-            identity.role == role && matches!(role, "data" | "worker" | "node"),
+            identity.certificate.claims.role == role && matches!(role, "data" | "worker" | "node"),
             "node identity does not match process role"
         );
         let client = Client::new(
@@ -154,8 +154,10 @@ impl NodeContext {
                 .control_url
                 .as_deref()
                 .context("control_url is required")?,
+            &config.instance.data_path,
             identity,
         )?;
+        let client = client.with_region(config.instance.region.clone()).with_node_url(config.instance.node_url.clone());
         Ok(Arc::new(Self {
             config,
             budget: OnceLock::new(),

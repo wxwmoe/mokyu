@@ -1,10 +1,16 @@
-use super::{MESSAGE_LIMIT, PROTOCOL, SESSION_LIMIT, wire};
-use crate::cluster::NodeState;
+use super::transport::{channel, connection::Connection, control, noise::Lane};
+use super::{
+    MESSAGE_LIMIT, PROTOCOL, SESSION_LIMIT,
+    latency::{self, Path, Policy},
+    wire,
+};
+use crate::cluster::{
+    IdentityFile, NodeState,
+    directory::{Discovery, Endpoint},
+};
 use anyhow::{Context, Result, ensure};
-use hickory_resolver::{TokioResolver, proto::rr::RData};
 use std::{
     collections::HashSet,
-    net::Ipv4Addr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -12,16 +18,12 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex as AsyncMutex, OnceCell, Semaphore, mpsc},
+    sync::{Mutex as AsyncMutex, Semaphore, mpsc},
     time::Instant,
 };
-use tonic::{
-    Request, Status,
-    transport::{Channel, ClientTlsConfig, Endpoint},
-};
+use tonic::Status;
 use uuid::Uuid;
 
-const PEER_LIMIT: usize = 32;
 const DEADLINE: Duration = Duration::from_secs(15);
 const ATTEMPT: Duration = Duration::from_secs(5);
 
@@ -34,10 +36,31 @@ struct Health {
     retry_at: Instant,
 }
 
+#[derive(Default)]
+struct UnaryPath {
+    control: Option<Uuid>,
+    generation: u64,
+    variable: bool,
+    latency: Option<Path>,
+    next_probe: Option<Instant>,
+}
+
+impl UnaryPath {
+    fn observe(&mut self, id: Option<Uuid>, initial: Policy) {
+        if self.control != id {
+            self.variable |= self.control.is_some();
+            self.generation = self.generation.wrapping_add(1);
+            self.control = id;
+            self.latency = id.map(|_| Path::new(initial, Instant::now()));
+            self.next_probe = None;
+        }
+    }
+}
+
 struct Peer {
-    address: Ipv4Addr,
+    address: Uuid,
     endpoint: Endpoint,
-    channel: OnceCell<Channel>,
+    route: Mutex<UnaryPath>,
     health: Mutex<Health>,
     statistics: Arc<crate::status::stats::Counters>,
 }
@@ -62,15 +85,16 @@ impl Peer {
 struct Addresses {
     peers: Vec<Arc<Peer>>,
     refresh_at: Instant,
-    stale_at: Instant,
 }
 
 pub(crate) struct Client {
     pub(crate) identity: NodeState,
-    origin: hyper::Uri,
-    domain: String,
-    port: u16,
-    resolver: TokioResolver,
+    pub(crate) node_pool: std::sync::OnceLock<Arc<super::transport::pool::Pool>>,
+    region: Option<String>,
+    node_url: Option<String>,
+    active_session: Mutex<Option<(String, Uuid, std::sync::Weak<Mutex<Path>>)>>,
+    pub(crate) file: IdentityFile,
+    pub(crate) discovery: Arc<Discovery>,
     addresses: AsyncMutex<Addresses>,
     cursor: AtomicU64,
     requests: Semaphore,
@@ -78,29 +102,28 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(url: &str, identity: NodeState) -> Result<Self> {
-        identity.validate()?;
+    pub(crate) fn new(url: &str, path: &std::path::Path, file: IdentityFile) -> Result<Self> {
+        let identity = file.state()?;
         ensure!(
-            matches!(identity.role.as_str(), "data" | "worker" | "node"),
-            "control_url requires a data, worker or node identity"
+            matches!(
+                identity.role.as_str(),
+                "data" | "worker" | "node" | "storage"
+            ),
+            "control_url requires an API node identity"
         );
-        let origin = control_uri(url)?;
-        let domain = origin
-            .host()
-            .context("control_url domain is required")?
-            .to_owned();
-        let port = origin.port_u16().unwrap_or(443);
+        let discovery = Arc::new(Discovery::new(url, path)?);
         let now = Instant::now();
         Ok(Self {
             identity,
-            origin,
-            domain,
-            port,
-            resolver: TokioResolver::builder_tokio()?.build()?,
+            node_pool: Default::default(),
+            region: None,
+            node_url: None,
+            active_session: Default::default(),
+            file,
+            discovery,
             addresses: AsyncMutex::new(Addresses {
                 peers: Vec::new(),
                 refresh_at: now,
-                stale_at: now,
             }),
             cursor: AtomicU64::new(u64::from_le_bytes(
                 Uuid::new_v4().as_bytes()[..8].try_into().unwrap(),
@@ -110,92 +133,135 @@ impl Client {
         })
     }
 
-    fn endpoint(&self, address: Ipv4Addr) -> Result<Endpoint> {
-        Ok(
-            Endpoint::from_shared(format!("https://{address}:{}", self.port))?
-                .origin(self.origin.clone())
-                .tls_config(
-                    ClientTlsConfig::new()
-                        .domain_name(&self.domain)
-                        .with_native_roots(),
-                )?
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(ATTEMPT)
-                .concurrency_limit(64)
-                .buffer_size(64)
-                .initial_stream_window_size(1024 * 1024)
-                .initial_connection_window_size(2 * 1024 * 1024)
-                .http2_max_header_list_size(16 * 1024)
-                .tcp_nodelay(true),
-        )
+    pub(crate) fn with_region(mut self, region: Option<String>) -> Self {
+        self.region = region;
+        self
+    }
+
+
+    pub(crate) fn with_node_url(mut self, url: Option<String>) -> Self {
+        self.node_url = url;
+        self
+    }
+
+    fn pool(&self) -> Result<&Arc<super::transport::pool::Pool>, Status> {
+        self.node_pool
+            .get()
+            .ok_or_else(|| Status::unavailable("node transport is starting"))
     }
 
     async fn peers(&self) -> Result<Vec<Arc<Peer>>, Status> {
         let mut current = self.addresses.lock().await;
         let now = Instant::now();
         if now >= current.refresh_at {
-            let lookup = tokio::time::timeout(
-                Duration::from_secs(3),
-                self.resolver.ipv4_lookup(self.domain.as_str()),
-            )
-            .await;
-            let replacement = match lookup {
-                Ok(Ok(lookup)) => {
-                    let addresses: HashSet<_> = lookup
-                        .answers()
-                        .iter()
-                        .filter_map(|record| match &record.data {
-                            RData::A(address) => Some(address.0),
-                            _ => None,
-                        })
-                        .collect();
-                    if addresses.is_empty() || addresses.len() > PEER_LIMIT {
-                        None
-                    } else {
-                        Some((addresses, Instant::from_std(lookup.valid_until())))
-                    }
+            if !self.discovery.valid() && !current.peers.is_empty() {
+                let pool = self.pool()?;
+                let active: Vec<_> = current
+                    .peers
+                    .iter()
+                    .filter(|p| {
+                        pool.established(&p.endpoint.certificate, Lane::Control)
+                            .is_some()
+                    })
+                    .cloned()
+                    .collect();
+                if !active.is_empty() {
+                    current.peers = active;
+                    current.refresh_at = now + Duration::from_secs(2);
+                    let (discovery, file) = (self.discovery.clone(), self.file.clone());
+                    tokio::spawn(async move {
+                        let _ = discovery.controls(&file, false).await;
+                    });
+                    return Ok(current.peers.clone());
                 }
-                _ => None,
-            };
-            if let Some((addresses, valid_until)) = replacement {
-                let mut peers = Vec::with_capacity(addresses.len());
-                for address in addresses {
-                    if let Some(peer) = current.peers.iter().find(|peer| peer.address == address) {
-                        peers.push(peer.clone());
-                    } else {
-                        peers.push(Arc::new(Peer {
-                            address,
-                            endpoint: self
-                                .endpoint(address)
-                                .map_err(|_| Status::unavailable("cannot configure control TLS"))?,
-                            channel: OnceCell::new(),
-                            statistics: Arc::default(),
+            }
+            match self.discovery.controls(&self.file, false).await {
+                Ok(controls) => {
+                    let mut next = Vec::with_capacity(controls.len());
+                    for endpoint in controls {
+                        if let Some(peer) = current.peers.iter().find(|p| {
+                            p.endpoint.url == endpoint.url
+                                && p.endpoint.certificate == endpoint.certificate
+                                && p.endpoint.region == endpoint.region
+                        }) {
+                            next.push(peer.clone());
+                            continue;
+                        }
+                        next.push(Arc::new(Peer {
+                            address: endpoint.certificate.claims.node_id,
+                            endpoint,
+                            route: Default::default(),
+                            statistics: Default::default(),
                             health: Mutex::new(Health {
                                 failures: 0,
                                 retry_at: now,
                             }),
                         }));
                     }
+                    next.sort_by_key(|p| p.address);
+                    if let Some(pool) = self.node_pool.get() {
+                        for old in &current.peers {
+                            if !next.iter().any(|p| {
+                                p.endpoint.url == old.endpoint.url
+                                    && p.endpoint.certificate == old.endpoint.certificate
+                            }) {
+                                pool.retire(&old.endpoint.certificate);
+                            }
+                        }
+                    }
+                    current.peers = next;
+                    current.refresh_at = now + Duration::from_secs(1);
                 }
-                peers.sort_by_key(|peer| peer.address);
-                current.peers = peers;
-                current.refresh_at =
-                    valid_until.clamp(now + Duration::from_secs(1), now + Duration::from_secs(300));
-                current.stale_at = current.refresh_at + Duration::from_secs(300);
-            } else {
-                current.refresh_at = now + Duration::from_secs(5);
-                if now >= current.stale_at {
-                    current.peers.clear();
+                Err(_) => {
+                    let pool = self.pool()?;
+                    current.peers.retain(|p| {
+                        pool.established(&p.endpoint.certificate, Lane::Control)
+                            .is_some()
+                    });
+                    current.refresh_at = now + Duration::from_secs(1);
                 }
             }
         }
         if current.peers.is_empty() {
-            return Err(Status::unavailable("control DNS has no usable A records"));
+            return Err(Status::unavailable("no authenticated control is available"));
         }
         Ok(current.peers.clone())
     }
 
-    async fn select(&self, excluded: &HashSet<Ipv4Addr>) -> Result<Arc<Peer>, Status> {
+    async fn connection(&self, peer: &Peer) -> Result<Connection, Status> {
+        let pool = self.pool()?;
+        if let Some(active) = pool.established(&peer.endpoint.certificate, Lane::Control) {
+            if self.discovery.valid() {
+                return pool
+                    .connection(&self.file, &peer.endpoint, Lane::Control)
+                    .await
+                    .map_err(|_| Status::unavailable("control connection failed"));
+            }
+            return Ok(active);
+        }
+        let controls = self
+            .discovery
+            .controls(&self.file, false)
+            .await
+            .map_err(|_| Status::unavailable("a current control announcement is required"))?;
+        if !controls
+            .iter()
+            .any(|e| e.certificate == peer.endpoint.certificate && e.url == peer.endpoint.url)
+        {
+            return Err(Status::unavailable("control announcement changed"));
+        }
+        let conn = pool
+            .connection(&self.file, &peer.endpoint, Lane::Control)
+            .await
+            .map_err(|_| Status::unavailable("control connection failed"))?;
+        let (pool, file, endpoint) = (pool.clone(), self.file.clone(), peer.endpoint.clone());
+        tokio::spawn(async move {
+            let _ = pool.connection(&file, &endpoint, Lane::Data).await;
+        });
+        Ok(conn)
+    }
+
+    async fn select(&self, excluded: &HashSet<Uuid>) -> Result<Arc<Peer>, Status> {
         loop {
             let peers = self.peers().await?;
             let cursor = self.cursor.fetch_add(1, Ordering::Relaxed);
@@ -223,30 +289,6 @@ impl Client {
         }
     }
 
-    fn request<T>(&self, input: T) -> Request<T> {
-        let mut request = Request::new(input);
-        let metadata = request.metadata_mut();
-        for (name, value) in [
-            (
-                "x-mokyu-deployment-id",
-                self.identity.deployment_id.to_string(),
-            ),
-            ("x-mokyu-node-id", self.identity.node_id.to_string()),
-            ("x-mokyu-node-role", self.identity.role.clone()),
-            (
-                "x-mokyu-credential-generation",
-                self.identity.credential_generation.to_string(),
-            ),
-            (
-                "authorization",
-                format!("Bearer {}", self.identity.credential),
-            ),
-        ] {
-            metadata.insert(name, value.parse().expect("validated node metadata"));
-        }
-        request
-    }
-
     pub(crate) async fn sync(
         &self,
         run: wire::Run,
@@ -257,20 +299,31 @@ impl Client {
                 run: Some(run),
                 cached,
             },
-            "/mokyu.node.v1.NodeControl/SyncNode",
+            wire::NodeMethod::NodeControlSyncNode,
         )
         .await
     }
 
     pub(crate) async fn read(&self, input: wire::ReadRequest) -> Result<wire::ReadReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeReads/OpenRead").await
+        self.unary(input, wire::NodeMethod::NodeReadsOpenRead).await
     }
+
+
+
+
+
+
+
+
+
+
+
 
     pub(crate) async fn refresh_reads(
         &self,
         input: wire::RefreshReadsRequest,
     ) -> Result<wire::RefreshReadsReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeReads/RefreshReads")
+        self.unary(input, wire::NodeMethod::NodeReadsRefreshReads)
             .await
     }
 
@@ -278,15 +331,17 @@ impl Client {
         &self,
         input: wire::PrepareRequestInput,
     ) -> Result<wire::RequestReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeControl/PrepareRequest")
+        self.unary(input, wire::NodeMethod::NodeControlPrepareRequest)
             .await
     }
+
+
 
     pub(crate) async fn change_objects(
         &self,
         input: wire::ChangeObjectsRequest,
     ) -> Result<wire::ChangeObjectsReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeObjects/ChangeObjects")
+        self.unary(input, wire::NodeMethod::NodeObjectsChangeObjects)
             .await
     }
 
@@ -294,7 +349,7 @@ impl Client {
         &self,
         input: wire::CreateMultipartRequest,
     ) -> Result<wire::MultipartReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/CreateMultipart")
+        self.unary(input, wire::NodeMethod::NodeMultipartCreateMultipart)
             .await
     }
 
@@ -302,7 +357,7 @@ impl Client {
         &self,
         input: wire::PrepareLocalPartRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/PrepareLocalPart")
+        self.unary(input, wire::NodeMethod::NodeWritesPrepareLocalPart)
             .await
     }
 
@@ -310,49 +365,49 @@ impl Client {
         &self,
         input: wire::BeginMirrorRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWork/BeginMirror")
+        self.unary(input, wire::NodeMethod::NodeWorkBeginMirror)
             .await
     }
     pub(crate) async fn mirror_read(
         &self,
         input: wire::ReadRequest,
     ) -> Result<wire::ReadReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeReads/MirrorRead")
+        self.unary(input, wire::NodeMethod::NodeReadsMirrorRead)
             .await
     }
     pub(crate) async fn stage_raw_pages(
         &self,
         input: wire::StageNativePagesRequest,
     ) -> Result<wire::NativeFinishReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/StageRawPages")
+        self.unary(input, wire::NodeMethod::NodeWritesStageRawPages)
             .await
     }
     pub(crate) async fn progress_mirror(
         &self,
         input: wire::MirrorProgress,
     ) -> Result<wire::TransferCheckpointReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWork/ProgressMirror")
+        self.unary(input, wire::NodeMethod::NodeWorkProgressMirror)
             .await
     }
     pub(crate) async fn report_origin(
         &self,
         input: wire::OriginReport,
     ) -> Result<wire::OriginReported, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeReads/ReportOrigin")
+        self.unary(input, wire::NodeMethod::NodeReadsReportOrigin)
             .await
     }
     pub(crate) async fn exchange_work(
         &self,
         input: wire::WorkRequest,
     ) -> Result<wire::WorkReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWork/Exchange").await
+        self.unary(input, wire::NodeMethod::NodeWorkExchange).await
     }
 
     pub(crate) async fn read_migration(
         &self,
         input: wire::ReadMigrationRequest,
     ) -> Result<wire::ReadReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWork/ReadMigration")
+        self.unary(input, wire::NodeMethod::NodeWorkReadMigration)
             .await
     }
 
@@ -360,7 +415,7 @@ impl Client {
         &self,
         input: wire::ReadTransferRequest,
     ) -> Result<wire::ReadTransferReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWork/ReadTransfer")
+        self.unary(input, wire::NodeMethod::NodeWorkReadTransfer)
             .await
     }
 
@@ -368,14 +423,14 @@ impl Client {
         &self,
         input: wire::RawPagesCheckpoint,
     ) -> Result<wire::TransferCheckpointReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWork/CheckpointRawPages")
+        self.unary(input, wire::NodeMethod::NodeWorkCheckpointRawPages)
             .await
     }
     pub(crate) async fn checkpoint_transfer(
         &self,
         input: wire::TransferCheckpointRequest,
     ) -> Result<wire::TransferCheckpointReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWork/CheckpointTransfer")
+        self.unary(input, wire::NodeMethod::NodeWorkCheckpointTransfer)
             .await
     }
 
@@ -383,7 +438,7 @@ impl Client {
         &self,
         input: wire::NativeClaimRequest,
     ) -> Result<wire::NativeWorkReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/ClaimNative")
+        self.unary(input, wire::NodeMethod::NodeMultipartClaimNative)
             .await
     }
 
@@ -391,7 +446,7 @@ impl Client {
         &self,
         input: wire::NativeFinishRequest,
     ) -> Result<wire::NativeFinishReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/FinishNative")
+        self.unary(input, wire::NodeMethod::NodeMultipartFinishNative)
             .await
     }
 
@@ -399,7 +454,7 @@ impl Client {
         &self,
         input: wire::LocalFilesRequest,
     ) -> Result<wire::FilesReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/CheckLocalFiles")
+        self.unary(input, wire::NodeMethod::NodeMultipartCheckLocalFiles)
             .await
     }
 
@@ -407,7 +462,7 @@ impl Client {
         &self,
         input: wire::LocalFilesRequest,
     ) -> Result<wire::FilesReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/CheckRawFiles")
+        self.unary(input, wire::NodeMethod::NodeWritesCheckRawFiles)
             .await
     }
 
@@ -415,7 +470,7 @@ impl Client {
         &self,
         input: wire::NativeCompleteRequest,
     ) -> Result<wire::NativeCompleteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/PrepareNativeComplete")
+        self.unary(input, wire::NodeMethod::NodeMultipartPrepareNativeComplete)
             .await
     }
 
@@ -423,7 +478,7 @@ impl Client {
         &self,
         input: wire::StageNativePagesRequest,
     ) -> Result<wire::NativeFinishReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/StageNativePages")
+        self.unary(input, wire::NodeMethod::NodeMultipartStageNativePages)
             .await
     }
 
@@ -431,7 +486,7 @@ impl Client {
         &self,
         input: wire::AdoptNativeRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/AdoptNativeComplete")
+        self.unary(input, wire::NodeMethod::NodeMultipartAdoptNativeComplete)
             .await
     }
 
@@ -439,7 +494,7 @@ impl Client {
         &self,
         input: wire::BeginCompleteRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/BeginComplete")
+        self.unary(input, wire::NodeMethod::NodeMultipartBeginComplete)
             .await
     }
 
@@ -447,7 +502,7 @@ impl Client {
         &self,
         input: wire::ReadCompleteRequest,
     ) -> Result<wire::CompleteSources, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/ReadComplete")
+        self.unary(input, wire::NodeMethod::NodeMultipartReadComplete)
             .await
     }
 
@@ -455,7 +510,7 @@ impl Client {
         &self,
         input: wire::CompleteStatusRequest,
     ) -> Result<wire::CompleteState, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/CompleteStatus")
+        self.unary(input, wire::NodeMethod::NodeMultipartCompleteStatus)
             .await
     }
 
@@ -463,7 +518,7 @@ impl Client {
         &self,
         input: wire::AbortMultipartRequest,
     ) -> Result<wire::MultipartReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeMultipart/AbortMultipart")
+        self.unary(input, wire::NodeMethod::NodeMultipartAbortMultipart)
             .await
     }
 
@@ -471,7 +526,7 @@ impl Client {
         &self,
         input: wire::ReadReportRequest,
     ) -> Result<wire::ReadReportReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeReads/ReportRead")
+        self.unary(input, wire::NodeMethod::NodeReadsReportRead)
             .await
     }
 
@@ -479,7 +534,7 @@ impl Client {
         &self,
         input: wire::ObservationRequest,
     ) -> Result<wire::ObservationReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeControl/ReportObservations")
+        self.unary(input, wire::NodeMethod::NodeControlReportObservations)
             .await
     }
 
@@ -487,7 +542,7 @@ impl Client {
         &self,
         input: wire::ReadWindowRequest,
     ) -> Result<wire::ReadReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeReads/ReadWindow")
+        self.unary(input, wire::NodeMethod::NodeReadsReadWindow)
             .await
     }
 
@@ -495,7 +550,7 @@ impl Client {
         &self,
         input: wire::BeginWriteRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/BeginWrite")
+        self.unary(input, wire::NodeMethod::NodeWritesBeginWrite)
             .await
     }
 
@@ -503,7 +558,7 @@ impl Client {
         &self,
         input: wire::WriteRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/WriteStatus")
+        self.unary(input, wire::NodeMethod::NodeWritesWriteStatus)
             .await
     }
 
@@ -511,7 +566,7 @@ impl Client {
         &self,
         input: wire::WriteRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/AbortWrite")
+        self.unary(input, wire::NodeMethod::NodeWritesAbortWrite)
             .await
     }
 
@@ -519,7 +574,7 @@ impl Client {
         &self,
         input: wire::PrepareChunksRequest,
     ) -> Result<wire::PreparedChunks, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/PrepareChunks")
+        self.unary(input, wire::NodeMethod::NodeWritesPrepareChunks)
             .await
     }
 
@@ -527,7 +582,7 @@ impl Client {
         &self,
         input: wire::PrepareTailRequest,
     ) -> Result<wire::PreparedTail, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/PrepareTail")
+        self.unary(input, wire::NodeMethod::NodeWritesPrepareTail)
             .await
     }
 
@@ -535,7 +590,7 @@ impl Client {
         &self,
         input: wire::WriteRequest,
     ) -> Result<wire::PreparedTail, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/CommitTail")
+        self.unary(input, wire::NodeMethod::NodeWritesCommitTail)
             .await
     }
 
@@ -543,7 +598,7 @@ impl Client {
         &self,
         input: wire::PrepareRawRequest,
     ) -> Result<wire::PreparedRaw, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/PrepareRaw")
+        self.unary(input, wire::NodeMethod::NodeWritesPrepareRaw)
             .await
     }
 
@@ -551,7 +606,7 @@ impl Client {
         &self,
         input: wire::CommitRawRequest,
     ) -> Result<wire::PreparedRaw, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/CommitRaw")
+        self.unary(input, wire::NodeMethod::NodeWritesCommitRaw)
             .await
     }
 
@@ -559,7 +614,7 @@ impl Client {
         &self,
         input: wire::CommitChunksRequest,
     ) -> Result<wire::WriteBatchReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/CommitChunks")
+        self.unary(input, wire::NodeMethod::NodeWritesCommitChunks)
             .await
     }
 
@@ -567,7 +622,7 @@ impl Client {
         &self,
         input: wire::CopyReferencesRequest,
     ) -> Result<wire::WriteBatchReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/CopyReferences")
+        self.unary(input, wire::NodeMethod::NodeWritesCopyReferences)
             .await
     }
 
@@ -575,7 +630,7 @@ impl Client {
         &self,
         input: wire::PublishWriteRequest,
     ) -> Result<wire::WriteReply, Status> {
-        self.unary(input, "/mokyu.node.v1.NodeWrites/PublishWrite")
+        self.unary(input, wire::NodeMethod::NodeWritesPublishWrite)
             .await
     }
 
@@ -583,7 +638,7 @@ impl Client {
         let _: wire::CloseNodeReply = self
             .unary(
                 wire::CloseNodeRequest { run: Some(run) },
-                "/mokyu.node.v1.NodeControl/CloseNode",
+                wire::NodeMethod::NodeControlCloseNode,
             )
             .await?;
         Ok(())
@@ -591,43 +646,30 @@ impl Client {
 
     pub(crate) async fn report(&self, input: wire::NodeReportRequest) -> Result<bool, Status> {
         let reply: wire::NodeReportReply = self
-            .unary(input, "/mokyu.node.v1.NodeControl/ReportNode")
+            .unary(input, wire::NodeMethod::NodeControlReportNode)
             .await?;
         Ok(reply.accepted)
     }
 
-    async fn unary<I, O>(&self, input: I, path: &'static str) -> Result<O, Status>
+    async fn unary<I, O>(&self, input: I, method: wire::NodeMethod) -> Result<O, Status>
     where
         I: prost::Message + Default + Clone + 'static,
         O: prost::Message + Default + 'static,
     {
         let mut operation = self.metrics.unary.begin();
-        let result = self.execute_unary(input, path).await;
+        let result = self.execute_unary(input, method).await;
         operation.finish(result.is_err());
         result
     }
 
-    async fn execute_unary<I, O>(&self, input: I, path: &'static str) -> Result<O, Status>
+    async fn execute_unary<I, O>(&self, input: I, method: wire::NodeMethod) -> Result<O, Status>
     where
         I: prost::Message + Default + Clone + 'static,
         O: prost::Message + Default + 'static,
     {
-        let limit = if path == "/mokyu.node.v1.NodeWrites/PrepareRaw" {
-            crate::model::node_raw::PREPARE_LIMIT
-        } else if path == "/mokyu.node.v1.NodeMultipart/BeginComplete" {
-            crate::model::node_complete::REQUEST_LIMIT
-        } else if path == "/mokyu.node.v1.NodeObjects/ChangeObjects" {
-            crate::model::node_object::REQUEST_LIMIT
-        } else if path == "/mokyu.node.v1.NodeWork/Exchange" {
-            crate::model::node_pack::RESULT_LIMIT
-        } else if path == "/mokyu.node.v1.NodeControl/ReportNode" {
-            super::REPORT_LIMIT
-        } else if path == "/mokyu.node.v1.NodeControl/ReportObservations" {
-            super::OBSERVATION_LIMIT
-        } else {
-            super::read::REQUEST_LIMIT
-        };
-        if input.encoded_len() > limit {
+        let limit = method.input_limit();
+        let bytes = input.encoded_len();
+        if bytes > limit {
             return Err(Status::resource_exhausted(
                 "node request exceeds message limit",
             ));
@@ -637,6 +679,8 @@ impl Client {
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("node control requests are busy"))?;
         let deadline = Instant::now() + DEADLINE;
+        let trace = tracing::enabled!(target: "mokyu::rpc::timing", tracing::Level::TRACE)
+            .then(Uuid::new_v4);
         tokio::time::timeout_at(deadline, async {
             let mut excluded = HashSet::new();
             let mut failures = 0;
@@ -647,43 +691,25 @@ impl Client {
                     Err(error) => return Err(error),
                 };
                 excluded.insert(peer.address);
+                let started = Instant::now();
                 let mut measured = self.metrics.attempt(&peer.statistics, attempts > 0);
                 attempts += 1;
                 let attempt = deadline.min(Instant::now() + ATTEMPT);
                 let result = tokio::time::timeout_at(attempt, async {
-                    let channel = peer
-                        .channel
-                        .get_or_try_init(|| async {
-                            peer.endpoint
-                                .connect()
-                                .await
-                                .map_err(|_| Status::unavailable("control connection failed"))
-                        })
-                        .await?;
-                    let transport = tower::ServiceBuilder::new()
-                        .map_response(proxy_response)
-                        .service(channel.clone());
-                    let mut client = tonic::client::Grpc::new(transport)
-                        .max_decoding_message_size(MESSAGE_LIMIT)
-                        .max_encoding_message_size(MESSAGE_LIMIT);
-                    client
-                        .ready()
-                        .await
-                        .map_err(|_| Status::unavailable("control channel is unavailable"))?;
-                    let mut request = self.request(input.clone());
-                    request.set_timeout(attempt.saturating_duration_since(Instant::now()));
-                    client
-                        .unary(
-                            request,
-                            hyper::http::uri::PathAndQuery::from_static(path),
-                            tonic_prost::ProstCodec::<I, O>::default(),
-                        )
-                        .await
-                        .map(|response| response.into_inner())
+                    let conn=self.connection(&peer).await?;
+                    let wide=false;
+                    if let Some(id)=trace {tracing::trace!(target:"mokyu::rpc::timing",%id,?method,control=%peer.address,attempts,bytes,"sending unary");}
+                    let reply:O=control::call(&conn,method,&input,Some(u8::from(wide))).await?;
+                    self.observe_unary(&peer,&conn);
+                    if let Some(id)=trace {tracing::trace!(target:"mokyu::rpc::timing",%id,?method,control=%peer.address,bytes=reply.encoded_len(),elapsed_us=started.elapsed().as_micros() as u64,"received unary");}
+                    Ok(reply)
                 })
                 .await
                 .unwrap_or_else(|_| Err(Status::deadline_exceeded("control attempt timed out")));
                 measured.finish(&result);
+                if let (Some(id), Err(error)) = (trace, &result) {
+                    tracing::trace!(target: "mokyu::rpc::timing", %id, ?method, control = %peer.address, attempts, code = ?error.code(), elapsed_us = started.elapsed().as_micros() as u64, "unary attempt failed");
+                }
                 match result {
                     Ok(reply) => {
                         peer.succeeded();
@@ -696,22 +722,15 @@ impl Client {
                         tokio::time::sleep(Duration::from_millis(100 + jitter)).await;
                     }
                     Err(error) if retryable(&error) => {
-                        let closed = transport_closed(&error);
-                        if closed {
-                            peer.succeeded();
-                            excluded.remove(&peer.address);
-                        } else {
-                            peer.failed();
+                        {
+                            let mut route = peer.route.lock().unwrap();
+                            let generation = route.generation.wrapping_add(1);
+                            *route = UnaryPath { generation, ..Default::default() };
                         }
-                        failures += 1;
-                        if failures == 3 {
-                            return Err(error);
-                        }
-                        if closed {
-                            // Give the channel time to replace its closed connection.
-                            let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) % 100;
-                            tokio::time::sleep(Duration::from_millis(50 + jitter)).await;
-                        }
+                        peer.failed();
+                        failures+=1;
+                        if failures>=3 {return Err(error);}
+                        if self.peers().await?.iter().all(|p|excluded.contains(&p.address)) { excluded.clear(); }
                     }
                     Err(error) => return Err(error),
                 }
@@ -719,6 +738,37 @@ impl Client {
         })
         .await
         .unwrap_or_else(|_| Err(Status::deadline_exceeded("control deadline exceeded")))
+    }
+
+    fn observe_unary(&self, peer: &Arc<Peer>, conn: &Connection) {
+        let mut route = peer.route.lock().unwrap();
+        route.observe(
+            Some(peer.address),
+            Policy::initial(self.region.as_deref(), peer.endpoint.region.as_deref()),
+        );
+        let now = Instant::now();
+        if route.next_probe.is_some_and(|next| next > now) {
+            return;
+        }
+        route.next_probe = Some(now + latency::INTERVAL);
+        let generation = route.generation;
+        let (peer, conn) = (peer.clone(), conn.clone());
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let probe = wire::NodeEcho {
+                nonce: Uuid::new_v4().as_u64_pair().0,
+            };
+            let result: Result<wire::NodeEcho, Status> =
+                control::unary(&conn, wire::NodeMethod::NodeTransportEcho, &probe).await;
+            if result.is_ok_and(|reply| reply.nonce == probe.nonce) {
+                let mut route = peer.route.lock().unwrap();
+                if route.generation == generation
+                    && let Some(path) = &mut route.latency
+                {
+                    path.record(Instant::now(), start.elapsed());
+                }
+            }
+        });
     }
 
     pub(crate) async fn open(
@@ -749,42 +799,114 @@ impl Client {
                 let mut measured = self.metrics.attempt(&peer.statistics, attempt > 0);
                 let started = Instant::now();
                 let result = tokio::time::timeout_at(deadline.min(started + ATTEMPT), async {
-                    // This is a new transport connection, independent of the Unary Channel.
-                    let channel = peer.endpoint.connect().await.map_err(|_| Status::unavailable("session connection failed"))?;
-                    let transport = tower::ServiceBuilder::new().map_response(proxy_response).service(channel);
-                    let mut client = wire::node_sessions_client::NodeSessionsClient::new(transport)
-                        .max_decoding_message_size(SESSION_LIMIT).max_encoding_message_size(SESSION_LIMIT);
-                    let (sender, mut receiver) = mpsc::channel(1);
-                    sender.try_send(wire::SessionRequest { message: Some(wire::session_request::Message::Hello(wire::Hello {
-                        protocol: PROTOCOL, boot_id: boot.to_string(), connection_id: connection.to_string(), previous_epoch,
-                    })) }).map_err(|_| Status::data_loss("session hello could not be queued"))?;
-                    let outgoing = async_stream::stream! { while let Some(message) = receiver.recv().await { yield message; } };
-                    let mut incoming = client.node_session(self.request(outgoing)).await?.into_inner();
-                    let Some(wire::SessionReply { message: Some(wire::session_reply::Message::Welcome(welcome)) }) = incoming.message().await? else {
+                    let conn = self.connection(&peer).await?;
+                    let (sender, mut incoming) = channel::open(
+                        &conn,
+                        wire::NodeMethod::NodeSessionsNodeSession,
+                        SESSION_LIMIT,
+                        SESSION_LIMIT,
+                    )
+                    .await?;
+                    sender
+                        .send(wire::SessionRequest {
+                            message: Some(wire::session_request::Message::Hello(wire::Hello {
+                                protocol: PROTOCOL,
+                                boot_id: boot.to_string(),
+                                connection_id: connection.to_string(),
+                                previous_epoch,
+                                region: self.region.clone(),
+                                node_url: self.node_url.clone(),
+                            })),
+                        })
+                        .await
+                        .map_err(|_| Status::unavailable("session hello could not be sent"))?;
+                    let Some(wire::SessionReply {
+                        message: Some(wire::session_reply::Message::Welcome(welcome)),
+                    }) = incoming.message().await?
+                    else {
                         return Err(Status::data_loss("control did not send Welcome"));
                     };
-                    let run = welcome.run.as_ref().ok_or_else(|| Status::data_loss("control omitted node run"))?;
+                    let run = welcome
+                        .run
+                        .as_ref()
+                        .ok_or_else(|| Status::data_loss("control omitted node run"))?;
                     if super::uuid(&run.boot_id)? != boot || welcome.epoch == 0 {
                         return Err(Status::data_loss("control returned a different node run"));
                     }
                     super::uuid(&run.fence)?;
-                    super::uuid(&welcome.control_id)?;
+                    let id = super::uuid(&welcome.control_id)?;
+                    if id != peer.address {
+                        return Err(Status::unauthenticated(
+                            "welcome has a different control identity",
+                        ));
+                    }
+                    let latency = Arc::new(Mutex::new(Path::new(
+                        Policy::initial(self.region.as_deref(), welcome.region.as_deref()),
+                        Instant::now(),
+                    )));
+                    *self.active_session.lock().unwrap() =
+                        Some((peer.endpoint.url.clone(), id, Arc::downgrade(&latency)));
                     let valid_until = lease_deadline(started, welcome.valid_for_ms)?;
-                    Ok(Session { peer: peer.address, sender, incoming, welcome, valid_until, last_received: Instant::now(), last_sent: Instant::now(), nonce: 0, receipts: Vec::new(), receipt_due: None, work_available: false, settings: Vec::new(), metrics: self.metrics.clone(), on_notice: None, applied: Default::default(), state_changed: false })
-                }).await.unwrap_or_else(|_| Err(Status::deadline_exceeded("session connection timed out")));
+                    Ok(Session {
+                        peer: peer.address,
+                        address: peer.endpoint.url.clone(),
+                        sender,
+                        incoming,
+                        welcome,
+                        valid_until,
+                        last_received: Instant::now(),
+                        last_sent: Instant::now(),
+                        last_probe: Instant::now(),
+                        latency,
+                        nonce: 0,
+                        receipts: Vec::new(),
+                        receipt_due: None,
+                        work_available: false,
+                        settings: Vec::new(),
+                        metrics: self.metrics.clone(),
+                        on_notice: None,
+                        applied: Default::default(),
+                        state_changed: false,
+                    })
+                })
+                .await
+                .unwrap_or_else(|_| Err(Status::deadline_exceeded("session connection timed out")));
                 measured.finish(&result);
                 match result {
-                    Ok(session) => { peer.succeeded(); return Ok(session); }
-                    Err(error) if retryable(&error) || error.code() == tonic::Code::Internal => { peer.failed(); last = error; }
+                    Ok(session) => {
+                        peer.succeeded();
+                        return Ok(session);
+                    }
+                    Err(error) if retryable(&error) || error.code() == tonic::Code::Internal => {
+                        peer.failed();
+                        last = error;
+                        if self
+                            .peers()
+                            .await?
+                            .iter()
+                            .all(|p| excluded.contains(&p.address))
+                        {
+                            excluded.clear();
+                        }
+                    }
                     Err(error) => return Err(error),
                 }
             }
             Err(last)
-        }).await.unwrap_or_else(|_| Err(Status::deadline_exceeded("session deadline exceeded")))
+        })
+        .await
+        .unwrap_or_else(|_| Err(Status::deadline_exceeded("session deadline exceeded")))
     }
 
     pub(crate) fn statistics(&self) -> serde_json::Value {
         let mut value = self.metrics.snapshot();
+        if let Some(pool) = self.node_pool.get() {
+            value["connections"] = pool.statistics();
+        }
+        value["session_path"] = self.active_session.lock().unwrap().as_ref().and_then(|(address,control,path)| {
+            let state = path.upgrade()?;
+            Some(serde_json::json!({"address":address,"control_id":control,"latency":state.lock().unwrap().snapshot()}))
+        }).unwrap_or_default();
         value["peers"] =
             self.addresses
                 .try_lock()
@@ -792,7 +914,8 @@ impl Client {
                 .map(|addresses| {
                     addresses.peers.iter().map(|peer| {
                 let state = peer.statistics.snapshot();
-                serde_json::json!({"address": peer.address, "attempts": state["started"],
+                let route = peer.route.lock().unwrap();
+                serde_json::json!({"address": peer.endpoint.url, "control_id": route.control, "variable":route.variable,"latency":route.latency.as_ref().map(Path::snapshot), "attempts": state["started"],
                     "failed": state["failed"], "canceled": state["canceled"],
                     "duration_ms": state["duration_ms"]})
             }).collect::<Vec<_>>()
@@ -801,7 +924,7 @@ impl Client {
         value
     }
 
-    pub(crate) async fn contains(&self, address: Ipv4Addr) -> bool {
+    pub(crate) async fn contains(&self, address: Uuid) -> bool {
         self.peers()
             .await
             .is_ok_and(|peers| peers.iter().any(|peer| peer.address == address))
@@ -809,13 +932,16 @@ impl Client {
 }
 
 pub(crate) struct Session {
-    pub(crate) peer: Ipv4Addr,
+    pub(crate) peer: Uuid,
+    pub(crate) address: String,
     sender: mpsc::Sender<wire::SessionRequest>,
-    incoming: tonic::Streaming<wire::SessionReply>,
+    incoming: channel::Receiver<wire::SessionReply>,
     pub(crate) welcome: wire::Welcome,
     pub(crate) valid_until: Instant,
     last_received: Instant,
     last_sent: Instant,
+    last_probe: Instant,
+    latency: Arc<Mutex<Path>>,
     nonce: u64,
     receipts: Vec<String>,
     receipt_due: Option<Instant>,
@@ -863,6 +989,9 @@ impl Session {
             } else {
                 self.settings.push(revision.clone());
             }
+        }
+        if notice.work_available {
+            tracing::trace!(target:"mokyu::rpc::timing", peer=%self.peer, "work notice received");
         }
         self.work_available |= notice.work_available;
         self.state_changed |= notice.state_changed;
@@ -929,7 +1058,7 @@ impl Session {
     }
 
     pub(crate) fn io_deadline(&self) -> Instant {
-        let idle = self.last_sent.min(self.last_received) + Duration::from_secs(10);
+        let idle = self.last_sent.min(self.last_received).min(self.last_probe) + latency::INTERVAL;
         self.receipt_due
             .map_or(idle, |at| at.min(idle))
             .min(self.valid_until)
@@ -942,7 +1071,9 @@ impl Session {
         if self.receipt_due.is_some_and(|at| at <= Instant::now()) {
             self.flush_receipts().await?;
         }
-        if self.last_sent.min(self.last_received) + Duration::from_secs(10) <= Instant::now() {
+        if self.last_sent.min(self.last_received).min(self.last_probe) + latency::INTERVAL
+            <= Instant::now()
+        {
             self.ping().await?;
         }
         Ok(())
@@ -955,6 +1086,7 @@ impl Session {
             .checked_add(1)
             .ok_or_else(|| Status::data_loss("ping sequence exhausted"))?;
         let nonce = self.nonce;
+        self.last_probe = Instant::now();
         let deadline = self
             .valid_until
             .min(Instant::now() + Duration::from_secs(10));
@@ -966,6 +1098,10 @@ impl Session {
                 self.last_received = Instant::now();
                 match message.and_then(|r| r.message) {
                     Some(wire::session_reply::Message::Pong(pong)) if pong.nonce == nonce => {
+                        self.latency
+                            .lock()
+                            .unwrap()
+                            .record(self.last_received, self.last_received - self.last_probe);
                         return Ok(());
                     }
                     Some(wire::session_reply::Message::Notice(notice)) => {
@@ -979,6 +1115,10 @@ impl Session {
         .unwrap_or_else(|_| Err(Status::deadline_exceeded("node ping timed out")));
         operation.finish(result.is_err());
         result
+    }
+
+    pub(crate) fn policy(&self) -> Policy {
+        self.latency.lock().unwrap().policy(Instant::now())
     }
 
     pub(crate) fn take_state_change(&mut self) -> bool {
@@ -1063,6 +1203,7 @@ impl Session {
                 renew,
                 release,
                 renew_run,
+                latency_policy: self.policy().code(),
                 applied,
             }))
             .await?;
@@ -1130,63 +1271,7 @@ pub(crate) fn retryable(status: &Status) -> bool {
     matches!(
         status.code(),
         tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-    ) || transport_closed(status)
-        || (status.code() == tonic::Code::Cancelled
-        // Tonic reports its own transport deadline as Cancelled, including behind a proxy.
-        && std::iter::successors(std::error::Error::source(status), |error| error.source())
-            .any(|error| error.is::<tonic::TimeoutExpired>()))
-}
-
-fn transport_closed(status: &Status) -> bool {
-    std::iter::successors(std::error::Error::source(status), |error| error.source()).any(|error| {
-        match status.code() {
-            // Hyper cancels pending requests when their connection closes before dispatch.
-            tonic::Code::Cancelled => error
-                .downcast_ref::<hyper::Error>()
-                .is_some_and(hyper::Error::is_canceled),
-            // Tonic maps a normal HTTP/2 connection rotation to Internal.
-            tonic::Code::Internal => error.downcast_ref::<h2::Error>().is_some_and(|error| {
-                error.is_go_away()
-                    && error.is_remote()
-                    && error.reason() == Some(h2::Reason::NO_ERROR)
-            }),
-            // Tonic can retain Unknown for a connection interrupted by transport I/O.
-            tonic::Code::Unknown => error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                        | std::io::ErrorKind::UnexpectedEof
-                )
-            }),
-            _ => false,
-        }
-    })
-}
-
-fn proxy_response(
-    response: hyper::Response<tonic::body::Body>,
-) -> hyper::Response<tonic::body::Body> {
-    if response.headers().contains_key("grpc-status")
-        || (response.status() == hyper::StatusCode::OK
-            && response
-                .headers()
-                .get("content-type")
-                .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc")))
-    {
-        return response;
-    }
-    let code = match response.status().as_u16() {
-        400 => tonic::Code::Internal,
-        401 => tonic::Code::Unauthenticated,
-        403 => tonic::Code::PermissionDenied,
-        404 => tonic::Code::Unimplemented,
-        200 | 429 | 502 | 503 | 504 => tonic::Code::Unavailable,
-        _ => tonic::Code::Unknown,
-    };
-    // Discard proxy HTML before tonic can misclassify it as a protobuf decode failure.
-    Status::new(code, "control returned an HTTP gateway response").into_http()
+    )
 }
 
 pub(crate) fn lease_deadline(started: Instant, milliseconds: u64) -> Result<Instant, Status> {
@@ -1202,28 +1287,38 @@ pub(crate) fn lease_deadline(started: Instant, milliseconds: u64) -> Result<Inst
     Ok(deadline)
 }
 
-pub(crate) fn control_uri(value: &str) -> Result<hyper::Uri> {
-    let uri: hyper::Uri = value.parse().context("invalid control_url")?;
-    ensure!(
-        uri.scheme_str() == Some("https")
-            && uri
-                .path_and_query()
-                .is_none_or(|path| matches!(path.as_str(), "" | "/"))
-            && uri
-                .authority()
-                .is_some_and(|authority| !authority.as_str().contains('@'))
-            && uri.host().is_some_and(
-                |host| host.parse::<std::net::IpAddr>().is_err() && !host.contains(':')
-            )
-            && uri.port_u16() != Some(0),
-        "control_url must be an HTTPS domain origin without credentials, path or query"
-    );
-    Ok(uri)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_replacement_discards_the_previous_control_samples() {
+        let mut route = UnaryPath::default();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        route.observe(Some(a), Policy::Low);
+        let now = Instant::now();
+        for _ in 0..5 {
+            route
+                .latency
+                .as_mut()
+                .unwrap()
+                .record(now, Duration::from_millis(180));
+        }
+        assert_eq!(
+            route.latency.as_ref().unwrap().policy(now),
+            Policy::Coalesced
+        );
+        let previous = route.generation;
+        route.next_probe = Some(now + Duration::from_secs(10));
+        route.observe(Some(b), Policy::Low);
+        assert!(route.variable && route.generation != previous && route.next_probe.is_none());
+        let fresh = route.latency.as_ref().unwrap();
+        assert!(!fresh.measured(Instant::now()));
+        assert_eq!(fresh.policy(Instant::now()), Policy::Low);
+        route.observe(None, Policy::Baseline);
+        assert!(route.control.is_none() && route.latency.is_none());
+    }
 
     #[test]
     fn only_explicit_read_capacity_errors_wait_for_resources() {
@@ -1244,158 +1339,23 @@ mod tests {
     }
 
     #[test]
-    fn transport_deadlines_retry_but_server_cancellation_does_not() {
-        let timeout = Status::from_error(Box::new(tonic::TimeoutExpired(())));
-        assert_eq!(timeout.code(), tonic::Code::Cancelled);
-        assert!(retryable(&timeout));
-        assert!(!retryable(&Status::cancelled("Timeout expired")));
-        assert!(!retryable(&Status::internal("server failure")));
-        assert!(!retryable(&Status::permission_denied("revoked")));
-        assert!(!retryable(&Status::unknown("transport error")));
-        assert!(!retryable(&Status::from_error(Box::new(
-            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
-        ))));
-        assert!(!retryable(&Status::from(h2::Error::from(
-            h2::Reason::NO_ERROR
-        ))));
-        assert!(!retryable(&Status::from(h2::Error::from(
-            h2::Reason::CANCEL
-        ))));
-    }
-
-    #[tokio::test]
-    async fn transport_cancel_before_dispatch_is_retryable() -> Result<()> {
-        let (client, _server) = tokio::io::duplex(4096);
-        let (mut sender, connection) = hyper::client::conn::http2::handshake(
-            hyper_util::rt::TokioExecutor::new(),
-            hyper_util::rt::TokioIo::new(client),
-        )
-        .await?;
-        drop(connection);
-        let error = sender
-            .send_request(hyper::Request::new(tonic::body::Body::empty()))
-            .await
-            .unwrap_err();
-        assert!(error.is_canceled());
-        let status = Status::from_error(Box::new(error));
-        assert_eq!(status.code(), tonic::Code::Cancelled);
-        assert!(retryable(&status));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn interrupted_http2_connection_is_retryable() -> Result<()> {
-        let (client, server) = tokio::io::duplex(4096);
-        let (mut sender, connection) = hyper::client::conn::http2::handshake(
-            hyper_util::rt::TokioExecutor::new(),
-            hyper_util::rt::TokioIo::new(client),
-        )
-        .await?;
-        let driver = tokio::spawn(connection);
-        let request = tokio::spawn(async move {
-            sender
-                .send_request(
-                    hyper::Request::builder()
-                        .uri("http://control.example/")
-                        .body(tonic::body::Body::empty())
-                        .unwrap(),
-                )
-                .await
-        });
-        let mut server = h2::server::handshake(server).await?;
-        let _received = tokio::time::timeout(Duration::from_secs(2), server.accept())
-            .await?
-            .unwrap()?;
-        drop(server);
-        let error = tokio::time::timeout(Duration::from_secs(2), request)
-            .await??
-            .unwrap_err();
-        let status = Status::from_error(Box::new(error));
-        assert_eq!(status.code(), tonic::Code::Unknown);
-        assert!(retryable(&status), "{status:?}");
-        driver.abort();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn remote_graceful_goaway_retries_without_retrying_protocol_errors() -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-        for reason in [h2::Reason::NO_ERROR, h2::Reason::PROTOCOL_ERROR] {
-            let (client, mut server) = tokio::io::duplex(4096);
-            let (mut sender, connection) = h2::client::handshake(client).await?;
-            let driver = tokio::spawn(connection);
-            let request = hyper::Request::builder()
-                .uri("http://control.example/")
-                .body(())?;
-            let (response, _) = sender.send_request(request, true)?;
-            // Empty SETTINGS, then GOAWAY with last-stream-id zero.
-            let mut frames = vec![
-                0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            frames.extend_from_slice(&u32::from(reason).to_be_bytes());
-            server.write_all(&frames).await?;
-            let error = tokio::time::timeout(Duration::from_secs(2), response)
-                .await?
-                .unwrap_err();
-            assert!(error.is_go_away() && error.is_remote());
-            let status = Status::from(error);
-            assert_eq!(status.code(), tonic::Code::Internal);
-            assert_eq!(retryable(&status), reason == h2::Reason::NO_ERROR);
-            driver.abort();
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn proxy_errors_preserve_auth_failures_and_allow_bounded_failover() {
-        for (http, code) in [
-            (200, 14),
-            (400, 13),
-            (401, 16),
-            (403, 7),
-            (404, 12),
-            (429, 14),
-            (502, 14),
-            (503, 14),
-            (504, 14),
+    fn only_interrupted_streams_and_deadlines_retry() {
+        assert!(retryable(&super::super::transport::message::io(
+            std::io::Error::from(std::io::ErrorKind::UnexpectedEof)
+        )));
+        assert!(retryable(&Status::deadline_exceeded("control deadline")));
+        for closed in [
+            Status::cancelled("cancelled by control"),
+            Status::internal("server failure"),
+            Status::data_loss("invalid frame"),
+            Status::permission_denied("revoked"),
         ] {
-            let response = hyper::Response::builder()
-                .status(http)
-                .header("content-type", "text/html")
-                .body(tonic::body::Body::empty())
-                .unwrap();
-            assert_eq!(
-                proxy_response(response).headers()["grpc-status"],
-                code.to_string()
-            );
+            assert!(!retryable(&closed));
         }
-        let response = Status::permission_denied("revoked").into_http();
-        assert_eq!(proxy_response(response).headers()["grpc-status"], "7");
-        let response = hyper::Response::builder()
-            .header("content-type", "application/grpc+proto")
-            .body(tonic::body::Body::empty())
-            .unwrap();
-        assert!(
-            !proxy_response(response)
-                .headers()
-                .contains_key("grpc-status")
-        );
     }
 
     #[test]
     fn control_identity_and_monotonic_lease_boundaries() {
-        assert!(control_uri("https://control.example:443/").is_ok());
-        for invalid in [
-            "http://control.example",
-            "https://127.0.0.1",
-            "https://[::1]",
-            "https://u:p@control.example",
-            "https://control.example/rpc",
-            "https://control.example/?x=1",
-            "https://control.example:0",
-        ] {
-            assert!(control_uri(invalid).is_err(), "{invalid}");
-        }
         let started = Instant::now() - Duration::from_secs(30);
         assert!(lease_deadline(started, 90_000).unwrap() <= started + Duration::from_secs(88));
         assert!(lease_deadline(started, 10_000).is_err());

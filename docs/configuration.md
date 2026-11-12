@@ -4,6 +4,8 @@
 
 未知字段、错误类型、超范围数值和无法满足本机内存预算的配置会拒绝启动。保存需要重启的字段时只显示 `restart_required`，新值不会阻塞请求，也不会在当前进程中假装已经生效。
 
+群集节点通过 `GET /api/v1/node/controls` 发现 control。control、data 和 node 配置 `instance.node_url` 与 `instance.listen_node`。独立 worker 可以只建立出站连接。
+
 ## database
 
 | 字段 | 默认值 | 说明 |
@@ -27,7 +29,7 @@
 
 最低兼容版本不代表推荐部署版本。新部署建议选择仍在维护的稳定版或 LTS，并安装该系列最新补丁。
 
-单主控群集由主容器独占元数据库，SQLite 文件仅挂载到主容器。多控制节点群集由 control 连接 PostgreSQL。data/worker/node 通过 `instance.control_url` 调用 gRPC，数据库不必向这些节点开放。Mokyu 不执行 PostgreSQL 故障转移，数据库高可用由部署环境提供。
+单主控群集由主容器独占元数据库，SQLite 文件仅挂载到主容器。多控制节点群集由 control 连接 PostgreSQL。data/worker/node 从 `instance.control_url` 读取 control 宣告，再通过节点端口调用 RPC，数据库不必向这些节点开放。Mokyu 不执行 PostgreSQL 故障转移，数据库高可用由部署环境提供。
 
 SQLite 使用 WAL、外键和默认 FULL 同步，数据库及其 `-wal`、`-shm` 文件必须位于可写的本地持久文件系统，不支持网络共享盘。默认文件是 `/data/mokyu.db`；新建数据库和锁文件权限为 `0600`，新建父目录为 `0755`。一个数据库文件只允许一个 Mokyu 实例，符号链接按实际路径识别，数据库硬链接被拒绝。文件被替换或运行锁丢失时进程退出。
 
@@ -63,7 +65,7 @@ SQLite 的运行设置 `io.sqlite_synchronous` 可选 `full`（默认）、`norm
 | `instance.deployment_key` | 单容器/control 必填 | `mokyu tool keygen` 生成的 64 字符部署密钥，同一部署保持不变；data/worker/node 禁止配置 |
 | `instance.control_url` | data/worker/node 必填 | HTTPS 域名源地址，可含端口；不接受 IP 字面量、用户信息、路径或查询串；单容器/control 禁止配置 |
 | `instance.name` | 单容器为 `single` | control 必填部署内唯一名称；data/worker/node 由 `cluster create` 指定名称 |
-| `instance.listen_control` | single/control：`0.0.0.0:9002`；data/worker/node：`127.0.0.1:9002` | 单容器管理 HTTP；control 同端口提供管理 HTTP 与节点 gRPC；data/worker/node 只提供本机状态与 CLI status |
+| `instance.listen_control` | single/control：`0.0.0.0:9002`；data/worker/node：`127.0.0.1:9002` | 单容器管理 HTTP；control 提供管理 HTTP 和只读节点宣告；data/worker/node 只提供本机状态与 CLI status |
 | `instance.listen_web` | `0.0.0.0:9001` | 公共读 Web 监听 |
 | `instance.listen_s3` | `0.0.0.0:9000` | S3 监听 |
 | `instance.data_path` | `/data` | 本节点目录，保存 pending、cache 和锁，群集角色另保存 node.json |
