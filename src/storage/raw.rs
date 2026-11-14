@@ -11,8 +11,8 @@ use object_store::{
 };
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
     sync::atomic::Ordering,
-    sync::{Arc, Mutex},
 };
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -24,17 +24,18 @@ pub(crate) struct LocalWriter<'a> {
     file: tokio::fs::File,
     temporary: PathBuf,
     destination: PathBuf,
+    location: Uuid,
     size: u64,
     buffer: Vec<u8>,
     hash: Option<blake3::Hasher>,
-    pending: Arc<Mutex<u64>>,
     floor: u64,
     prepared: bool,
     retained: bool,
     buffered: bool,
+    _mutation: Option<super::data_space::Reservation>,
     _target: Arc<StoreBackend>,
-    _permit: StorePermit,
-    _global: resource_gate::Permit,
+    _permit: Arc<StorePermit>,
+    _global: Arc<resource_gate::Permit>,
 }
 
 pub(crate) async fn sync_directory(path: &Path) -> Result<()> {
@@ -89,14 +90,35 @@ impl LocalWriter<'_> {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        let _space = super::local::Space::claim(
+        let mut space = self.storage.disk.reserve_space(
             self.destination.parent().unwrap(),
             self.floor,
             self.buffer.len() as u64,
-            &self.pending,
         )?;
-        self.file.write_all(&self.buffer).await?;
-        self.file.flush().await?;
+        space.observe(vec![self.temporary.clone()])?;
+        if self.storage.disk.data.is_none() {
+            self.file.write_all(&self.buffer).await?;
+            self.file.flush().await?;
+            self.buffer.clear();
+            return Ok(());
+        }
+        let mut file = self.file.try_clone().await?;
+        let buffer = std::mem::take(&mut self.buffer);
+        let ownership = (
+            self._permit.clone(),
+            self._global.clone(),
+            self.storage.physical_pin(self.location),
+        );
+        self.buffer = tokio::spawn(async move {
+            let _ownership = ownership;
+            let _space = space;
+            #[cfg(feature = "fault-injection")]
+            crate::faults::point("data-directory-write").await;
+            file.write_all(&buffer).await?;
+            file.flush().await?;
+            Ok::<_, anyhow::Error>(buffer)
+        })
+        .await??;
         self.buffer.clear();
         Ok(())
     }
@@ -303,6 +325,10 @@ impl Storage {
             .raw_writer(storage, source, location, declared, false)
             .await?;
         Ok(match writer {
+            RawWriter::Native(mut writer) => {
+                writer.external();
+                RawWriter::Native(writer)
+            }
             RawWriter::Remote(writer) if size >= PART_SIZE as i64 => {
                 let part_size = replay_part_size(size as u64, parts)?;
                 // Avoid rereading when the existing bounded writer sends as few requests.
@@ -341,13 +367,18 @@ impl Storage {
         Ok(self.store_backend(storage)?.is_local)
     }
 
+    pub(crate) fn is_native(&self, storage: Uuid) -> Result<bool> {
+        Ok(self.store_backend(storage)?.native.is_some())
+    }
+
     pub(crate) fn raw_buffered(&self, storage: Uuid) -> Result<bool> {
         let target = self.store_backend(storage)?;
         Ok(self.buffers_raw(storage, &target))
     }
 
     fn buffers_raw(&self, storage: Uuid, target: &StoreBackend) -> bool {
-        !self.write_overdue(storage, &target.profile)
+        target.native.is_none()
+            && !self.write_overdue(storage, &target.profile)
             && !self.cluster_mode
             && (target.is_local || target.profile.upload_cache)
             && matches!(
@@ -396,7 +427,7 @@ impl Storage {
         if buffered && !recorded_buffered {
             self.raw_store.buffer(source).await?;
         }
-        if cache && !target.is_local && target.profile.upload_cache {
+        if cache && !target.is_local && target.native.is_none() && target.profile.upload_cache {
             remote_size(declared.unwrap_or(0).max(0) as u64)?;
             return Ok(RawWriter::Pending(
                 super::raw_upload::Writer::new(self, storage, source, location, buffered, declared)
@@ -425,6 +456,20 @@ impl Storage {
             } else {
                 None
             };
+            if let Some(native) = &target.native {
+                return Ok(RawWriter::Native(super::native::raw::Writer::new(
+                    self.clone(),
+                    target.clone(),
+                    native.clone(),
+                    source,
+                    location,
+                    declared,
+                    hash,
+                    fill,
+                    permit,
+                    global,
+                )));
+            }
             return Ok(RawWriter::Remote(RemoteWriter {
                 storage: self,
                 source,
@@ -463,10 +508,10 @@ impl Storage {
             file,
             temporary,
             destination: destination.clone(),
+            location,
             size: 0,
             buffer: Vec::with_capacity(BUFFER),
             hash,
-            pending: self.disk.space_for(destination.parent().unwrap())?,
             floor: crate::config::bytes(
                 target
                     .profile
@@ -477,9 +522,10 @@ impl Storage {
             prepared: false,
             retained: false,
             buffered,
+            _mutation: self.disk.mutation()?,
             _target: target,
-            _permit: permit,
-            _global: global,
+            _permit: Arc::new(permit),
+            _global: Arc::new(global),
         };
         Ok(RawWriter::Local(writer))
     }
@@ -525,7 +571,7 @@ impl Storage {
         }
         let mut reader = self.raw_reader_uncached(source, false).await?;
         let _cpu = self.cpu.acquire().await?;
-        let mut pages = verify_manifest(&mut reader.file, source, None, &self.disk.root).await?;
+        let mut pages = verify_manifest(&mut reader.file, source, None, &self.disk).await?;
         drop(_cpu);
         while let Some(group) = pages.next().await? {
             self.raw_store.put_pages(source.id, &group).await?;
@@ -706,7 +752,7 @@ impl Storage {
             self.backend_gets.fetch_add(1, Ordering::Relaxed);
             RawFile::Local(file)
         } else {
-            ensure!(source.medium == "shared_s3", "raw source medium changed");
+            ensure!(source.medium == "shared", "raw source medium changed");
             RawFile::remote(
                 target.backend.clone(),
                 source,
@@ -765,19 +811,21 @@ impl Storage {
             self.remove_raw_checkpoint(source.location_id).await?;
             let _permit = target.controls.acquire().await?;
             let key = remote_path(source.address());
-            target
-                .streaming
-                .as_ref()
-                .context("S3 streaming backend is missing")?
-                .abort_pending_multipart(
-                    &key,
-                    target
-                        .multipart
-                        .as_deref()
-                        .context("S3 multipart backend is missing")?,
-                    self.raw_store.upload_id(source.id).await?.as_deref(),
-                )
-                .await?;
+            if target.native.is_none() {
+                target
+                    .streaming
+                    .as_ref()
+                    .context("S3 streaming backend is missing")?
+                    .abort_pending_multipart(
+                        &key,
+                        target
+                            .multipart
+                            .as_deref()
+                            .context("S3 multipart backend is missing")?,
+                        self.raw_store.upload_id(source.id).await?.as_deref(),
+                    )
+                    .await?;
+            }
             match target.backend.delete(&key).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(error) => return Err(error.into()),
@@ -797,7 +845,7 @@ impl Storage {
         }
         let _permit = target.controls.acquire().await?;
         for file in [destination.clone(), destination.with_extension("part")] {
-            match tokio::fs::remove_file(file).await {
+            match self.disk.remove_committed(file).await {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -823,9 +871,9 @@ pub(crate) async fn verify_manifest(
     file: &mut RawFile,
     source: &RawSource,
     cache: Option<&mut Option<super::raw_cache::Write>>,
-    root: &Path,
+    disk: &Arc<super::Disk>,
 ) -> Result<super::raw_manifest::Verified> {
-    let mut spool = super::raw_manifest::Spool::new(root);
+    let mut spool = super::raw_manifest::Spool::new(&disk.root, Some(disk.clone()));
     verify(file, source, cache, Some(&mut spool)).await?;
     spool.finish().await
 }
@@ -912,6 +960,7 @@ pub(crate) fn remote_path(id: Uuid) -> ObjectPath {
 }
 
 pub(crate) enum RawWriter<'a> {
+    Native(super::native::raw::Writer),
     Memory(Uuid, super::local_memory::Writer),
     Local(LocalWriter<'a>),
     Pending(super::raw_upload::Writer),
@@ -929,6 +978,9 @@ impl RawWriter<'_> {
     }
 
     pub fn may_reuse_source(&self) -> bool {
+        if let Self::Native(writer) = self {
+            return writer.may_reuse();
+        }
         !matches!(
             self,
             Self::Local(_) | Self::Memory(..) | Self::Remote(RemoteWriter { hash: None, .. })
@@ -1055,11 +1107,16 @@ impl RemoteWriter<'_> {
 }
 
 impl RawWriter<'_> {
-    pub async fn reuse(&self, stream: Id, digest: &[u8]) -> Result<bool> {
+    pub async fn reuse(&mut self, stream: Id, digest: &[u8]) -> Result<bool> {
+        if let Self::Native(writer) = self {
+            return writer.reuse(stream, digest).await;
+        }
         let writer = match self {
             Self::Remote(writer) => writer,
             Self::Replay(replay) => &replay.writer,
-            Self::Local(_) | Self::Memory(..) | Self::Pending(_) => return Ok(false),
+            Self::Local(_) | Self::Memory(..) | Self::Pending(_) | Self::Native(_) => {
+                return Ok(false);
+            }
         };
         let Some(hash) = &writer.hash else {
             return Ok(false);
@@ -1091,6 +1148,7 @@ impl RawWriter<'_> {
 
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
         match self {
+            Self::Native(writer) => writer.write(data).await,
             Self::Memory(_, writer) => {
                 if !writer.external {
                     writer.buffer.append(data)?;
@@ -1169,7 +1227,7 @@ impl RawWriter<'_> {
         }
     }
     pub async fn finish(
-        self,
+        mut self,
         stream: Id,
         expected: u64,
         digest: &[u8],
@@ -1189,6 +1247,7 @@ impl RawWriter<'_> {
         received: Option<Bytes>,
     ) -> Result<super::raw_upload::Written> {
         match self {
+            Self::Native(writer) => writer.finish(expected, digest, None).await,
             Self::Memory(location, writer) => {
                 let data = if writer.external {
                     writer
@@ -1328,7 +1387,7 @@ impl RawWriter<'_> {
     }
 
     pub async fn finish_replay<'a>(
-        self,
+        mut self,
         stream: Id,
         expected: u64,
         digest: &[u8],
@@ -1338,6 +1397,11 @@ impl RawWriter<'_> {
     ) -> Result<super::raw_upload::Written> {
         if self.reuse(stream, digest).await? {
             return Ok(super::raw_upload::Written::Reused);
+        }
+        if let Self::Native(writer) = self {
+            return writer
+                .finish(expected, digest, Some(input(0..expected)))
+                .await;
         }
         let Self::Replay(mut replay) = self else {
             return self.finish_received(stream, expected, digest, None).await;

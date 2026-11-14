@@ -31,12 +31,12 @@ pub(in super::super) fn node_read_pending(ids: &[Id]) -> Rows<'_, (Id, Option<Uu
     sqlx::query_as("SELECT p.chunk_id,COALESCE(p.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' LIMIT 1)) FROM pending_uploads p WHERE p.chunk_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) ORDER BY p.chunk_id").bind(Json(ids))
 }
 pub(in super::super) fn node_read_fragments(ids: &[Id]) -> Rows<'_, NodeReadFragment> {
-    sqlx::query_as("SELECT f.id,f.location_id AS fragment_location,f.size,f.hash,f.staging_storage_id,f.staging_object_key,f.file_id,f.file_offset,m.storage_id AS file_storage,CASE WHEN m.source_id IS NOT NULL THEN m.id END AS raw_source,COALESCE(m.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' LIMIT 1)) AS node_id FROM fragments f LEFT JOIN multipart_files m ON m.id=f.file_id WHERE f.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) ORDER BY f.id").bind(Json(ids))
+    sqlx::query_as("SELECT f.id,f.location_id AS fragment_location,f.size,f.hash,f.staging_storage_id,f.staging_object_key,f.file_id,f.file_offset,m.storage_id AS file_storage,CASE WHEN m.source_id IS NOT NULL THEN m.id END AS raw_source,COALESCE((SELECT t.node_id FROM multipart_tails t WHERE t.fragment_id=f.id),m.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' LIMIT 1)) AS node_id FROM fragments f LEFT JOIN multipart_files m ON m.id=f.file_id WHERE f.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?)) ORDER BY f.id").bind(Json(ids))
 }
 pub(in super::super) fn node_read_storages(
     ids: &[Uuid],
 ) -> Rows<'_, crate::storage::model::Record> {
-    sqlx::query_as("SELECT s.* FROM storages s JOIN storage_profiles p ON p.storage_id=s.id WHERE s.id IN (SELECT unhex(value) FROM json_each(?)) AND s.enabled AND s.type='s3' ORDER BY s.id").bind(Json(ids.iter().map(|id|id.simple().to_string()).collect::<Vec<_>>()))
+    sqlx::query_as("SELECT s.* FROM storages s JOIN storage_profiles p ON p.storage_id=s.id WHERE s.id IN (SELECT unhex(value) FROM json_each(?)) AND s.enabled AND s.type IN ('s3','mokyu') ORDER BY s.id").bind(Json(ids.iter().map(|id|id.simple().to_string()).collect::<Vec<_>>()))
 }
 pub(in super::super) fn node_read_profiles(
     ids: &[Uuid],

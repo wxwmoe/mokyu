@@ -3,12 +3,9 @@ use super::{
     pool::{Call, Incoming, Pool},
 };
 use crate::{
-    cluster::{
-        IdentityFile,
-        directory::{self, Discovery},
-    },
+    cluster::{IdentityFile, directory},
     config::{Budget, Instance},
-    rpc::wire,
+    rpc::{client::Client, wire},
 };
 use anyhow::{Context, Result, ensure};
 use std::{sync::Arc, time::Duration};
@@ -20,20 +17,27 @@ use tokio::{
 };
 use tonic::Status;
 
+#[derive(Clone)]
+pub(crate) enum Services {
+    None,
+    Storage(Arc<crate::node::storage::server::Service>),
+}
+
 pub(crate) async fn run(
     instance: &Instance,
     file: IdentityFile,
     pool: Arc<Pool>,
     mut calls: Incoming,
     budget: &Budget,
-    discovery: Arc<Discovery>,
+    client: Arc<Client>,
+    services: Services,
 ) -> Result<()> {
     let monitor = super::rotation::monitor(
         instance,
         file.clone(),
         None,
         Some(pool.clone()),
-        Some(discovery.as_ref()),
+        Some(client.discovery.as_ref()),
     );
     tokio::pin!(monitor);
     let file = Arc::new(file);
@@ -53,15 +57,15 @@ pub(crate) async fn run(
         tokio::select! {
             result = &mut monitor => return result,
             _ = maintenance.tick() => pool.maintain(),
-            Some(call) = calls.control.recv() => { tasks.spawn(dispatch(call)); }
-            Some(call) = calls.data.recv() => { tasks.spawn(dispatch(call)); }
+            Some(call) = calls.control.recv() => { tasks.spawn(handle(services.clone(),call)); }
+            Some(call) = calls.data.recv() => { tasks.spawn(handle(services.clone(),call)); }
             socket = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                 let (socket,_) = socket?;
                 let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
-                let (file, discovery,pool) = (file.clone(),discovery.clone(),pool.clone());
+                let (file,client,pool) = (file.clone(),client.clone(),pool.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
-                    if let Err(error) = accept(socket,&file,&discovery,&pool).await {
+                    if let Err(error) = accept(socket,&file,&client,&pool).await {
                         tracing::debug!(%error,"node connection refused");
                     }
                 });
@@ -74,34 +78,49 @@ pub(crate) async fn run(
 async fn accept(
     socket: TcpStream,
     file: &IdentityFile,
-    discovery: &Discovery,
+    client: &Client,
     pool: &Arc<Pool>,
 ) -> Result<()> {
     let link = noise::accept(socket, file).await?;
-    ensure!(
-        link.pooled && matches!(link.peer.claims.role.as_str(), "control" | "single_control"),
-        "expected an authorized control"
-    );
-    let controls = discovery.controls(file, false).await?;
-    ensure!(
-        controls.iter().any(|e| e.certificate == link.peer),
-        "control is absent from the current announcement"
-    );
+    ensure!(link.pooled, "native session required");
+    if matches!(link.peer.claims.role.as_str(), "control" | "single_control") {
+        let controls = client.discovery.controls(file, false).await?;
+        ensure!(
+            controls.iter().any(|e| e.certificate == link.peer),
+            "control is absent from the current announcement"
+        );
+    } else {
+        client
+            .resolve_peer(link.peer.claims.node_id, Some(&link.peer))
+            .await?;
+    }
     pool.attach(link, file, false, 1).await?;
     Ok(())
 }
 
-pub(crate) async fn dispatch(mut call: Call) {
-    let handle = async {
-        let number = call.stream.read_u16().await.map_err(message::io)?;
-        if i32::from(number) != wire::NodeMethod::NodeTransportEcho as i32 {
-            return Err(Status::unimplemented("unsupported node call"));
-        }
-        echo(&mut call.stream).await
+#[cfg(test)]
+pub(crate) async fn dispatch(call: Call) {
+    handle(Services::None, call).await
+}
+
+pub(crate) async fn handle(services: Services, mut call: Call) {
+    use wire::NodeMethod;
+    let Ok(Ok(number)) = tokio::time::timeout(Duration::from_secs(5), call.stream.read_u16()).await
+    else {
+        return;
     };
-    let result = tokio::time::timeout(Duration::from_secs(10), handle)
-        .await
-        .unwrap_or_else(|_| Err(Status::deadline_exceeded("node request timed out")));
+    let method = NodeMethod::try_from(i32::from(number)).ok();
+    let result = match (services, method) {
+        (_, Some(NodeMethod::NodeTransportEcho)) => {
+            tokio::time::timeout(Duration::from_secs(10), echo(&mut call.stream))
+                .await
+                .unwrap_or_else(|_| Err(Status::deadline_exceeded("node echo timed out")))
+        }
+        (Services::Storage(service), Some(method)) if number >> 8 == 0x0a => {
+            return service.handle(method, call).await;
+        }
+        _ => Err(Status::unimplemented("unsupported node call")),
+    };
     if let Err(error) = result {
         let _ = message::status(&mut call.stream, &error).await;
     }

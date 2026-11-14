@@ -1,5 +1,27 @@
+#[path = "../../shared/node_handoff.rs"]
+mod node_handoff;
 #[path = "../../shared/node/rotation.rs"]
 mod node_rotation;
+#[path = "../../shared/storage_backup.rs"]
+mod storage_backup;
+#[path = "../../shared/storage_capacity.rs"]
+mod storage_capacity;
+#[path = "../../shared/storage_cluster.rs"]
+mod storage_cluster;
+#[path = "../../shared/storage_journal.rs"]
+mod storage_journal;
+#[path = "../../shared/storage_native.rs"]
+mod storage_native;
+#[path = "../../shared/storage_payload.rs"]
+mod storage_payload;
+#[path = "../../shared/storage_recovery.rs"]
+mod storage_recovery;
+#[path = "../../shared/storage_repair.rs"]
+mod storage_repair;
+#[path = "../../shared/storage_runs.rs"]
+mod storage_runs;
+#[path = "../../shared/upload_staging.rs"]
+mod upload_staging;
 pub(crate) const USER_LOCK: i64 = 734922709851002;
 
 mod connection;
@@ -65,6 +87,7 @@ use std::sync::Arc;
 pub(crate) use connection::connect;
 
 pub(crate) struct Backend {
+    drain_cursor: tokio::sync::Mutex<uuid::Uuid>,
     control_epoch: Option<(i64, i32)>,
     database_info: Option<crate::model::runtime::DatabaseInfo>,
     pool: PgPool,
@@ -77,6 +100,7 @@ pub(crate) struct Backend {
 impl Backend {
     pub(crate) fn new(pool: PgPool, owner: PgConnection, single: bool) -> Self {
         Self {
+            drain_cursor: Default::default(),
             control_epoch: None,
             database_info: None,
             pool,
@@ -210,6 +234,8 @@ fn stores(backend: Arc<Backend>) -> crate::model::Stores {
         node_requests: backend.clone(),
         node_work: backend.clone(),
         node_sessions: backend.clone(),
+        storage_clusters: backend.clone(),
+        storage_payloads: backend.clone(),
         node_inventory: backend.clone(),
         cluster: Some(backend.clone()),
         metrics: backend.clone(),

@@ -24,7 +24,6 @@ pub(crate) trait NodeSessions: Send + Sync {
     async fn pin_node_key(&self, state: &NodeState, key: &Key, public: &str) -> Result<()>;
     async fn control_directory(&self) -> Result<Vec<(i64, Option<String>)>>;
     async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>>;
-
     async fn announce_node_endpoint(
         &self,
         state: &NodeState,
@@ -36,6 +35,17 @@ pub(crate) trait NodeSessions: Send + Sync {
         claims: &crate::cluster::certificate::Claims,
         key: &Key,
     ) -> Result<NodeState>;
+    async fn control_handoff(
+        &self,
+        state: &NodeState,
+        key: &Key,
+    ) -> Result<Option<super::node::HandoffRow>>;
+    async fn handoff(
+        &self,
+        principal: &Principal,
+        node: Uuid,
+        input: Option<super::node::HandoffInput>,
+    ) -> Result<super::node::Handoff>;
     async fn provision_node(
         &self,
         principal: &Principal,

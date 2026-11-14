@@ -53,6 +53,13 @@ pub(crate) mod session;
 pub(crate) mod settings;
 pub(crate) mod source;
 pub(crate) mod storage;
+pub(crate) mod storage_backup;
+pub(crate) mod storage_cluster;
+pub(crate) mod storage_native;
+pub(crate) mod storage_payload;
+pub(crate) mod storage_recovery;
+pub(crate) mod storage_repair;
+pub(crate) mod storage_transfer;
 mod stream;
 pub(crate) mod task;
 pub(crate) mod tiering;
@@ -86,6 +93,11 @@ pub(crate) fn error(source: &anyhow::Error) -> Option<Error> {
     source
         .downcast_ref::<Error>()
         .copied()
+        .or_else(|| {
+            source
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<Error>().copied())
+        })
         .or_else(|| postgres::error(source))
         .or_else(|| backend::mysql::error(source))
         .or_else(|| backend::sqlite::error(source))
@@ -105,6 +117,8 @@ pub(crate) use stream::{
 pub(crate) use task::{TaskClaim, TaskControlStore, TaskExecutionStore, TaskFinish, TaskRecord};
 
 pub(crate) struct Stores {
+    pub(crate) storage_clusters: Arc<dyn storage_cluster::StorageClusters>,
+    pub(crate) storage_payloads: Arc<dyn storage_payload::StoragePayloads>,
     pub(crate) mirroring: Arc<dyn mirroring::MirroringStore>,
     pub(crate) journal: Arc<dyn journal::JournalStore>,
     pub(crate) integrity_rates: Arc<crate::storage::rate::IntegrityRates>,

@@ -40,13 +40,8 @@ struct PreparedStorage {
 
 impl PreparedStorage {
     async fn insert(&self, tx: &mut Transaction<'_, Sqlite>) -> Result<()> {
-        if self.record.r#type == "local" {
-            let (_, mode) = queries::storage_deployment().fetch_one(&mut **tx).await?;
-            ensure!(
-                mode == "single",
-                s3s::s3_error!(InvalidArgument, "local storage requires single mode")
-            );
-        }
+        let (_, mode) = queries::storage_deployment().fetch_one(&mut **tx).await?;
+        self.record.validate_mode(&mode)?;
         validate_block_key(tx, self.key).await?;
         queries::insert_storage_record(&self.record, self.key)
             .execute(&mut **tx)
@@ -56,7 +51,7 @@ impl PreparedStorage {
             self.read,
             self.upload,
             self.control,
-            self.record.r#type == "s3",
+            self.record.r#type != "local",
         )
         .execute(&mut **tx)
         .await?;
@@ -115,6 +110,7 @@ impl StorageInitializer for StorageInitialization {
         let prepared = self.prepared.take().context("storage was not prepared")?;
         let mut tx = self.write.begin_with(queries::BEGIN_WRITE).await?;
         prepared.insert(&mut tx).await?;
+        super::super::storage_native::initialized(&mut tx, &prepared.record).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -211,7 +207,7 @@ impl StorageUpdate for StorageModification {
                 if record.r#type == "local" {
                     "local"
                 } else {
-                    "shared_s3"
+                    "shared"
                 },
             )
             .execute(&mut *tx)

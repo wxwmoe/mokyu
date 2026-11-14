@@ -1,4 +1,4 @@
--- Generated from the complete sqlite migration chain through 20261112120000.
+-- Generated from the complete sqlite migration chain through 20261114060500.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 PRAGMA defer_foreign_keys = ON;
@@ -639,7 +639,7 @@ CREATE TABLE journal_snapshots (
     lease_until INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
     retry_after INTEGER,
-    error_detail TEXT,
+    error_detail TEXT, checkpoint_body BLOB, checkpoint_size INTEGER NOT NULL DEFAULT 0,
     UNIQUE (storage_id,id)
 ) STRICT, WITHOUT ROWID;
 
@@ -767,6 +767,15 @@ CREATE TABLE mokyu_meta (
     CHECK (deployment_mode IN ('single', 'single_control')), deployment_mode_revision INTEGER NOT NULL DEFAULT 1
     CHECK (deployment_mode_revision > 0), control_epoch INTEGER NOT NULL DEFAULT 0 CHECK (control_epoch >= 0), remote_work INTEGER NOT NULL DEFAULT 0 CHECK(remote_work IN (0,1)), node_directory_revision INTEGER NOT NULL DEFAULT 1) STRICT;
 
+CREATE TABLE multipart_carriers (
+    location_id BLOB NOT NULL PRIMARY KEY,
+    upload_id BLOB REFERENCES uploads(id) ON DELETE SET NULL,
+    stream_id INTEGER REFERENCES streams(id) ON DELETE SET NULL,
+    storage_id BLOB NOT NULL REFERENCES storages(id),
+    created_at INTEGER NOT NULL,
+    UNIQUE(upload_id,stream_id)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE multipart_files (
     id BLOB NOT NULL PRIMARY KEY CHECK (length(id)=16),
     upload_id BLOB REFERENCES uploads(id) ON DELETE SET NULL,
@@ -775,6 +784,21 @@ CREATE TABLE multipart_files (
     reclaim_pending INTEGER NOT NULL DEFAULT 0 CHECK (reclaim_pending IN (0,1)),
     state TEXT NOT NULL DEFAULT 'open' CHECK (state IN ('open','sealed','deleting'))
 , node_id BLOB, part_stream INTEGER, request_hash BLOB) STRICT, WITHOUT ROWID;
+
+CREATE TABLE multipart_tails (
+    fragment_id INTEGER NOT NULL PRIMARY KEY,
+    upload_id BLOB NOT NULL,
+    node_id BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    object_key TEXT NOT NULL UNIQUE,
+    requested INTEGER NOT NULL DEFAULT FALSE,
+    token BLOB,
+    retry_at INTEGER NOT NULL DEFAULT 0,
+    source_error TEXT,
+    FOREIGN KEY (fragment_id) REFERENCES fragments(id) ON DELETE CASCADE,
+    FOREIGN KEY (upload_id) REFERENCES uploads(id) ON DELETE CASCADE,
+    FOREIGN KEY (node_id) REFERENCES nodes(id)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE native_part_reads (
     token BLOB NOT NULL PRIMARY KEY,
@@ -838,6 +862,14 @@ CREATE TABLE node_completions (
     conditions TEXT NOT NULL,
     summary TEXT NOT NULL,
     FOREIGN KEY (upload_id) REFERENCES uploads(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE node_handoffs (
+    node_id BLOB PRIMARY KEY,
+    operation BLOB NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    state TEXT NOT NULL CHECK(state IN ('serving','preparing','offline_ready','resuming')),
+    FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE node_key_rotations (
@@ -1037,18 +1069,19 @@ CREATE TABLE node_writes (
     FOREIGN KEY (stream_id) REFERENCES streams(id) ON DELETE SET NULL
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE nodes (
-    id BLOB NOT NULL PRIMARY KEY CHECK (length(id)=16),
+CREATE TABLE "nodes" (
+    id BLOB NOT NULL PRIMARY KEY CHECK(length(id)=16),
     name TEXT NOT NULL UNIQUE,
-    role TEXT NOT NULL CHECK (role IN ('control','data','worker','node')),
-    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
-    credential_generation INTEGER NOT NULL CHECK (credential_generation>0),
+    role TEXT NOT NULL CHECK(role IN ('control','data','worker','node','storage')),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+    credential_generation INTEGER NOT NULL CHECK(credential_generation>0),
     credential_encrypted BLOB,
-    run_state TEXT CHECK (run_state IS NULL OR json_valid(run_state)),
-    report TEXT CHECK (report IS NULL OR json_valid(report)),
+    run_state TEXT CHECK(run_state IS NULL OR json_valid(run_state)),
+    report TEXT CHECK(report IS NULL OR json_valid(report)),
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
-    last_seen_at INTEGER
-, reported_at INTEGER, data_region TEXT, data_url TEXT, node_public_key TEXT, key_generation INTEGER, node_endpoint TEXT, endpoint_generation INTEGER) STRICT, WITHOUT ROWID;
+    last_seen_at INTEGER,
+    reported_at INTEGER
+, data_region TEXT, data_url TEXT, node_public_key TEXT, key_generation INTEGER, node_endpoint TEXT, endpoint_generation INTEGER) STRICT, WITHOUT ROWID;
 
 CREATE TABLE nonce_counters (
     block_key_id BLOB NOT NULL REFERENCES managed_keys(id),
@@ -1063,10 +1096,10 @@ CREATE TABLE nonce_observations (
     revision INTEGER NOT NULL CHECK(revision > 0)
 ) WITHOUT ROWID;
 
-CREATE TABLE notification_consumers (
+CREATE TABLE "notification_consumers" (
     node_id BLOB NOT NULL PRIMARY KEY,
     generation BLOB NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('control','data','worker','node')),
+    role TEXT NOT NULL CHECK (role IN ('control','data','worker','node','storage')),
     expires_at INTEGER NOT NULL,
     FOREIGN KEY (node_id) REFERENCES nodes(id) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
@@ -1357,12 +1390,12 @@ CREATE TABLE raw_ranges (
     PRIMARY KEY (stream_id,offset_bytes)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE raw_sources (
+CREATE TABLE "raw_sources" (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     location_id BLOB NOT NULL UNIQUE CHECK(length(location_id)=16),
     storage_id BLOB NOT NULL REFERENCES storages(id),
     owner_stream INTEGER REFERENCES streams(id) ON DELETE SET NULL,
-    medium TEXT NOT NULL DEFAULT 'local' CHECK (medium IN ('local','memory','shared_s3')),
+    medium TEXT NOT NULL DEFAULT 'local' CHECK (medium IN ('local','memory','shared')),
     durability TEXT NOT NULL DEFAULT 'durable' CHECK (durability IN ('durable','buffered','volatile')),
     boot_id BLOB CHECK (boot_id IS NULL OR length(boot_id)=16),
     state TEXT NOT NULL DEFAULT 'writing' CHECK (state IN ('writing','ready','unavailable','deleting')),
@@ -1548,11 +1581,167 @@ CREATE TABLE staging_objects (
     FOREIGN KEY (storage_id) REFERENCES storages(id)
 ) STRICT, WITHOUT ROWID;
 
+CREATE TABLE storage_backup_discards (
+    media_id BLOB NOT NULL,
+    fragment_id BLOB NOT NULL,
+    receipt TEXT NOT NULL CHECK(json_valid(receipt)),
+    ready_at INTEGER NOT NULL,
+    token BLOB,
+    removed INTEGER NOT NULL DEFAULT FALSE,
+    PRIMARY KEY(media_id,fragment_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_backup_files (
+    backup_id BLOB NOT NULL,
+    sequence INTEGER NOT NULL,
+    shard INTEGER NOT NULL,
+    media_id BLOB NOT NULL,
+    receipt TEXT NOT NULL CHECK(json_valid(receipt)),
+    verified_at INTEGER,
+    PRIMARY KEY(backup_id,sequence,shard),
+    CONSTRAINT storage_backup_file_slot FOREIGN KEY(backup_id) REFERENCES storage_backups(id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_backup_moves (
+    job_id BLOB NOT NULL,
+    backup_id BLOB NOT NULL,
+    sequence INTEGER NOT NULL,
+    shard INTEGER NOT NULL,
+    receipt TEXT NOT NULL CHECK(json_valid(receipt)),
+    copied INTEGER NOT NULL DEFAULT FALSE,
+    removed INTEGER NOT NULL DEFAULT FALSE,
+    PRIMARY KEY(job_id,backup_id,sequence,shard),
+    CONSTRAINT storage_backup_move_job FOREIGN KEY(job_id) REFERENCES storage_member_moves(id),
+    CONSTRAINT storage_backup_move_slot FOREIGN KEY(backup_id) REFERENCES storage_backups(id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_backup_scans (
+    cluster_id BLOB NOT NULL PRIMARY KEY,
+    after_id BLOB NOT NULL,
+    verify_since INTEGER NOT NULL DEFAULT 0, through_id BLOB NOT NULL DEFAULT X'00000000000000000000000000000000', last_served INTEGER NOT NULL DEFAULT 0,
+    CONSTRAINT storage_backup_scan_cluster FOREIGN KEY(cluster_id) REFERENCES storage_clusters(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_backups (
+    id BLOB NOT NULL PRIMARY KEY,
+    operation BLOB NOT NULL,
+    ordinal INTEGER NOT NULL,
+    verify_since INTEGER NOT NULL DEFAULT 0,
+    storage_group TEXT,
+    created_at INTEGER NOT NULL,
+    verified_at INTEGER,
+    CONSTRAINT storage_backup_payload FOREIGN KEY(operation) REFERENCES storage_payloads(operation),
+    CONSTRAINT storage_backup_ordinal UNIQUE(operation,ordinal),
+    CONSTRAINT storage_backup_domain UNIQUE(operation,storage_group),
+    CONSTRAINT storage_backup_bounds CHECK(ordinal>=0 AND ordinal<256)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_cluster_history (
+    cluster_id BLOB NOT NULL REFERENCES storage_clusters(id),
+    revision INTEGER NOT NULL CHECK(revision>0),
+    manifest TEXT NOT NULL CHECK(json_valid(manifest)),
+    digest TEXT NOT NULL CHECK(length(digest)=64),
+    PRIMARY KEY(cluster_id,revision)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_cluster_lock (id INTEGER PRIMARY KEY CHECK(id=1)) STRICT;
+
+CREATE TABLE storage_cluster_runs (
+    id BLOB NOT NULL PRIMARY KEY,
+    cluster_id BLOB NOT NULL,
+    media_id BLOB,
+    revision INTEGER NOT NULL,
+    layout TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    cursor_id BLOB NOT NULL,
+    ceiling BLOB NOT NULL,
+    check_token BLOB,
+    lease_until INTEGER NOT NULL DEFAULT 0,
+    checked INTEGER NOT NULL DEFAULT 0,
+    byte_count INTEGER NOT NULL DEFAULT 0,
+    bytes_per_second INTEGER NOT NULL,
+    last_error TEXT,
+    backup_group TEXT,
+    CONSTRAINT storage_run_cluster FOREIGN KEY(cluster_id) REFERENCES storage_clusters(id),
+    CONSTRAINT storage_run_kind CHECK(kind IN ('rebuild','scrub','sync')),
+    CONSTRAINT storage_run_state CHECK(state IN ('objects','snapshots','completed','cancelled'))
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_clusters (
+    id BLOB PRIMARY KEY CHECK(length(id)=16),
+    name TEXT NOT NULL UNIQUE CHECK(length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
+    revision INTEGER NOT NULL CHECK(revision>0),
+    policy TEXT NOT NULL CHECK(json_valid(policy)),
+    manifest TEXT NOT NULL CHECK(json_valid(manifest))
+, allocation_group BLOB) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_devices (
+    media_id BLOB PRIMARY KEY CHECK(length(media_id)=16),
+    node_id BLOB NOT NULL UNIQUE REFERENCES nodes(id),
+    cluster_id BLOB REFERENCES storage_clusters(id),
+    observed_at INTEGER NOT NULL,
+    announcement TEXT NOT NULL CHECK(json_valid(announcement))
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_fragments (
+    id BLOB NOT NULL PRIMARY KEY,
+    operation BLOB NOT NULL,
+    media_id BLOB NOT NULL,
+    sequence INTEGER NOT NULL,
+    copy_index INTEGER NOT NULL,
+    shard_index INTEGER NOT NULL,
+    header BLOB NOT NULL,
+    file_bytes INTEGER NOT NULL,
+    required INTEGER NOT NULL CHECK(required IN (0,1)),
+    root BLOB,
+    commitment BLOB,
+    deleted INTEGER NOT NULL DEFAULT FALSE CHECK(deleted IN (0,1)),
+    CONSTRAINT storage_fragment_operation FOREIGN KEY (operation) REFERENCES storage_payloads(operation),
+    CONSTRAINT storage_fragment_slot UNIQUE(operation,sequence,copy_index,shard_index),
+    CONSTRAINT storage_fragment_sequence CHECK (sequence BETWEEN 0 AND 4294967295),
+    CONSTRAINT storage_fragment_copy CHECK (copy_index BETWEEN 0 AND 255),
+    CONSTRAINT storage_fragment_shard CHECK (shard_index BETWEEN 0 AND 255),
+    CONSTRAINT storage_fragment_header CHECK (length(header)=320),
+    CONSTRAINT storage_fragment_size CHECK (file_bytes>=432),
+    CONSTRAINT storage_fragment_receipt CHECK ((root IS NULL AND commitment IS NULL) OR (root IS NOT NULL AND commitment IS NOT NULL AND length(root)=32 AND length(commitment)=32))
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE storage_gates (
     storage_id BLOB NOT NULL,
     direction TEXT NOT NULL,
     PRIMARY KEY (storage_id,direction),
     FOREIGN KEY (storage_id) REFERENCES storages(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_journal_publications (
+    id BLOB NOT NULL PRIMARY KEY,
+    namespace_id BLOB NOT NULL,
+    cluster_id BLOB NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0),
+    manifest_revision INTEGER NOT NULL CHECK(manifest_revision>0),
+    proof TEXT NOT NULL CHECK(json_valid(proof)),
+    settled INTEGER NOT NULL DEFAULT FALSE,
+    CONSTRAINT storage_journal_publication_revision UNIQUE(namespace_id,revision)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_journal_receipts (
+    namespace_id BLOB NOT NULL,
+    media_id BLOB NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>=0),
+    PRIMARY KEY(namespace_id,media_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_journal_sources (
+    operation BLOB NOT NULL PRIMARY KEY,
+    namespace_id BLOB NOT NULL,
+    path TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1 CHECK(revision>0),
+    allocated_revision INTEGER NOT NULL DEFAULT 0 CHECK(allocated_revision>=0),
+    cursor_id BLOB NOT NULL,
+    file_id BLOB, published_revision INTEGER NOT NULL DEFAULT 0 CHECK(published_revision>=0),
+    CONSTRAINT storage_journal_source_payload FOREIGN KEY(operation) REFERENCES storage_payloads(operation),
+    CONSTRAINT storage_journal_source_file FOREIGN KEY(file_id) REFERENCES journal_files(id) ON DELETE SET NULL
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE storage_maintenance (
@@ -1561,6 +1750,58 @@ CREATE TABLE storage_maintenance (
     last_scheduled_at INTEGER NOT NULL,
     PRIMARY KEY(storage_id,policy)
 ) STRICT;
+
+CREATE TABLE storage_member_moves (
+    id BLOB NOT NULL PRIMARY KEY,
+    cluster_id BLOB NOT NULL,
+    group_id BLOB NOT NULL,
+    source_media BLOB NOT NULL,
+    target_media BLOB NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL DEFAULT 0,
+    bytes_per_second INTEGER NOT NULL, handoff_operation BLOB, interrupted INTEGER NOT NULL DEFAULT 0 CHECK (interrupted IN (0,1)), copy_token BLOB, io_only_until INTEGER NOT NULL DEFAULT 0,
+    CONSTRAINT storage_move_cluster FOREIGN KEY(cluster_id) REFERENCES storage_clusters(id),
+    CONSTRAINT storage_move_state CHECK(state IN ('moving','paused','reverting','cleaning','undo_cleanup','completed','cancelled')),
+    CONSTRAINT storage_move_members CHECK(source_media<>target_media AND bytes_per_second>0)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_object_writes (
+    operation BLOB NOT NULL PRIMARY KEY REFERENCES storage_payloads(operation),
+    owner BLOB NOT NULL,
+    condition TEXT NOT NULL CHECK(json_valid(condition)),
+    previous BLOB REFERENCES storage_payloads(operation)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE "storage_objects" (
+    namespace_id BLOB NOT NULL,
+    payload_id BLOB NOT NULL,
+    path_hash BLOB NOT NULL CHECK(length(path_hash)=32),
+    path TEXT NOT NULL CHECK(length(CAST(path AS BLOB))<=1024),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0),
+    head BLOB REFERENCES storage_payloads(operation),
+    pending BLOB REFERENCES storage_payloads(operation),
+    modified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(namespace_id,payload_id),
+    UNIQUE(namespace_id,path_hash)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_payloads (
+    operation BLOB NOT NULL PRIMARY KEY,
+    namespace_id BLOB NOT NULL,
+    payload_id BLOB NOT NULL,
+    revision INTEGER NOT NULL,
+    cluster_id BLOB NOT NULL,
+    intent TEXT NOT NULL CHECK(json_valid(intent)),
+    state TEXT NOT NULL DEFAULT 'prepared',
+    write_until INTEGER NOT NULL DEFAULT 0,
+    protected_until INTEGER NOT NULL DEFAULT 0, collect_after INTEGER NOT NULL DEFAULT 0 CHECK(collect_after>=0), collect_cursor BLOB, collect_token BLOB,
+    CONSTRAINT storage_payload_revision CHECK (revision>0),
+    CONSTRAINT storage_payload_state CHECK (state IN ('prepared','published','retired')),
+    CONSTRAINT storage_payload_protection CHECK (protected_until>=0),
+    CONSTRAINT storage_payload_cluster FOREIGN KEY (cluster_id) REFERENCES storage_clusters(id),
+    CONSTRAINT storage_payload_identity UNIQUE(namespace_id,payload_id,revision)
+) STRICT, WITHOUT ROWID;
 
 CREATE TABLE storage_permits (
     token BLOB NOT NULL PRIMARY KEY,
@@ -1646,10 +1887,122 @@ CREATE TABLE storage_profiles (
     CONSTRAINT storage_profiles_migration CHECK (migration_concurrency IS NULL OR migration_concurrency>0)
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE storages (
+CREATE TABLE storage_recovery_catalogs (
+    id BLOB NOT NULL PRIMARY KEY,
+    namespace_id BLOB NOT NULL,
+    anchor TEXT NOT NULL CHECK(json_valid(anchor))
+, publication TEXT CHECK(publication IS NULL OR json_valid(publication)), indexed_revision INTEGER NOT NULL DEFAULT 0) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_recovery_cursors (
+    catalog BLOB NOT NULL,
+    media BLOB NOT NULL,
+    scope TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    cursor_value TEXT NOT NULL CHECK(json_valid(cursor_value)),
+    batch_hash BLOB NOT NULL,
+    CONSTRAINT storage_recovery_cursor_id PRIMARY KEY(catalog,media,scope),
+    CONSTRAINT storage_recovery_cursor_catalog FOREIGN KEY(catalog) REFERENCES storage_recovery_catalogs(id) ON DELETE CASCADE,
+    CONSTRAINT storage_recovery_cursor_revision CHECK(revision>0),
+    CONSTRAINT storage_recovery_cursor_hash CHECK(length(batch_hash)=32)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_recovery_entries (
+    catalog BLOB NOT NULL,
+    category INTEGER NOT NULL,
+    owner_id BLOB NOT NULL,
+    id BLOB NOT NULL,
+    position INTEGER NOT NULL,
+    content_hash BLOB NOT NULL,
+    encoded_bytes INTEGER NOT NULL,
+    content TEXT NOT NULL CHECK(json_valid(content)),
+    CONSTRAINT storage_recovery_entry_id PRIMARY KEY(catalog,category,id,position),
+    CONSTRAINT storage_recovery_entry_catalog FOREIGN KEY(catalog) REFERENCES storage_recovery_catalogs(id) ON DELETE CASCADE,
+    CONSTRAINT storage_recovery_entry_category CHECK(category BETWEEN 0 AND 6),
+    CONSTRAINT storage_recovery_entry_position CHECK(position>=0),
+    CONSTRAINT storage_recovery_entry_hash CHECK(length(content_hash)=32),
+    CONSTRAINT storage_recovery_entry_size CHECK(encoded_bytes BETWEEN 1 AND 8388608)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_recovery_files (
+    catalog BLOB NOT NULL,
+    operation BLOB NOT NULL,
+    path_hash BLOB NOT NULL,
+    path TEXT NOT NULL,
+    publication_revision INTEGER NOT NULL,
+    through_sequence INTEGER NOT NULL,
+    retired INTEGER NOT NULL DEFAULT 0,
+    part TEXT NOT NULL CHECK(json_valid(part)),
+    decoded TEXT CHECK(decoded IS NULL OR json_valid(decoded)),
+    CONSTRAINT storage_recovery_file_id PRIMARY KEY(catalog,operation),
+    CONSTRAINT storage_recovery_file_catalog FOREIGN KEY(catalog) REFERENCES storage_recovery_catalogs(id) ON DELETE CASCADE,
+    CONSTRAINT storage_recovery_file_revision CHECK(publication_revision>0),
+    CONSTRAINT storage_recovery_file_sequence CHECK(through_sequence>=0),
+    CONSTRAINT storage_recovery_file_hash CHECK(length(path_hash)=32),
+    CONSTRAINT storage_recovery_file_retired CHECK(retired IN (0,1))
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_recovery_objects (
+    catalog BLOB NOT NULL,
+    path_hash BLOB NOT NULL,
+    path TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    published INTEGER NOT NULL,
+    intent TEXT NOT NULL,
+    PRIMARY KEY(catalog,path_hash),
+    CONSTRAINT storage_recovery_object_catalog FOREIGN KEY(catalog) REFERENCES storage_recovery_catalogs(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_recovery_shards (
+    catalog BLOB NOT NULL,
+    operation BLOB NOT NULL,
+    sequence INTEGER NOT NULL,
+    copy_index INTEGER NOT NULL,
+    shard_index INTEGER NOT NULL,
+    receipt TEXT NOT NULL,
+    PRIMARY KEY(catalog,operation,sequence,shard_index,copy_index),
+    CONSTRAINT storage_recovery_shard_catalog FOREIGN KEY(catalog) REFERENCES storage_recovery_catalogs(id) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_repairs (
+    id BLOB NOT NULL PRIMARY KEY,
+    operation BLOB NOT NULL,
+    sequence INTEGER NOT NULL,
+    original_receipt TEXT NOT NULL CHECK(json_valid(original_receipt)),
+    candidate_id BLOB,
+    candidate TEXT CHECK(candidate IS NULL OR json_valid(candidate)),
+    state TEXT NOT NULL DEFAULT 'queued',
+    original_removed INTEGER NOT NULL DEFAULT FALSE,
+    candidate_removed INTEGER NOT NULL DEFAULT FALSE, protected_until INTEGER NOT NULL DEFAULT 0 CHECK(protected_until>=0), collecting INTEGER NOT NULL DEFAULT FALSE,
+    CONSTRAINT storage_repair_payload FOREIGN KEY(operation) REFERENCES storage_payloads(operation),
+    CONSTRAINT storage_repair_state CHECK(state IN ('queued','healthy','writing','installed'))
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_reservations (
+    operation BLOB NOT NULL,
+    media_id BLOB NOT NULL,
+    cluster_id BLOB NOT NULL,
+    bytes INTEGER NOT NULL CHECK(bytes>0),
+    accounting_boot BLOB,
+    accounting_revision INTEGER NOT NULL DEFAULT 0 CHECK(accounting_revision>=0),
+    complete INTEGER NOT NULL DEFAULT 0 CHECK(complete IN (0,1)),
+    PRIMARY KEY(operation,media_id),
+    CONSTRAINT storage_reservation_payload FOREIGN KEY(operation) REFERENCES storage_payloads(operation),
+    CONSTRAINT storage_reservation_cluster FOREIGN KEY(cluster_id) REFERENCES storage_clusters(id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE storage_run_snapshots (
+    run_id BLOB NOT NULL,
+    storage_id BLOB NOT NULL,
+    snapshot_id BLOB NOT NULL,
+    PRIMARY KEY(run_id,storage_id),
+    CONSTRAINT storage_run_snapshot_job FOREIGN KEY(run_id) REFERENCES storage_cluster_runs(id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE "storages" (
     id BLOB CHECK (id IS NULL OR length(id)=16) NOT NULL PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     type TEXT NOT NULL,
+    cluster_id BLOB REFERENCES storage_clusters(id) CHECK (cluster_id IS NULL OR length(cluster_id)=16),
     path TEXT,
     endpoint_url TEXT,
     remote_bucket_name TEXT,
@@ -1663,11 +2016,13 @@ CREATE TABLE storages (
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
     updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
     CONSTRAINT storages_name CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
-    CONSTRAINT storages_type CHECK (type IN ('local','s3')),
+    CONSTRAINT storages_type CHECK (type IN ('local','s3','mokyu')),
     CONSTRAINT storages_connection CHECK (
-        (type='local' AND path IS NOT NULL AND endpoint_url IS NULL AND remote_bucket_name IS NULL AND region IS NULL AND access_key_encrypted IS NULL AND secret_key_encrypted IS NULL)
-        OR (type='s3' AND path IS NULL AND endpoint_url IS NOT NULL AND remote_bucket_name IS NOT NULL AND region IS NOT NULL AND access_key_encrypted IS NOT NULL AND secret_key_encrypted IS NOT NULL)
+        (type='local' AND cluster_id IS NULL AND path IS NOT NULL AND endpoint_url IS NULL AND remote_bucket_name IS NULL AND region IS NULL AND access_key_encrypted IS NULL AND secret_key_encrypted IS NULL)
+        OR (type='s3' AND cluster_id IS NULL AND path IS NULL AND endpoint_url IS NOT NULL AND remote_bucket_name IS NOT NULL AND region IS NOT NULL AND access_key_encrypted IS NOT NULL AND secret_key_encrypted IS NOT NULL)
+        OR (type='mokyu' AND cluster_id IS NOT NULL AND path IS NULL AND endpoint_url IS NULL AND remote_bucket_name IS NULL AND region IS NULL AND access_key_encrypted IS NULL AND secret_key_encrypted IS NULL AND prefix='')
     ),
+    CONSTRAINT storages_cluster_connection CHECK ((type='mokyu')=(cluster_id IS NOT NULL)),
     CONSTRAINT storages_key FOREIGN KEY (block_key_id) REFERENCES managed_keys(id)
 ) STRICT, WITHOUT ROWID;
 
@@ -1938,6 +2293,14 @@ CREATE TABLE transfer_subscriptions (
     active BOOLEAN NOT NULL DEFAULT TRUE
 );
 
+CREATE TABLE upload_staging (
+    upload_id BLOB NOT NULL PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
+    storage_id BLOB REFERENCES storages(id),
+    policy_revision INTEGER NOT NULL CHECK(policy_revision>0),
+    tail_upload TEXT NOT NULL CHECK(tail_upload IN ('immediate','on_demand_timeout','on_demand')),
+    tail_wait_seconds INTEGER NOT NULL CHECK(tail_wait_seconds>0)
+) STRICT, WITHOUT ROWID;
+
 CREATE TABLE uploads (
     id BLOB CHECK (id IS NULL OR length(id)=16) NOT NULL PRIMARY KEY,
     bucket_id BLOB CHECK (bucket_id IS NULL OR length(bucket_id)=16) NOT NULL,
@@ -2026,6 +2389,7 @@ INSERT INTO "maintenance_controls" ("policy", "paused", "last_scheduled_at", "up
 INSERT INTO "projects" ("id", "name", "description", "builtin", "allow_bucket_create", "created_at") VALUES (X'00000000000000000000000000000001', 'Default', '', 1, 0, CAST(unixepoch('subsec')*1000000 AS INTEGER));
 INSERT INTO "quota_scopes" ("scope", "scope_id", "used_bytes", "reserved_bytes", "inflight_bytes", "object_count", "bucket_count", "logical_bytes_limit", "inflight_bytes_limit", "bucket_count_limit") VALUES ('project', X'00000000000000000000000000000001', 0, 0, 0, 0, 0, NULL, NULL, NULL);
 INSERT INTO "redundancy_catalog" ("singleton") VALUES (1);
+INSERT INTO "storage_cluster_lock" ("id") VALUES (1);
 INSERT INTO "usage_summary" ("id", "requested_at", "as_of", "data") VALUES ('global', CAST(unixepoch('subsec')*1000000 AS INTEGER), NULL, NULL);
 
 CREATE INDEX api_tokens_user ON api_tokens(user_id);
@@ -2178,6 +2542,10 @@ CREATE INDEX member_grants_member ON member_bucket_grants(user_id,project_id);
 
 CREATE UNIQUE INDEX mirroring_keys_task_idx ON mirroring_keys(task_id);
 
+CREATE INDEX multipart_carriers_storage ON multipart_carriers(storage_id,created_at);
+
+CREATE INDEX multipart_carriers_stream ON multipart_carriers(stream_id);
+
 CREATE INDEX multipart_files_node ON multipart_files(node_id,state,id);
 
 CREATE UNIQUE INDEX multipart_files_part ON multipart_files(part_stream);
@@ -2185,6 +2553,10 @@ CREATE UNIQUE INDEX multipart_files_part ON multipart_files(part_stream);
 CREATE INDEX multipart_files_reclaim ON multipart_files(storage_id,id) WHERE reclaim_pending;
 
 CREATE INDEX multipart_files_upload ON multipart_files(upload_id,state);
+
+CREATE INDEX multipart_tails_owner ON multipart_tails(node_id,requested,retry_at,created_at);
+
+CREATE INDEX multipart_tails_upload ON multipart_tails(upload_id);
 
 CREATE INDEX native_part_reads_expiry ON native_part_reads(expires_at);
 
@@ -2346,9 +2718,59 @@ CREATE INDEX sessions_user_created ON sessions(user_id,created_at DESC,id DESC);
 
 CREATE INDEX staging_objects_age ON staging_objects(created_at);
 
+CREATE INDEX storage_backup_debt ON storage_backups(verified_at,created_at,id);
+
+CREATE INDEX storage_backup_discard_due ON storage_backup_discards(removed,ready_at,media_id,fragment_id);
+
+CREATE INDEX storage_backup_location ON storage_backup_files(media_id,backup_id);
+
+CREATE INDEX storage_backup_move_witness ON storage_backup_moves(backup_id,sequence,shard) WHERE removed;
+
+CREATE INDEX storage_backup_recheck ON storage_backup_files(backup_id,verified_at,sequence,shard);
+
+CREATE INDEX storage_backup_scan_due ON storage_backup_scans(last_served,cluster_id);
+
+CREATE INDEX storage_backup_scan_payload ON storage_payloads(cluster_id,state,operation);
+
+CREATE INDEX storage_backup_scan_window ON storage_payloads(cluster_id,operation);
+
+CREATE INDEX storage_fragment_media ON storage_fragments(media_id,operation);
+
+CREATE INDEX storage_fragment_reclaim ON storage_fragments(operation,deleted,id);
+
+CREATE INDEX storage_journal_pending ON storage_journal_sources(namespace_id,allocated_revision,revision,operation);
+
+CREATE INDEX storage_move_due ON storage_member_moves(state,checked_at,id);
+
+CREATE INDEX storage_move_handoff ON storage_member_moves(handoff_operation,state);
+
+CREATE INDEX storage_move_source ON storage_member_moves(cluster_id,source_media,state);
+
+CREATE INDEX storage_move_target ON storage_member_moves(cluster_id,target_media,state);
+
+CREATE INDEX storage_objects_listing ON storage_objects(namespace_id,path) WHERE head IS NOT NULL;
+
+CREATE INDEX storage_payload_collection ON storage_payloads(namespace_id,state,collect_after,operation);
+
 CREATE INDEX storage_permit_usage ON storage_permits(storage_id,direction,expires_at);
 
+CREATE INDEX storage_recovery_entry_owner ON storage_recovery_entries(catalog,category,owner_id,id,position);
+
+CREATE INDEX storage_recovery_file_path ON storage_recovery_files(catalog,path_hash,publication_revision);
+
+CREATE INDEX storage_repair_operation ON storage_repairs(operation,state,id);
+
+CREATE INDEX storage_reservation_settlement ON storage_reservations(media_id,complete,accounting_boot,accounting_revision);
+
+CREATE INDEX storage_reservation_totals ON storage_reservations(cluster_id,media_id);
+
+CREATE INDEX storage_run_cluster ON storage_cluster_runs(cluster_id,state);
+
+CREATE INDEX storage_run_due ON storage_cluster_runs(state,lease_until,id);
+
 CREATE INDEX storages_block_key ON storages(block_key_id);
+
+CREATE INDEX storages_cluster ON storages(cluster_id);
 
 CREATE INDEX streams_cleanup ON streams(state,touched_at,id);
 
@@ -2415,6 +2837,8 @@ CREATE INDEX transfer_sources_raw ON transfer_sources(source_raw);
 CREATE INDEX transfer_sources_work ON transfer_sources(task_id,state,id);
 
 CREATE INDEX transfer_subscriptions_bucket ON transfer_subscriptions(bucket_id) WHERE active;
+
+CREATE INDEX upload_staging_storage ON upload_staging(storage_id);
 
 CREATE INDEX uploads_cleanup ON uploads(state,touched_at,id);
 
@@ -2760,3 +3184,4 @@ END;
 DELETE FROM sqlite_sequence;
 INSERT INTO sqlite_sequence(name,seq) VALUES('audit_events',0);
 INSERT INTO sqlite_sequence(name,seq) VALUES('integrity_issues',0);
+INSERT INTO sqlite_sequence(name,seq) VALUES('raw_sources',0);

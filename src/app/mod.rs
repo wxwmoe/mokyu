@@ -190,6 +190,9 @@ impl Active {
     }
 }
 pub struct App {
+    pub(crate) control_admission: Arc<crate::cluster::handoff::Admission>,
+    pub(crate) native_storage: Arc<crate::storage::native::control::Control>,
+    pub(crate) storage_clusters: Arc<dyn crate::model::storage_cluster::StorageClusters>,
     pub(crate) mirror_readers: mirroring::Readers,
     pub(crate) mirroring: Arc<dyn crate::model::mirroring::MirroringStore>,
     pub(crate) journal: Arc<dyn crate::model::journal::JournalStore>,
@@ -245,6 +248,7 @@ pub struct App {
     pub storage: Arc<Storage>,
     pub images: Arc<crate::processing::image::job::Service>,
     pub statistics: crate::status::stats::Statistics,
+    pub(crate) protection_samples: crate::model::storage_cluster::ProtectionSamples,
     pub compression_observations: Arc<compression::Observations>,
     pub(crate) credential_activity: Arc<credential_activity::Activity>,
     pub response_cache: Arc<responses::Cache>,
@@ -260,7 +264,7 @@ pub struct App {
     pub active_uploads: Arc<Mutex<HashMap<Uuid, usize>>>,
     pub uploads: Arc<Semaphore>,
     upload_waiters: Semaphore,
-    pub(crate) completions: Arc<Semaphore>,
+    pub(crate) completions: Arc<crate::upload::multipart::CompletionSlots>,
     pub reads: Arc<Semaphore>,
     pub slots: Arc<Semaphore>,
     pub maintenance: Arc<std::sync::atomic::AtomicBool>,
@@ -269,7 +273,7 @@ pub struct App {
     pub pack_creation_paused: std::sync::atomic::AtomicBool,
     pub gc_running: std::sync::atomic::AtomicBool,
     started_mode: String,
-    started_mode_revision: i64,
+    pub(crate) started_mode_revision: i64,
     pub(crate) restart_required: Arc<std::sync::atomic::AtomicBool>,
     pub wake_gc: Arc<tokio::sync::Notify>,
     pub wake_tasks: Arc<tokio::sync::Notify>,
@@ -351,11 +355,17 @@ impl App {
         let maintenance = Arc::new(std::sync::atomic::AtomicBool::new(state.maintenance));
         let pack_creation_paused = state.pack_creation_paused;
         let secrets = Arc::new(secrets);
+        let native_storage = Arc::new(crate::storage::native::control::Control::new(
+            stores.storage_clusters.clone(),
+            stores.storage_payloads.clone(),
+            secrets.clone(),
+        ));
         let restart_required = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let storage = Arc::new(
             Storage::new(
                 &config,
                 secrets.clone(),
+                native_storage.clone(),
                 &budget,
                 stores.physical.clone(),
                 (state.mode != "single").then(|| stores.node_writes.clone()),
@@ -374,7 +384,7 @@ impl App {
             .await?,
         );
         if storage.enabled() {
-            if let Err(error) = storage.check_identity().await {
+            if let Err(error) = storage.check_identity(true).await {
                 let pending = stores.runtime.pending_uploads().await?;
                 if !pending || error.downcast_ref::<object_store::Error>().is_none() {
                     return Err(error);
@@ -414,19 +424,24 @@ impl App {
         let (public_reads, public_receiver) =
             public_reads::Cache::new(cors_cache.clone(), &response_cache);
         let app = Arc::new(Self {
+            native_storage,
             node_writes: stores.node_writes,
             node_reads: stores.node_reads,
             node_requests: stores.node_requests,
             notices: stores.notices,
             node_work: stores.node_work,
             node_sessions: stores.node_sessions,
+            storage_clusters: stores.storage_clusters,
             node_inventory: stores.node_inventory,
             cluster: stores.cluster,
+            control_admission: crate::cluster::handoff::Admission::new(role == "control"),
             role: role.to_owned(),
             recovery_required: std::sync::atomic::AtomicBool::new(false),
             uploads: Arc::new(Semaphore::new(budget.upload_concurrency)),
             upload_waiters: Semaphore::new(budget.upload_concurrency),
-            completions: Arc::new(Semaphore::new(budget.upload_concurrency)),
+            completions: Arc::new(crate::upload::multipart::CompletionSlots::new(
+                budget.upload_concurrency,
+            )),
             reads: Arc::new(Semaphore::new(budget.read_concurrency)),
             slots,
             config,
@@ -474,6 +489,7 @@ impl App {
             storage,
             images,
             statistics: crate::status::stats::Statistics::default(),
+            protection_samples: Default::default(),
             compression_observations,
             credential_activity,
             response_cache,
@@ -661,6 +677,17 @@ impl App {
             !self.gc_running.load(Ordering::Acquire),
             ModeConflict("wait for the current GC batch")
         );
+        if current == "single" && mode != "single" {
+            let address =
+                crate::cluster::directory::listen(&self.config.instance).map_err(|_| {
+                    ModeConflict(
+                        "configure node_url and listen_node before switching to a clustered mode",
+                    )
+                })?;
+            tokio::net::TcpListener::bind(address)
+                .await
+                .map_err(|_| ModeConflict("node listener address is unavailable"))?;
+        }
         let _cleanup = self
             .cleanup_state
             .running
@@ -713,7 +740,7 @@ impl App {
             || self
                 .restart_required
                 .load(std::sync::atomic::Ordering::Acquire);
-        let mut status = json!({"version":env!("CARGO_PKG_VERSION"),"role":self.role,"deployment_mode":state.mode,"deployment_mode_revision":state.mode_revision,"started_mode":self.started_mode,"started_mode_revision":self.started_mode_revision,"mode_mismatch":mismatch,"node_registered":self.node.get().is_some(),"image_processing":crate::processing::image::job::capacity(self.budget.pack_memory_units),"resources":self.budget,"local_bytes":self.storage.disk.used(),"gc_paused":state.gc_paused,"maintenance":state.maintenance,"backend_gets":self.storage.backend_gets.load(std::sync::atomic::Ordering::Relaxed),"cache_hits":self.storage.cache_hits.load(std::sync::atomic::Ordering::Relaxed),"backend_puts":self.storage.backend_puts.load(std::sync::atomic::Ordering::Relaxed),"backend_deletes":self.storage.backend_deletes.load(std::sync::atomic::Ordering::Relaxed),"backend_read_bytes":self.storage.backend_read_bytes.load(std::sync::atomic::Ordering::Relaxed),"backend_write_bytes":self.storage.backend_write_bytes.load(std::sync::atomic::Ordering::Relaxed),"cache_hit_bytes":self.storage.cache_hit_bytes.load(std::sync::atomic::Ordering::Relaxed),"db_pool_size":pool_size,"db_pool_idle":pool_idle,"data_slots_available":self.slots.available_permits(),"active_streams":self.active_operations()});
+        let mut status = json!({"version":env!("CARGO_PKG_VERSION"),"role":self.role,"region":self.config.instance.region,"deployment_mode":state.mode,"deployment_mode_revision":state.mode_revision,"started_mode":self.started_mode,"started_mode_revision":self.started_mode_revision,"mode_mismatch":mismatch,"node_registered":self.node.get().is_some(),"image_processing":crate::processing::image::job::capacity(self.budget.pack_memory_units),"resources":self.budget,"local_bytes":self.storage.disk.used(),"gc_paused":state.gc_paused,"maintenance":state.maintenance,"backend_gets":self.storage.backend_gets.load(std::sync::atomic::Ordering::Relaxed),"cache_hits":self.storage.cache_hits.load(std::sync::atomic::Ordering::Relaxed),"backend_puts":self.storage.backend_puts.load(std::sync::atomic::Ordering::Relaxed),"backend_deletes":self.storage.backend_deletes.load(std::sync::atomic::Ordering::Relaxed),"backend_read_bytes":self.storage.backend_read_bytes.load(std::sync::atomic::Ordering::Relaxed),"backend_write_bytes":self.storage.backend_write_bytes.load(std::sync::atomic::Ordering::Relaxed),"cache_hit_bytes":self.storage.cache_hit_bytes.load(std::sync::atomic::Ordering::Relaxed),"db_pool_size":pool_size,"db_pool_idle":pool_idle,"data_slots_available":self.slots.available_permits(),"active_streams":self.active_operations()});
         status["supported_modes"] = if self.config.instance.testing {
             status["installation"] = json!("testing");
             json!(["single"])
@@ -741,6 +768,7 @@ impl App {
             &self.config.metrics.refresh_interval,
         )?);
         status["io"] = self.storage.statistics();
+        status["data_directory"] = self.storage.disk.snapshot();
         status["upload_cache"] = self.upload_cache_status().await?;
         status["process_memory"] = crate::status::stats::process_memory().await;
         status["gc_running"] = json!(self.gc_running.load(std::sync::atomic::Ordering::Relaxed));
@@ -762,6 +790,20 @@ pub fn internal(error: anyhow::Error) -> s3s::S3Error {
     if let Some(error) = crate::app::quota::database_error(&error) {
         return error;
     }
+    if error.chain().any(|cause| cause.is::<tonic::Status>()) {
+        return crate::node::delivery::error(error);
+    }
+    let error = match error.downcast::<object_store::Error>() {
+        Ok(object_store::Error::Generic {
+            store: "Mokyu",
+            source,
+        }) => match source.downcast::<s3s::S3Error>() {
+            Ok(native) => return *native,
+            Err(source) => anyhow::Error::from_boxed(source),
+        },
+        Ok(other) => other.into(),
+        Err(other) => other,
+    };
     match error.downcast::<s3s::S3Error>() {
         Ok(e) => e,
         Err(e) => {

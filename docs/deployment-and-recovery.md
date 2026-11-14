@@ -63,7 +63,7 @@ Rust 构建还需要 `protoc`，由 `src/rpc/proto/node.proto` 生成节点 RPC 
 
 MySQL 启用 binlog 时，初始化和涉及触发器的迁移需要符合服务器的触发器创建权限。请在维护窗口由 DBA 授权，建表完成后收回临时权限。日常连接可限定在本部署的库和主容器来源地址。[MySQL 触发器权限](https://dev.mysql.com/doc/refman/8.4/en/create-trigger.html)
 
-一个 MySQL 或 MariaDB 库由一个主容器独占。主容器启动时取得连接级锁，锁连接丢失时退出。单容器可使用 local 或 S3。在单主控群集内使用共享 S3，远端 data、worker 和 node 通过节点 RPC 接入。
+一个 MySQL 或 MariaDB 库由一个主容器独占。主容器启动时取得连接级锁，锁连接丢失时退出。单容器可使用 local 或 S3。在单主控群集内，桶后端可使用 S3 或原生存储群集。远端 data、worker 和 node 通过已认证的直连 TCP 接入。
 
 ### SQLite 单容器模式
 

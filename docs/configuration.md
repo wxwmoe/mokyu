@@ -1,10 +1,8 @@
 # 配置参考
 
-单容器和 control 使用 [`config.example.toml`](../config.example.toml)，data/worker/node 使用 [`config.node.example.toml`](../config.node.example.toml)，默认路径均为 `/config/config.toml`。data/worker/node 只接受 `[instance]`，必须设置 `control_url`，并从本机 `node.json` 读取预创建身份；配置数据库、从库、部署密钥或数据库连接预算会拒绝启动。Web、请求、上传、统计、维护和 storage 策略由管理面保存，节点通过 control API 同步。
+默认配置路径为 `/config/config.toml`。单容器与 control、data/worker/node、storage 各有对应模板。远端角色从 `[instance]` 读取 `control_url`，使用本机 `node.json` 验证 control 宣告，再经节点端口同步管理设置。部署密钥和数据库连接配置只交给控制面。[主容器配置](../config.example.toml) · [数据与工作节点配置](../config.node.example.toml) · [存储节点配置](../config.storage.example.toml)
 
 未知字段、错误类型、超范围数值和无法满足本机内存预算的配置会拒绝启动。保存需要重启的字段时只显示 `restart_required`，新值不会阻塞请求，也不会在当前进程中假装已经生效。
-
-群集节点通过 `GET /api/v1/node/controls` 发现 control。control、data 和 node 配置 `instance.node_url` 与 `instance.listen_node`。独立 worker 可以只建立出站连接。
 
 ## database
 
@@ -58,6 +56,26 @@ SQLite 的运行设置 `io.sqlite_synchronous` 可选 `full`（默认）、`norm
 
 ## instance
 
+所有角色可选 `instance.region`，用于实例拓扑，独立于 S3 桶地区。省略时不声明地区，修改后重启生效。
+
+单主控、多主控、data、node 和 storage 分别配置自己的 `instance.node_url` 和 `instance.listen_node`。例如，日本 data 在 `0.0.0.0:9003` 监听，宣告 `tcp://jp-data-1.internal.example:9003`，并将 `instance.region` 设为 `jp-tokyo`。给 S3 后端选择这个中转地区后，其他节点可凭 control 授权直接传送失败分片。单容器可省略节点地址，独立 worker 使用出站连接。
+
+受管理的 S3 后端可在存储策略中设置 `relay_region`，留空时使用直传。该字段填写上面宣告的 Mokyu 地区名。后端原有的 `region` 填写 S3 签名地区。CLI 通过 `mokyu cli storage profile show` 和 `mokyu cli storage profile set` 读取和保存同一项策略。
+
+后台排空和同步写入都优先直传。连接重置、超时或传输停滞时，发送节点可以用剩余重试次数切换到中转。两条线路共用同一份重试预算。S3 的权限拒绝会直接返回，限流遵守后端的退避时间。中转节点只流式转发当前操作，客户端的成功确认仍遵循该后端的写缓存和发布策略。
+
+接收节点先预留传输名额，再接收正文。有近期上传样本时，它按实测速率限制同时在途的字节数。即使一件对象超过当前窗口，空闲接收节点也能接下它。接收端繁忙时，发送方可在传正文前改走直传。
+
+通过中转策略新建完整对象、独立区块或单次 PUT 的区块包时，Mokyu 使用条件写入。成功回执丢失后，先用 HEAD 核对该次写入的标识和长度。确认已落盘的正文可以直接记为成功，避免在已启用版本控制的 S3 桶里重复生成物理版本。
+
+大型待传完整对象按上游 Multipart 分片恢复。节点重启或线路切换后，Mokyu 用当前 S3 分片清单核对本地回执。若回执丢失，后端返回的分片 SHA-256 可以确认已接收的内容。只有长度和不透明 ETag 时，Mokyu 会补传该片。
+
+原生 Multipart 在完成时还会核对最终对象的长度和每片内容。公网中断时，发送节点可通过中转读取本次已冻结清单对应的物理对象，完成校验后再发布。校验期间，日本到香港的回程也会产生流量。
+
+排查线路时，可在发送和接收节点启用 `RUST_LOG=info,mokyu::s3::upload=debug`。发送端的 `route=direct` 和 `route=relay` 标明每次尝试所选的线路。接收端的 `route=relay_egress` 记录发往 S3 的字节数、耗时和状态码。核对跨区流量时，将发送端和接收端的计数按方向分别统计。
+
+storage 必须配置 `storage_group`，`storage_purpose` 默认为 `primary`。启动和分组示例见[存储群集](storage-clusters.md#注册-storage)。
+
 字段按“身份、监听、本机目录、上传缓存、连接池和资源预算”排列。control 的 `instance.name` 是注册名；data/worker/node 的名称来自预创建身份；单容器省略时使用 `single`。
 
 | 字段 | 默认值 | 说明 |
@@ -69,6 +87,7 @@ SQLite 的运行设置 `io.sqlite_synchronous` 可选 `full`（默认）、`norm
 | `instance.listen_web` | `0.0.0.0:9001` | 公共读 Web 监听 |
 | `instance.listen_s3` | `0.0.0.0:9000` | S3 监听 |
 | `instance.data_path` | `/data` | 本节点目录，保存 pending、cache 和锁，群集角色另保存 node.json |
+| `instance.data_limit` | 不设总上限 | `data_path` 内的磁盘总额度，包含目录内 local 后端、缓存、暂存、日志和数据库；需重启 |
 | `instance.min_free_space` | `1GiB` | 本地文件写入后必须保留的空间 |
 | `instance.multipart_limit` | 自动 | 节点本地 Multipart 暂存上限，单容器和群集均适用 |
 | `instance.cache_size` | 自动 | cache 与 pending 的 chunks/raw 文件共用字节上限 |
@@ -89,17 +108,27 @@ SQLite 的运行设置 `io.sqlite_synchronous` 可选 `full`（默认）、`norm
 
 每个 HTTP 监听器都在各自端口接受 HTTP/1.1 与明文 HTTP/2（h2c prior knowledge），不使用 HTTP/1.1 Upgrade。TLS 由反向代理终止。每连接 HTTP/2 并发流限制为本机数据槽位数的 2–32 范围，首请求须在 15 秒内完成头部；签名路径和查询串保持原样。
 
+`data_limit` 对单容器、单主控和群集的每个本机目录分别生效，不替代 `cache_size` 等子配额。目录内正式本地载荷和未完成写入共享总额，文件系统留空要求仍独立生效；目录外的 local 后端只受其所在盘留空限制，远端对象和内存正文不计入已用磁盘。内存中等待落盘的本地正文预留未来落盘额度，发布同一文件或复用硬链接不会重复扣额。启动时按实际分配空间盘点，稀疏空洞不按表观长度计费，reflink 按独立文件为后续写入保留空间。
+
+受管载荷在写前领取额度，后台盘点核对删除、SQLite DB/WAL 和其他文件的变化，不在每次请求中扫描目录。后台只在扫描未与受管写入交错时更新基准，回收后的额度可能延后可用。`status` 的 `data_directory` 分别返回目录已用、受管预留和文件系统可用空间；未配置总额时不启用全目录盘点。SQLite 自主增长、外部进程和文件系统元数据并非写前拦截范围，需要所有进程都遵守硬上限时仍应配置文件系统 quota。降额到既有用量以下不会删除正式文件或 pending，新写等待释放空间。
+
 省略 `request_connections` 和三个 `storage_*_slots` 时，服务按 CPU、内存、文件描述符和连接池自动计算保守但偏宽的本机预算。它们只限制本机；storage profile 则限制每个 storage 的总并发，单容器使用进程内队列，群集由控制面在元数据库中维护共享许可，节点通过 RPC 取得并续租。profile 热更新保留正在执行和排队的操作；降低上限后等待现有操作排空，提高上限则放行等待者。显式修改 instance 预算需要重启。
 
 对象响应缓存显式启用后，从原有 pack 内存与工作区预算中划出，不额外增加总预算；control/worker 不启用正文缓存。额度不能超过进程内存的四分之一，并保留流式读写及默认 pack 所需空间。启用或增大前需确认剩余 pack 额度可容纳现有最大 pack 及各 storage profile；历史 pack 可能大于当前创建策略，因此默认不自动缩减它们的读取预算。每个正文的原始与编码长度均不超过总额度的 1/16 或 8 MiB，构建峰值最多占总额度的四分之一；索引、历史与构建元数据从 1 MiB 起计费，条目增多时从同一总额度按需扩充。完整读取重复访问后才尝试准入；命中过的正文在淘汰时再保留一轮，持续未使用的条目仍会被回收，各编码表示独立计费。目标编码未命中时可复用符合当前校验策略的原始正文进行编码，不必重新读取来源；仍使用既有编码并发和内存额度。淘汰后仍被发送响应引用的正文继续占额度；填充只做有界淘汰，无法释放足够额度时放弃本次填充，继续正常读取。
 
 示例配置配合 Compose 的 Mokyu 容器 `1GiB` 内存限制，显式设置 `stream_memory_budget = "256MiB"`、`response_cache_size = "64MiB"` 和 `write_memory_size = "64MiB"`；PostgreSQL 容器内存另计。省略响应缓存或写入内存字段的配置仍关闭对应内存用途。默认压缩参数下，流式预算可提供 5 个数据槽位，实际预留约 `216MiB`，runtime/OS 预留 `256MiB`，pack 读取与工作区各自动分得约 `212MiB`。S3 storage 的默认 `pack_max_size = "32MiB"` 每个 pack 需约 `140MiB` 额度；local storage 不创建 pack。pack 大小在 storage profile 中配置，节点 pack 内存无需单独填写；更改容器限制、压缩参数或 pack 大小时应一起核对这些预算。
 
+远端 `mokyu data` 和 `mokyu node` 省略 `instance.stream_memory_budget` 时，先按有效内存的四分之一计算。低于 512 MiB 时，会利用剩余空间提高到最多 512 MiB，同时给系统、写入内存、响应缓存和区块包保留额度，流式预算最多占有效内存的一半。流式预算越大，可同时处理的上传通常越多，实际并发还受 CPU 数量限制。单容器、单主控和独立 worker 默认仍取有效内存的四分之一。需要固定上传并发所用的内存时，可显式指定这个参数。
+
 CORS 策略在节点内按内容共享，额度在运行设置中配置，确认方式由后端读策略决定，详见 [CORS 共享缓存](#cors-共享缓存)。
 
 写入内存从同一总预算划出，最多占进程内存四分之一，并保留 stream、响应缓存及默认 pack 的额度。raw 在已知长度且能一次领取完整额度时进入 RAM，未知或过大的长度沿用有界文件暂存；chunks 按完整区块领取。待上传唯一副本不参与淘汰，最后一个读取者释放正文后才返还内存，空对象至少计 `4KiB`。local、群集和 durable/buffered 不使用 RAM 提前确认；写内存为 `0B` 不影响既有流式工作区。
 
-四种数据库均可在单容器模式预先配置共享 S3 暂存，供后续切换使用。群集模式禁止 local storage。即使只有一个 data，也必须配置共享 S3/S3 兼容 storage 作为 `uploads.staging_storage_id`；仅未闭合的 CDC Multipart 尾块在保留前缀 `multipart/fragment/` 共享暂存；raw Multipart、raw/chunks 写缓存使用所属节点的 `instance.data_path`，最终载荷直接写目标 S3。单容器模式可使用 `/data/storage` 的 local storage。
+## Multipart 暂存
+
+单容器模式可使用本地存储。`single_control`、`cluster` 模式使用桶绑定的 S3 或 Mokyu 存储群集；`uploads.staging_storage_id` 可留空，或指定另一个启用的共享后端来保存 CDC Multipart 尾块。每个上传会话在创建时固定暂存目标和尾块策略。以后更改设置只影响新会话。
+
+`uploads.tail_upload` 默认为 `immediate`，尾块在后端持久保存后才确认 Part。`on_demand_timeout` 允许尾块先在所属节点落盘，其他节点实际需要时立即转存；没有活跃 Part 上传时，达到 `uploads.tail_upload_timeout`（默认 `600s`）也会转存。`on_demand` 只在实际需要或准备下线时转存。后两种模式下，未转存的尾块只有一份；节点离线时，依赖它的请求返回 `503` 和 `Retry-After: 60`。节点磁盘丢失后可重传对应 Part。完整对象仍需满足最终后端的持久确认条件。
 
 ## runtime 设置
 
@@ -150,7 +179,7 @@ profile 是类型化字段，不是任意 JSON。字段包括：
 - `cdc_enabled` 默认 true；local 和 S3 均可关闭。关闭时必须清除 block key，同时禁用压缩、pack 和 pack Range；Web 在草稿中联动这些值，保存后生效，重新开启不会恢复旧 key。已有对象保持可读；
 
 - 连接超时、请求超时、重试次数、重试窗口、优先级老化、最低存储期限、未引用宽限和删除保留期；
-- `multipart_idle_timeout`：未完成上传的空闲期限，默认 `24h`，可设置 `7d`；只有实际写入进展续期，查询列表不会延长期限；
+- `multipart_idle_timeout` 指定未完成上传的空闲期限，默认 `24h`，可设为 `7d`。只有实际写入进展才会续期。完成请求中断后，清理任务会在空闲期限和相关租约都到期时释放分片及预留额度。
 - local 的 `min_free_space`：目标后端文件系统的最低可用空间，默认 `1GiB`；S3 不提供此项；
 - cache 开关、大小和条目由 S3 的 chunks/raw 磁盘读缓存共用。S3 raw 可启用 `upload_cache`，文件同步到节点缓存、对象映射提交后响应，随后去重及上传；群集使用同样的节点本地缓存合同，跨节点未就绪读取短等后返回可重试错误。本地 storage 不使用磁盘读写缓存。实例待上传总额与后端局部限额同时生效。`upload_cache_overflow` 默认 `fallback`，缓存不可用时回退同步处理；设为 `reject` 则返回 `503 SlowDown`，请客户端稍后重试。关闭缓存时该选项不生效，关闭缓存或缩小额度不会丢弃既有待上传唯一副本；
 - compression 的 `never`、`always`、`sample`、等级、采样等级和最小节省阈值；

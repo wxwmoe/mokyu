@@ -14,7 +14,19 @@ impl NodeMethod {
         }
     }
 
-
+    pub(super) fn admits_storage(self) -> bool {
+        matches!(
+            self,
+            Self::NodeSessionsNodeSession
+                | Self::NodeControlResolvePeer
+                | Self::NodeControlProbe
+                | Self::NodeControlSyncNode
+                | Self::NodeControlReportNode
+                | Self::NodeControlCloseNode
+                | Self::StorageControlAnnounce
+                | Self::StorageControlSample
+        )
+    }
 }
 
 #[cfg(test)]
@@ -23,12 +35,34 @@ mod tests {
 
     #[test]
     fn wire_numbers_cover_all_endpoints_and_stream_shapes() {
+        let mut counts = [0u16; 14];
+        let mut storage_admitted = 0;
         for number in 1..=u16::MAX {
             if let Ok(method) = NodeMethod::try_from(i32::from(number)) {
                 assert!(method.streaming().is_some());
+                counts[usize::from(number >> 8)] += 1;
+                storage_admitted += u16::from(method.admits_storage());
             }
         }
-        assert_eq!(NodeMethod::from_path("/mokyu.node.v1.NodeSessions/NodeSession"), Some(NodeMethod::NodeSessionsNodeSession));
+        assert_eq!(counts, [0, 7, 1, 7, 6, 14, 1, 11, 2, 10, 10, 0, 3, 1]);
+        assert_eq!(storage_admitted, 8);
+        for (path, number, shape) in [
+            ("/mokyu.node.v1.NodeControl/Probe", 0x0101, (false, false)),
+            (
+                "/mokyu.node.v1.NodeSessions/NodeSession",
+                0x0201,
+                (true, true),
+            ),
+            ("/mokyu.node.v1.StorageNode/Write", 0x0a03, (true, false)),
+        ] {
+            let method = NodeMethod::from_path(path).unwrap();
+            assert_eq!(method as i32, number);
+            assert_eq!(method.streaming(), Some(shape));
+        }
+        assert_eq!(
+            NodeMethod::from_path("/mokyu.node.v1.NodeControl/Read"),
+            None
+        );
         assert_eq!(NodeMethod::Unspecified.streaming(), None);
     }
 }

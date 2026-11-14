@@ -6,26 +6,89 @@ use serde_json::{Value, json};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, ToSchema, Default)]
 pub(crate) struct NodeDrain {
     pub(crate) chunks: i64,
     pub(crate) raw: i64,
     pub(crate) parts: i64,
     pub(crate) writes: i64,
     pub(crate) reads: i64,
+    pub(crate) tails: i64,
+    pub(crate) tasks: i64,
 }
 
 impl std::fmt::Display for NodeDrain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "resume and drain the node before release ({} pending chunks, {} raw files, {} multipart parts, {} active writes, {} protected reads)",
-            self.chunks, self.raw, self.parts, self.writes, self.reads
+            "resume and drain the node before release ({} pending chunks, {} raw files, {} multipart parts, {} active writes, {} protected reads, {} local tails, {} tasks)",
+            self.chunks, self.raw, self.parts, self.writes, self.reads, self.tails, self.tasks
         )
     }
 }
 
 impl std::error::Error for NodeDrain {}
+
+impl NodeDrain {
+    pub fn empty(&self) -> bool {
+        self.chunks + self.raw + self.parts + self.writes + self.reads + self.tails + self.tasks
+            == 0
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct HandoffRow {
+    pub operation: Uuid,
+    pub revision: i64,
+    pub state: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct Handoff {
+    pub operation: Option<Uuid>,
+    pub revision: i64,
+    pub state: String,
+    pub pending: NodeDrain,
+    pub pending_bytes: i64,
+    pub damaged_tails: i64,
+    pub storage: Option<StorageDrain>,
+}
+
+#[derive(Default, Serialize, ToSchema)]
+pub(crate) struct StorageDrain {
+    pub groups: i64,
+    pub fragments: i64,
+    pub moves: i64,
+    pub reservations: i64,
+    pub recovery_heads: i64,
+    pub pending_removals: i64,
+}
+impl StorageDrain {
+    pub fn empty(&self) -> bool {
+        self.groups
+            + self.fragments
+            + self.moves
+            + self.reservations
+            + self.recovery_heads
+            + self.pending_removals
+            == 0
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, ToSchema, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffAction {
+    Prepare,
+    Cancel,
+    Resume,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HandoffInput {
+    pub revision: i64,
+    pub action: HandoffAction,
+}
 
 pub(crate) const REPORT_FORMAT: u32 = 1;
 pub(crate) const CONTACT_SECONDS: i64 = 30;
@@ -64,7 +127,10 @@ impl NodeFilter {
         );
         ensure!((1..=200).contains(&self.limit), "node limit must be 1..200");
         for (value, allowed) in [
-            (&self.role, &["control", "data", "worker", "node"][..]),
+            (
+                &self.role,
+                &["control", "data", "worker", "node", "storage"][..],
+            ),
             (
                 &self.contact,
                 &["online", "unresponsive", "not_reported", "released"][..],
@@ -200,6 +266,7 @@ impl NodeReport {
 #[derive(Serialize, ToSchema)]
 pub(crate) struct NodeStatus {
     pub node: super::cluster::NodeView,
+    pub handoff: Option<Handoff>,
     pub boot_id: Option<Uuid>,
     pub started_at: Option<DateTime<Utc>>,
     pub status: Option<Value>,
@@ -250,10 +317,22 @@ pub(crate) struct SavedReport {
 }
 
 pub(crate) fn applicable(role: &str, section: &str, mut value: Value) -> Value {
+    if role == "storage" && section != "instance" {
+        return json!({});
+    }
     if section == "web" && role != "control" {
         return json!({});
     }
     if let Some(fields) = value.as_object_mut() {
+        if section == "instance" && role != "storage" {
+            for field in ["storage_group", "storage_purpose"] {
+                fields.remove(field);
+            }
+        }
+        if section == "instance" && role == "worker" {
+            fields.remove("node_url");
+            fields.remove("listen_node");
+        }
         if section == "io" && role != "control" {
             fields.remove("sqlite_synchronous");
         }
@@ -278,7 +357,7 @@ pub(crate) fn applicable(role: &str, section: &str, mut value: Value) -> Value {
 pub(crate) async fn desired(app: &crate::app::App) -> Result<Value> {
     let sections = app.runtime_settings.inspect().await?;
     let mut roles = serde_json::Map::new();
-    for role in ["control", "data", "worker", "node"] {
+    for role in ["control", "data", "worker", "node", "storage"] {
         let mut values = serde_json::Map::new();
         for (section, value, revision, _) in &sections {
             values.insert(

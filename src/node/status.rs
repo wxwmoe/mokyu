@@ -38,8 +38,11 @@ impl NodeContext {
         };
         json!({
             "version": env!("CARGO_PKG_VERSION"), "role": self.client.identity.role,
+            "region": self.config.instance.region,
             "deployment_mode": state.deployment_mode, "deployment_mode_revision": state.mode_revision, "ready": self.ready(), "phase": state.phase,
             "maintenance": state.maintenance, "draining": state.draining,
+            "handoff_revision": state.handoff_revision,
+            "handoff_reconciled": self.client.identity.role == "worker" || self.handoff_checked.load(std::sync::atomic::Ordering::Acquire) == state.handoff_revision,
             "node_id": self.client.identity.node_id, "boot_id": self.boot,
             "runtime": runtime, "resources": self.budget.get(),
             "image_processing": self.budget.get().map(|b| crate::processing::image::job::capacity(b.pack_memory_units)),
@@ -47,6 +50,7 @@ impl NodeContext {
             "db_pool_size": 0, "db_pool_idle": 0, "active_grants": self.resources.active(),
             "pending_uploads": state.pending_uploads,
             "work": work, "cache": cache,
+            "data_directory": body.as_ref().map(|body| body.files.disk.snapshot()),
             "io": {"backend": backend, "cache_lookups": cache["lookups"],
                 "diagnostics": body.as_ref().map(|body| body.diagnostics.snapshot())},
             "response_cache": foreground.as_ref().map(|reads| reads.bodies.snapshot()),

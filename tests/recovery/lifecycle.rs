@@ -87,7 +87,86 @@ async fn postgres_storage_policy_expiration() -> Result<()> {
         .bind(stream)
         .execute(&pool)
         .await?;
+    super::queries::reserve_quota(stream, 3, false, Some(upload), Some(1))
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query("UPDATE streams SET size=3,state='ready' WHERE id=$1")
+        .bind(stream)
+        .execute(&pool)
+        .await?;
+    sqlx::query("UPDATE parts SET stream_id=write_token WHERE upload_id=$1")
+        .bind(upload)
+        .execute(&pool)
+        .await?;
+    let quota = "SELECT reserved_bytes FROM quota_scopes WHERE (scope='bucket' AND scope_id=$1)
+                 OR (scope='project' AND scope_id=(SELECT project_id FROM buckets WHERE id=$1)) ORDER BY scope";
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(quota)
+            .bind(bucket)
+            .fetch_all(&pool)
+            .await?,
+        vec![3, 3]
+    );
+    let token = Uuid::new_v4();
+    sqlx::query("UPDATE uploads SET state='completing',manifest_hash='frozen',completion_token=$2,completion_expires_at=now()+interval '1 hour' WHERE id=$1")
+        .bind(upload).bind(token).execute(&pool).await?;
+    assert!(backend.expired_uploads(1, Some(storage)).await?.is_empty());
+    assert!(!backend.expire(upload).await?);
+    let abandoned = Uuid::new_v4();
+    sqlx::query("INSERT INTO uploads(id,bucket_id,object_key,access_key,state,touched_at,completion_expires_at)
+                 VALUES($1,$2,'abandoned','fixture','completing',now()-interval '5 minutes',now()-interval '1 minute')")
+        .bind(abandoned).bind(bucket).execute(&pool).await?;
+    assert_eq!(backend.expired_uploads(1, None).await?, vec![abandoned]);
+    assert!(backend.expire(abandoned).await?);
+    sqlx::query("UPDATE uploads SET completion_expires_at=now()-interval '1 minute' WHERE id=$1")
+        .bind(upload)
+        .execute(&pool)
+        .await?;
+    assert_eq!(backend.expired_uploads(1, None).await?, vec![upload]);
+
+    // Native completion can fail after the remote manifest is frozen.
+    sqlx::query("UPDATE uploads SET remote_manifest_hash=manifest_hash WHERE id=$1")
+        .bind(upload)
+        .execute(&pool)
+        .await?;
+    backend.retry_complete(upload, token).await?;
+    assert!(!backend.expire(upload).await?);
+    sqlx::query("UPDATE uploads SET touched_at=now()-interval '1 hour' WHERE id=$1")
+        .bind(upload)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        super::queries::lock_upload_state(upload)
+            .fetch_one(&pool)
+            .await?,
+        "completing"
+    );
+    sqlx::query("UPDATE parts SET remote_expires_at=now()+interval '1 hour' WHERE upload_id=$1")
+        .bind(upload)
+        .execute(&pool)
+        .await?;
+    assert!(backend.expired_uploads(1, None).await?.is_empty());
+    assert!(!backend.expire(upload).await?);
+    sqlx::query("UPDATE parts SET remote_expires_at=NULL WHERE upload_id=$1")
+        .bind(upload)
+        .execute(&pool)
+        .await?;
+    assert_eq!(backend.expired_uploads(1, None).await?, vec![upload]);
     assert!(backend.expire(upload).await?);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(quota)
+            .bind(bucket)
+            .fetch_all(&pool)
+            .await?,
+        vec![0, 0]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM parts WHERE upload_id=$1")
+            .bind(upload)
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
     assert!(!backend.expire(upload).await?);
     assert!(!backend.expire(Uuid::new_v4()).await?);
     Ok(())

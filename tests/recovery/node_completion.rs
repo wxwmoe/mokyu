@@ -349,6 +349,7 @@ pub(super) async fn check(
             .unwrap(),
         s3s::S3ErrorCode::InvalidRequest,
     );
+    assert!(!crate::model::MultipartStore::expire(peer, upload).await?);
     let takeover = Uuid::now_v7();
     let next = peer
         .begin_write(node, key, begin(takeover, Some(manifest.clone()), None))

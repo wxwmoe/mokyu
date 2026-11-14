@@ -132,8 +132,16 @@ async fn detail(app: &App, actor: &Identity, id: Uuid) -> Result<Transfer> {
         .pop()
         .ok_or_else(|| s3s::s3_error!(NoSuchUpload).into())
 }
-async fn owned(app: &App, actor: &Identity, id: Uuid) -> Result<Transfer> {
-    let row = detail(app, actor, id).await?;
+async fn owned(
+    app: &App,
+    actor: &Identity,
+    id: Uuid,
+) -> Result<crate::model::multipart::TransferAccess> {
+    let row = app
+        .multipart
+        .transfer_access(&actor.principal, actor.id, id)
+        .await?
+        .ok_or_else(|| s3s::s3_error!(NoSuchUpload))?;
     if row.user_id != Some(actor.id) {
         return Err(s3s::s3_error!(AccessDenied).into());
     }
@@ -289,16 +297,8 @@ pub(super) async fn put_part(
     body: Body,
 ) -> Result<Json<PartReceipt>, HttpError> {
     let row = owned(&app, &actor, id).await?;
-    let size = row
-        .expected_size
-        .as_ref()
-        .context("missing file size")?
-        .parse::<i64>()?;
-    let step = row
-        .part_size
-        .as_ref()
-        .context("missing part size")?
-        .parse::<i64>()?;
+    let size = row.expected_size.context("missing file size")?;
+    let step = row.part_size.context("missing part size")?;
     if number < 1 || i64::from(number) > ((size + step - 1) / step).max(1) {
         return Err(s3s::s3_error!(InvalidPart).into());
     }
@@ -350,16 +350,8 @@ pub(super) async fn complete(
     Json(input): Json<Completion>,
 ) -> Result<Json<Transfer>, HttpError> {
     let row = owned(&app, &actor, id).await?;
-    let size = row
-        .expected_size
-        .as_ref()
-        .context("missing size")?
-        .parse::<i64>()?;
-    let part_size = row
-        .part_size
-        .as_ref()
-        .context("missing part size")?
-        .parse::<i64>()?;
+    let size = row.expected_size.context("missing size")?;
+    let part_size = row.part_size.context("missing part size")?;
     if input.parts.len() != ((size + part_size - 1) / part_size).max(1) as usize
         || input.parts.iter().enumerate().any(|(i, p)| {
             p.number != i as i32 + 1

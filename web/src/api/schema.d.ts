@@ -928,6 +928,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/cluster/nodes/{id}/handoff": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["cluster_node_handoff"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/cluster/nodes/{id}/key-rotation": {
         parameters: {
             query?: never;
@@ -1786,6 +1802,278 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["credentials_rotate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["storage_clusters"];
+        put?: never;
+        post: operations["storage_cluster_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/takeover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_takeover"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["storage_cluster_update"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["storage_cluster_backup_points"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/fragments/{fragment}/repair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_repair"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/groups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_enable"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/groups/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_preview_groups"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["storage_cluster_health"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_members"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/members/{media}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["storage_cluster_member_state"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/moves": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_move"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/moves/{job}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["storage_cluster_move_state"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/recovery-sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["storage_cluster_recovery_sources"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_start_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/runs/{job}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_cancel_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/space": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["storage_cluster_space"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/storage-clusters/{id}/verify-backups": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["storage_cluster_verify_backups"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2846,7 +3134,7 @@ export interface components {
         /** @enum {string} */
         ExternalTestFile: "write" | "multipart" | "abort";
         /** @enum {string} */
-        ExternalTestPhase: "inspect" | "write" | "conditional_write" | "read_acl" | "write_acl" | "public_read" | "restore_acl" | "start_multipart" | "complete_multipart" | "start_abort" | "abort" | "cleanup" | "done";
+        ExternalTestPhase: "inspect" | "write" | "conditional_write" | "read_acl" | "write_acl" | "public_read" | "restore_acl" | "start_multipart" | "prepare_multipart_part" | "complete_multipart" | "start_abort" | "abort" | "cleanup" | "done";
         /** @enum {string} */
         ExternalTestProblem: "unavailable" | "invalid_response" | "identity_conflict" | "uncertain_result" | "cleanup_pending";
         ExternalTestReport: {
@@ -2872,6 +3160,26 @@ export interface components {
         Fit: "contain" | "cover";
         /** @enum {string} */
         Format: "source" | "jpeg" | "png" | "webp" | "jxl" | "avif" | "auto";
+        Handoff: {
+            /** Format: int64 */
+            damaged_tails: number;
+            /** Format: uuid */
+            operation?: string | null;
+            pending: components["schemas"]["NodeDrain"];
+            /** Format: int64 */
+            pending_bytes: number;
+            /** Format: int64 */
+            revision: number;
+            state: string;
+            storage?: components["schemas"]["StorageDrain"] | null;
+        };
+        /** @enum {string} */
+        HandoffAction: "prepare" | "cancel" | "resume";
+        HandoffInput: {
+            action: components["schemas"]["HandoffAction"];
+            /** Format: int64 */
+            revision: number;
+        };
         Id: string;
         IdentityFile: {
             authority: string;
@@ -3426,6 +3734,11 @@ export interface components {
             /** @example cluster */
             mode: string;
         };
+        MoveState: {
+            action: string;
+            /** Format: int64 */
+            revision: number;
+        };
         NodeConfig: {
             fields: components["schemas"]["ConfigField"][];
             /** Format: date-time */
@@ -3450,6 +3763,22 @@ export interface components {
             count: string;
             role: string;
             work: string;
+        };
+        NodeDrain: {
+            /** Format: int64 */
+            chunks: number;
+            /** Format: int64 */
+            parts: number;
+            /** Format: int64 */
+            raw: number;
+            /** Format: int64 */
+            reads: number;
+            /** Format: int64 */
+            tails: number;
+            /** Format: int64 */
+            tasks: number;
+            /** Format: int64 */
+            writes: number;
         };
         NodePage: {
             items: components["schemas"]["NodeView"][];
@@ -3505,6 +3834,7 @@ export interface components {
             /** Format: uuid */
             boot_id?: string | null;
             connection?: components["schemas"]["NodeConnection"] | null;
+            handoff?: components["schemas"]["Handoff"] | null;
             more_tasks: boolean;
             node: components["schemas"]["NodeView"];
             /** Format: date-time */
@@ -4178,11 +4508,365 @@ export interface components {
             quality?: number | null;
             quality_mode: components["schemas"]["QualityMode"];
         };
+        StorageCapabilities: {
+            multipart: boolean;
+            range: boolean;
+            read: boolean;
+            shared_staging: boolean;
+            write: boolean;
+        };
+        StorageClusterAccounting: {
+            /** Format: uuid */
+            boot: string;
+            /** Format: int64 */
+            revision: number;
+        };
+        /** @enum {string} */
+        StorageClusterAcknowledgement: "all" | "data_and_parity" | "data";
+        StorageClusterAnnouncement: {
+            capacity: components["schemas"]["StorageClusterCapacity"];
+            /** Format: int64 */
+            history_after: number;
+            load?: components["schemas"]["StorageClusterWriteLoad"] | null;
+            manifest?: components["schemas"]["StorageClusterManifest"] | null;
+            media: components["schemas"]["StorageClusterMedia"];
+            pending_manifest?: components["schemas"]["StorageClusterManifest"] | null;
+            topology: components["schemas"]["StorageClusterTopology"];
+        };
+        StorageClusterBackupGroup: {
+            /** Format: uuid */
+            cluster: string;
+            /** Format: int64 */
+            last_verified?: number | null;
+            /** Format: int64 */
+            oldest_pending?: number | null;
+            /** Format: int64 */
+            pending: number;
+            /** Format: int64 */
+            pending_bytes: number;
+            storage_group?: string | null;
+            /** Format: int64 */
+            verified: number;
+        };
+        StorageClusterBackupPoint: {
+            /** Format: int64 */
+            evidence_revision: number;
+            group: string;
+            /** Format: int64 */
+            missing_bodies: number;
+            /** Format: int64 */
+            missing_metadata: number;
+            name: string;
+            /** Format: int64 */
+            published_revision: number;
+            /** Format: int64 */
+            recoverable_through?: number | null;
+            /** Format: uuid */
+            storage: string;
+        };
+        StorageClusterBackupPoints: {
+            /** Format: uuid */
+            after?: string | null;
+            entries: components["schemas"]["StorageClusterBackupPoint"][];
+        };
+        StorageClusterCapacity: {
+            accounting?: components["schemas"]["StorageClusterAccounting"] | null;
+            accounting_ready?: boolean;
+            /** Format: int64 */
+            available_bytes: number;
+            /** Format: int64 */
+            limit?: number | null;
+            /** Format: int64 */
+            min_free_space: number;
+            /** Format: int64 */
+            reserved_bytes: number;
+            /** Format: int64 */
+            used_bytes: number;
+        };
+        StorageClusterCluster: {
+            /** Format: uuid */
+            id: string;
+            manifest: components["schemas"]["StorageClusterManifest"];
+            name: string;
+            policy: components["schemas"]["StorageClusterPolicy"];
+            /** Format: int64 */
+            revision: number;
+            state: string;
+        };
+        StorageClusterCreate: {
+            name: string;
+            policy?: components["schemas"]["StorageClusterPolicy"];
+        };
+        StorageClusterDevice: {
+            announcement: components["schemas"]["StorageClusterAnnouncement"];
+            /** Format: uuid */
+            cluster_id?: string | null;
+            /** Format: uuid */
+            media_id: string;
+            /** Format: uuid */
+            node_id: string;
+            /** Format: int64 */
+            observed_at: number;
+        };
+        StorageClusterGroup: {
+            /** Format: uuid */
+            id: string;
+            layout: components["schemas"]["StorageClusterLayout"];
+            members: string[];
+            replacing?: components["schemas"]["StorageClusterReplacement"] | null;
+        };
+        StorageClusterHealth: {
+            /** Format: int64 */
+            checked_at: number;
+            /** Format: int64 */
+            complete_copies?: number | null;
+            effective_acknowledgement?: components["schemas"]["StorageClusterAcknowledgement"] | null;
+            /** Format: int64 */
+            fully_protected: number;
+            online_members: number;
+            online_primary: number;
+            /** Format: int64 */
+            pending_bytes: number;
+            primary_domains: number;
+            /** Format: int64 */
+            readable: number;
+            state: string;
+            total_members: number;
+            /** Format: int64 */
+            tracked: number;
+        };
+        StorageClusterLayout: {
+            /** Format: int32 */
+            data_shards: number;
+            /** Format: int32 */
+            extra_copies: number;
+            /** Format: int32 */
+            parity_shards: number;
+            /**
+             * Format: int32
+             * @description Bytes per data shard in each stripe; default 1 MiB (64 KiB to 16 MiB, powers of two).
+             */
+            stripe_bytes: number;
+        };
+        StorageClusterManifest: {
+            /** Format: uuid */
+            cluster_id: string;
+            /** Format: uuid */
+            deployment_id: string;
+            /** Format: int32 */
+            format_version: number;
+            groups: components["schemas"]["StorageClusterGroup"][];
+            members: components["schemas"]["StorageClusterMember"][];
+            previous?: string | null;
+            publication_key: number[];
+            /** Format: uuid */
+            record_id: string;
+            /** Format: int64 */
+            revision: number;
+            /** Format: int64 */
+            takeover_epoch: number;
+        };
+        StorageClusterMedia: {
+            /** Format: int32 */
+            format_version: number;
+            /** Format: uuid */
+            media_id: string;
+        };
+        StorageClusterMember: {
+            /** Format: uuid */
+            media_id: string;
+            /** Format: uuid */
+            node_id: string;
+            state: string;
+            topology: components["schemas"]["StorageClusterTopology"];
+        };
+        StorageClusterMemberMove: {
+            /** Format: int64 */
+            bytes_per_second: number;
+            /** Format: uuid */
+            cluster: string;
+            /** Format: uuid */
+            group: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            source: string;
+            state: string;
+            /** Format: uuid */
+            target: string;
+        };
+        StorageClusterMemberState: {
+            /** Format: int64 */
+            revision: number;
+            state: string;
+        };
+        StorageClusterMembers: {
+            media_ids: string[];
+            /** Format: int64 */
+            revision: number;
+        };
+        StorageClusterMoveInput: {
+            /** Format: int64 */
+            bytes_per_second?: number | null;
+            /** Format: int64 */
+            revision: number;
+            /** Format: uuid */
+            source: string;
+            /** Format: uuid */
+            target?: string | null;
+        };
+        StorageClusterOverview: {
+            backups: components["schemas"]["StorageClusterBackupGroup"][];
+            clusters: components["schemas"]["StorageClusterCluster"][];
+            defaults: components["schemas"]["StorageClusterPolicy"];
+            devices: components["schemas"]["StorageClusterDevice"][];
+            layouts: components["schemas"]["StorageLayoutPreset"][];
+            member_moves: components["schemas"]["StorageClusterMemberMove"][];
+            runs: components["schemas"]["StorageClusterRun"][];
+        };
+        StorageClusterPolicy: {
+            /** @default all */
+            acknowledgement: components["schemas"]["StorageClusterAcknowledgement"];
+            /**
+             * Format: int64
+             * @default 16777216
+             */
+            backup_bytes_per_second: number;
+            /**
+             * Format: int32
+             * @default 0
+             */
+            backup_copies: number;
+            /** @default same_region */
+            data_regions: string;
+            /** @default null */
+            degraded_acknowledgement: components["schemas"]["StorageClusterAcknowledgement"] | null;
+            /**
+             * @description Layout for new writes. Defaults to one data shard with one extra copy.
+             * @default {
+             *       "data_shards": 1,
+             *       "extra_copies": 1,
+             *       "parity_shards": 0,
+             *       "stripe_bytes": 1048576
+             *     }
+             */
+            layout: components["schemas"]["StorageClusterLayout"];
+            /** @default idle */
+            node_priority: string;
+            /** @default spread */
+            parity_regions: string;
+            /** @default region_first */
+            placement_order: string;
+            /**
+             * Format: int32
+             * @description Maximum concurrent shard reads per request, independent of the layout; default 4.
+             * @default 4
+             */
+            read_parallelism: number;
+            /** @default different_region */
+            replica_regions: string;
+        };
+        StorageClusterReplacement: {
+            additional_slots?: string[];
+            /** Format: uuid */
+            retained_slot?: string | null;
+            /** @description The destination already owned data or recovery history when this move started. */
+            retained_target?: boolean;
+            /** Format: uuid */
+            source: string;
+            /** Format: uuid */
+            target: string;
+        };
+        StorageClusterRun: {
+            backup_group?: string | null;
+            /** Format: int64 */
+            byte_count: number;
+            /** Format: int64 */
+            bytes_per_second: number;
+            /** Format: int64 */
+            checked: number;
+            /** Format: uuid */
+            cluster: string;
+            /** Format: uuid */
+            id: string;
+            kind: string;
+            last_error?: string | null;
+            /** Format: uuid */
+            media_id?: string | null;
+            /** Format: int64 */
+            revision: number;
+            state: string;
+        };
+        StorageClusterRunInput: {
+            backup_group?: string | null;
+            /** Format: int64 */
+            bytes_per_second?: number | null;
+            kind: string;
+            /** Format: uuid */
+            media_id?: string | null;
+            /** Format: int64 */
+            revision: number;
+        };
+        StorageClusterSpace: {
+            groups: number;
+            /** Format: int64 */
+            logical_bytes: number;
+            /** Format: int64 */
+            primary_used_bytes: number;
+            writable_groups: number;
+        };
+        StorageClusterTakeover: {
+            media_ids: string[];
+            name: string;
+        };
+        StorageClusterTopology: {
+            purpose: string;
+            region?: string | null;
+            storage_group: string;
+            url: string;
+        };
+        StorageClusterUpdate: {
+            name: string;
+            policy: components["schemas"]["StorageClusterPolicy"];
+            /** Format: int64 */
+            revision: number;
+        };
+        StorageClusterWriteLoad: {
+            active: string[];
+            /** Format: int32 */
+            admitting: number;
+            /** Format: int32 */
+            slots: number;
+        };
+        StorageDrain: {
+            /** Format: int64 */
+            fragments: number;
+            /** Format: int64 */
+            groups: number;
+            /** Format: int64 */
+            moves: number;
+            /** Format: int64 */
+            pending_removals: number;
+            /** Format: int64 */
+            recovery_heads: number;
+            /** Format: int64 */
+            reservations: number;
+        };
+        StorageGroupPreview: {
+            groups: number;
+            /** Format: int64 */
+            logical_bytes: number;
+            /** Format: uuid */
+            media?: string | null;
+            reason?: string | null;
+        };
         StorageInput: {
             access_key?: string | null;
             /** Format: uuid */
             block_key_id?: string | null;
             bucket?: string | null;
+            /** Format: uuid */
+            cluster_id?: string | null;
             /** Format: int32 */
             control_concurrency?: number | null;
             endpoint?: string | null;
@@ -4213,6 +4897,21 @@ export interface components {
         };
         StorageKeyInput: {
             key?: string | null;
+        };
+        StorageLayoutPreset: {
+            /** Format: int32 */
+            copies: number;
+            /** Format: int32 */
+            data: number;
+            /** Format: double */
+            factor: number;
+            featured: boolean;
+            /** Format: int32 */
+            members: number;
+            /** Format: int32 */
+            parity: number;
+            /** Format: int32 */
+            tolerance: number;
         };
         StoragePatch: {
             access_key?: string | null;
@@ -4321,7 +5020,10 @@ export interface components {
             revision: string;
         };
         StorageRecoveryProbe: {
+            backup_group?: string | null;
             deployment_key?: string | null;
+            /** Format: uuid */
+            namespace?: string | null;
             storage: components["schemas"]["StorageInput"];
         };
         StorageRecoveryProbeResult: {
@@ -4329,6 +5031,18 @@ export interface components {
             state: string;
             /** Format: uuid */
             storage?: string | null;
+        };
+        StorageRecoverySource: {
+            available: boolean;
+            /** Format: uuid */
+            id: string;
+            prefix?: string | null;
+            revision?: string | null;
+        };
+        StorageRecoverySources: {
+            entries: components["schemas"]["StorageRecoverySource"][];
+            /** Format: uuid */
+            next?: string | null;
         };
         StorageRecoveryStart: {
             revision: string;
@@ -4360,6 +5074,9 @@ export interface components {
             /** Format: uuid */
             block_key_id?: string | null;
             bucket?: string | null;
+            capabilities: components["schemas"]["StorageCapabilities"];
+            /** Format: uuid */
+            cluster_id?: string | null;
             /** Format: int32 */
             control_concurrency?: number | null;
             /** Format: date-time */
@@ -4612,6 +5329,10 @@ export interface components {
         UserPatch: {
             enabled?: boolean | null;
             role?: string | null;
+        };
+        VerifyBackups: {
+            /** Format: int64 */
+            revision: number;
         };
         Website: {
             error_document: string;
@@ -6478,6 +7199,39 @@ export interface operations {
             };
         };
     };
+    cluster_node_handoff: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HandoffInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Handoff"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     cluster_rekey_node: {
         parameters: {
             query?: never;
@@ -8089,6 +8843,433 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["CredentialRotation"];
                 };
+            };
+        };
+    };
+    storage_clusters: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterOverview"];
+                };
+            };
+        };
+    };
+    storage_cluster_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterCreate"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterCluster"];
+                };
+            };
+        };
+    };
+    storage_cluster_takeover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterTakeover"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterCluster"];
+                };
+            };
+        };
+    };
+    storage_cluster_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterUpdate"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterCluster"];
+                };
+            };
+        };
+    };
+    storage_cluster_backup_points: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterBackupPoints"];
+                };
+            };
+        };
+    };
+    storage_cluster_repair: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                fragment: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaskStarted"];
+                };
+            };
+        };
+    };
+    storage_cluster_enable: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterMembers"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterCluster"];
+                };
+            };
+        };
+    };
+    storage_cluster_preview_groups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterMembers"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageGroupPreview"];
+                };
+            };
+        };
+    };
+    storage_cluster_health: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterHealth"];
+                };
+            };
+        };
+    };
+    storage_cluster_members: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterMembers"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterCluster"];
+                };
+            };
+        };
+    };
+    storage_cluster_member_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                media: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterMemberState"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterCluster"];
+                };
+            };
+        };
+    };
+    storage_cluster_move: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterMoveInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterMemberMove"];
+                };
+            };
+        };
+    };
+    storage_cluster_move_state: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                job: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MoveState"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterMemberMove"];
+                };
+            };
+        };
+    };
+    storage_cluster_recovery_sources: {
+        parameters: {
+            query: {
+                media: string;
+                after?: string | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageRecoverySources"];
+                };
+            };
+        };
+    };
+    storage_cluster_start_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StorageClusterRunInput"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterRun"];
+                };
+            };
+        };
+    };
+    storage_cluster_cancel_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                job: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyBackups"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterRun"];
+                };
+            };
+        };
+    };
+    storage_cluster_space: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StorageClusterSpace"];
+                };
+            };
+        };
+    };
+    storage_cluster_verify_backups: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VerifyBackups"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

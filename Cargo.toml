@@ -41,8 +41,10 @@ md5-checkpoint = { package = "md-5", version = "=0.11.0" }
 object_store = { version = "=0.14.2", default-features = false, features = ["aws", "fs"] }
 rusqlite = { version = "=0.39.0", features = ["uuid"] }
 tokio-util = { version = "0.7", features = ["io", "compat"] }
+reed-solomon-erasure = "=6.0.0"
 rpassword = "7.5"
 reqwest = { version = "=0.13.5", default-features = false, features = ["json", "rustls"] }
+http-body-util = "0.1"
 rustls = { version = "=0.23.45", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 s3s = "=0.16.1"
 s3s-sigv4 = "=0.16.1"
@@ -66,6 +68,7 @@ uuid = { version = "1", features = ["v4", "v7", "serde"] }
 utoipa = { version = "=6.0.0", features = ["chrono", "uuid", "axum_extras"] }
 utoipa-axum = "=0.3.0"
 yamux = "=0.14.1"
+zeroize = "1"
 zstd = { version = "=0.14.0", features = ["experimental"] }
 
 [build-dependencies]

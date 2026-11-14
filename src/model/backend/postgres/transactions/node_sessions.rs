@@ -112,8 +112,11 @@ pub(in super::super) async fn provision_node(
 ) -> Result<crate::cluster::NodeState> {
     check_node_name(name)?;
     ensure!(
-        role.is_none_or(|role| matches!(role, "data" | "worker" | "node")),
-        s3s::s3_error!(InvalidArgument, "node role must be data, worker or node")
+        role.is_none_or(|role| matches!(role, "data" | "worker" | "node" | "storage")),
+        s3s::s3_error!(
+            InvalidArgument,
+            "node role must be data, worker, node or storage"
+        )
     );
     let mut tx = backend.pool.begin().await?;
     backend.fence_control(&mut tx).await?;
@@ -145,7 +148,7 @@ pub(in super::super) async fn provision_node(
         let (id, role, _, generation) =
             existing.ok_or_else(|| s3s::s3_error!(NoSuchKey, "node not found"))?;
         ensure!(
-            matches!(role.as_str(), "data" | "worker" | "node"),
+            matches!(role.as_str(), "data" | "worker" | "node" | "storage"),
             s3s::s3_error!(
                 InvalidRequest,
                 "use local control recovery for control nodes"
@@ -188,7 +191,7 @@ pub(in super::super) async fn authenticate_rpc_node(
         .ok_or(crate::model::Error::NodeAuthentication)?;
     verify_node_identity(&row, state, &state.role, key)?;
     ensure!(
-        matches!(state.role.as_str(), "data" | "worker" | "node"),
+        matches!(state.role.as_str(), "data" | "worker" | "node" | "storage"),
         crate::model::Error::NodeAuthentication
     );
     ensure!(
@@ -199,20 +202,24 @@ pub(in super::super) async fn authenticate_rpc_node(
 }
 
 async fn node_snapshot(
-    db: &mut PgConnection,
+    tx: &mut queries::storage_cluster::Tx<'_>,
     node: Uuid,
 ) -> Result<crate::model::session::Snapshot> {
-    let settings = queries::node_settings().fetch_all(&mut *db).await?;
-    let native_pending = queries::native::pending(node).fetch_one(&mut *db).await?;
-    let work_pending = queries::work::pending(node).fetch_one(&mut *db).await?;
+    let settings = queries::node_settings().fetch_all(&mut **tx).await?;
+    let native_pending = queries::native::pending(node).fetch_one(&mut **tx).await?;
+    let work_pending = queries::work::pending(node).fetch_one(&mut **tx).await?;
     let (boot, fence, epoch, valid_for_ms, maintenance, draining, mode, mode_revision) =
         queries::node_session_status(node)
-            .fetch_optional(&mut *db)
+            .fetch_optional(&mut **tx)
             .await?
             .ok_or(crate::model::Error::NodeInactive)?;
+    let handoff = queries::node_handoff::row(node)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let draining = draining || handoff.as_ref().is_some_and(|row| row.state != "serving");
     let pending_uploads = if draining {
         queries::node_upload_backlog(Some(node))
-            .fetch_one(db)
+            .fetch_one(&mut **tx)
             .await?
             .0
     } else {
@@ -226,6 +233,22 @@ async fn node_snapshot(
         valid_for_ms,
         maintenance,
         draining,
+        storage_closed: if let Some(h) = &handoff {
+            if matches!(h.state.as_str(), "offline_ready" | "resuming") {
+                true
+            } else if h.state == "preparing"
+                && queries::node_handoff::row_storage(node)
+                    .fetch_one(&mut **tx)
+                    .await?
+            {
+                super::super::node_handoff::storage(tx, node).await?.empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        },
+        handoff_revision: handoff.map_or(0, |row| row.revision),
         settings,
         grants: Vec::new(),
         native_pending,
@@ -421,6 +444,7 @@ pub(in super::super) async fn report_node_session(
     if !written {
         return Ok(false);
     }
+    super::super::node_handoff::observed(&mut tx, state.node_id, report).await?;
     if let Some(sample) = &sample {
         queries::node_runtime_sample(state.node_id, sample)
             .execute(&mut *tx)
@@ -436,10 +460,15 @@ pub(in super::super) async fn require_node_run(
     run: crate::model::session::Run,
     exclusive: bool,
 ) -> Result<crate::model::session::Session> {
-    queries::active_node_session(state.node_id, state.credential_generation, run, exclusive)
-        .fetch_optional(db)
-        .await?
-        .ok_or_else(|| crate::model::Error::NodeExpired.into())
+    let mut session =
+        queries::active_node_session(state.node_id, state.credential_generation, run, exclusive)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or(crate::model::Error::NodeExpired)?;
+    session.draining |= queries::node_handoff::gate(state.node_id)
+        .fetch_one(db)
+        .await?;
+    Ok(session)
 }
 
 pub(in super::super) async fn sync_node(

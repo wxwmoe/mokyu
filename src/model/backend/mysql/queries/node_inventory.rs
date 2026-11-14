@@ -6,10 +6,10 @@ pub(in super::super) fn pool(b: &Backend) -> &sqlx::MySqlPool {
     &b.pool
 }
 pub(in super::super) fn page(after: Option<Uuid>, limit: i64) -> Rows<'static, Observation> {
-    sqlx::query_as("SELECT id,name,role,enabled,CAST(UNIX_TIMESTAMP(last_seen_at)*1000000 AS SIGNED) AS last_seen,CAST(UNIX_TIMESTAMP(created_at)*1000000 AS SIGNED) AS created,CAST(UNIX_TIMESTAMP(reported_at)*1000000 AS SIGNED) AS received,report,run_state FROM nodes WHERE (? IS NULL OR id>?) ORDER BY id LIMIT ?").bind(after).bind(after).bind(limit)
+    sqlx::query_as("SELECT id,name,role,enabled,CAST(UNIX_TIMESTAMP(last_seen_at)*1000000 AS SIGNED) AS last_seen,CAST(UNIX_TIMESTAMP(created_at)*1000000 AS SIGNED) AS created,CAST(UNIX_TIMESTAMP(reported_at)*1000000 AS SIGNED) AS received,report,run_state,EXISTS(SELECT 1 FROM node_handoffs h WHERE h.node_id=nodes.id AND h.state<>'serving') AS handoff FROM nodes WHERE (? IS NULL OR id>?) ORDER BY id LIMIT ?").bind(after).bind(after).bind(limit)
 }
 pub(in super::super) fn node(id: Uuid) -> Rows<'static, Observation> {
-    sqlx::query_as("SELECT id,name,role,enabled,CAST(UNIX_TIMESTAMP(last_seen_at)*1000000 AS SIGNED) AS last_seen,CAST(UNIX_TIMESTAMP(created_at)*1000000 AS SIGNED) AS created,CAST(UNIX_TIMESTAMP(reported_at)*1000000 AS SIGNED) AS received,report,run_state FROM nodes WHERE id=?").bind(id)
+    sqlx::query_as("SELECT id,name,role,enabled,CAST(UNIX_TIMESTAMP(last_seen_at)*1000000 AS SIGNED) AS last_seen,CAST(UNIX_TIMESTAMP(created_at)*1000000 AS SIGNED) AS created,CAST(UNIX_TIMESTAMP(reported_at)*1000000 AS SIGNED) AS received,report,run_state,EXISTS(SELECT 1 FROM node_handoffs h WHERE h.node_id=nodes.id AND h.state<>'serving') AS handoff FROM nodes WHERE id=?").bind(id)
 }
 pub(in super::super) fn status() -> Rows<'static, (String, i64, bool, i64)> {
     sqlx::query_as(
@@ -53,8 +53,10 @@ pub(in super::super) fn history(
 ) -> Scalar<'static, sqlx::types::Json<ClusterRuntimePoint>> {
     sqlx::query_scalar("SELECT sample FROM cluster_runtime_samples WHERE captured_at>=TIMESTAMPADD(MICROSECOND,?,TIMESTAMP\'1970-01-01 00:00:00\') ORDER BY captured_at DESC LIMIT ?").bind(since).bind(limit)
 }
-pub(in super::super) fn enabled() -> Scalar<'static, i64> {
-    sqlx::query_scalar("SELECT CAST(count(*) AS SIGNED) FROM nodes WHERE enabled")
+pub(in super::super) fn runtime_reporters() -> Scalar<'static, i64> {
+    sqlx::query_scalar(
+        "SELECT CAST(count(*) AS SIGNED) FROM nodes WHERE enabled AND role IN ('control','data','worker','node')",
+    )
 }
 pub(in super::super) fn window(
     since: i64,
@@ -62,7 +64,7 @@ pub(in super::super) fn window(
     sqlx::query_as(
         "SELECT s.node_id, CAST(UNIX_TIMESTAMP(s.received_at)*1000000 AS SIGNED), s.sample
          FROM nodes n JOIN node_runtime_samples s ON s.node_id=n.id
-         WHERE n.enabled AND s.received_at>=TIMESTAMPADD(MICROSECOND,?,TIMESTAMP'1970-01-01 00:00:00')
+         WHERE n.enabled AND n.role IN ('control','data','worker','node') AND s.received_at>=TIMESTAMPADD(MICROSECOND,?,TIMESTAMP'1970-01-01 00:00:00')
            AND s.received_at>=COALESCE((
                SELECT r.received_at FROM node_runtime_samples r WHERE r.node_id=n.id
                ORDER BY r.received_at DESC LIMIT 1 OFFSET 1

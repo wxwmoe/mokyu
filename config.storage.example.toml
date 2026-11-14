@@ -1,0 +1,20 @@
+# For `mokyu storage`. Provision on control with:
+# mokyu cli cluster create storage-1 storage
+# Save the returned identity as /data/node.json with mode 0600.
+# Storage has no database credentials or deployment key.
+[instance]
+control_url = "https://control.example.com"
+data_path = "/data"
+#region = "dc-1"
+# Set an address reachable directly by other nodes and a physical failure group.
+node_url = "tcp://storage-1.internal.example:9003"
+listen_node = "0.0.0.0:9003"
+storage_group = "server-1"
+#storage_purpose = "primary" # primary | backup
+# Keep the local status/CLI listener private.
+listen_control = "127.0.0.1:9002"
+#data_limit = "100GiB"
+min_free_space = "1GiB"
+stream_memory_budget = "256MiB"
+#request_connections = 128
+#cpu_jobs = 2

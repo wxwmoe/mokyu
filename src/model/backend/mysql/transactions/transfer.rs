@@ -687,11 +687,7 @@ pub(in super::super) async fn prepare_raw(
                 == 1,
             Error::OperationAborted
         );
-        let medium = if medium == "local" {
-            "local"
-        } else {
-            "shared_s3"
-        };
+        let medium = if medium == "local" { "local" } else { "shared" };
         let location = uuid::Uuid::now_v7();
         let id: Id = i64::try_from(
             base::raw_insert(
@@ -830,7 +826,7 @@ pub(in super::super) async fn raw_progress(
         }
         RawProgress::Started { upload } => {
             ensure!(
-                plan.target.medium == "shared_s3" && !plan.parts.is_empty(),
+                plan.target.medium == "shared" && !plan.parts.is_empty(),
                 Error::OperationAborted
             );
             if let Some(current) = unit.upload_id {
@@ -904,8 +900,9 @@ pub(in super::super) async fn raw_progress(
                     .is_none_or(|expected| expected == digest),
                 Error::SourceUnavailable
             );
+            let native = super::super::storage_native::published_raw_copy(db, &plan.target).await?;
             ensure!(
-                plan.parts.is_empty() || unit.written_bytes == plan.target.size,
+                native || plan.parts.is_empty() || unit.written_bytes == plan.target.size,
                 Error::OperationAborted
             );
             ensure!(

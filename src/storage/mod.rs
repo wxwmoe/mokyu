@@ -6,6 +6,7 @@ use crate::{
 pub(crate) mod assembly;
 mod backlog;
 pub(crate) mod cache;
+pub(crate) mod data_space;
 pub(crate) mod diagnostics;
 pub(crate) mod external;
 pub(crate) mod external_test;
@@ -18,6 +19,7 @@ pub(crate) mod marker;
 mod memory;
 pub(crate) mod model;
 mod multipart;
+pub(crate) mod native;
 pub(crate) mod origin;
 pub(crate) mod pack_ranges;
 pub(crate) mod pack_writer;
@@ -94,6 +96,8 @@ pub(crate) fn is_fragment_key(key: &str) -> bool {
 }
 
 pub struct Storage {
+    pub(crate) native_control: Arc<native::control::Control>,
+    region: Option<String>,
     local_memory: Mutex<HashMap<Uuid, local_memory::Body>>,
     write_backlog: Mutex<backlog::Backlog>,
     pub(crate) write_memory: memory::Pool,
@@ -173,6 +177,8 @@ pub struct Storage {
 async fn build_store(
     options: StoreOptions,
     secrets: &Secrets,
+    native_control: Arc<native::control::Control>,
+    region: Option<String>,
     shared_permits: &Option<Arc<dyn crate::model::cluster::StoragePermits>>,
     row: crate::model::StorageRecord,
     profile: &StorageProfile,
@@ -188,7 +194,7 @@ async fn build_store(
     let prefix = record.prefix.clone();
     let identity_marker = record.identity_marker.clone();
     let is_local = record.r#type == "local";
-    let target = VerifiedStore::build(&record, options, secrets)?;
+    let target = VerifiedStore::build_control(&record, options, secrets, native_control, region)?;
     let raw_root = record.path.as_ref().map(|path| {
         PathBuf::from(path)
             .join(prefix.trim_matches('/'))
@@ -215,6 +221,7 @@ async fn build_store(
         buffered_backend,
         profile: Arc::new(profile.clone()),
         backend: target.backend,
+        native: target.native,
         multipart: target.multipart,
         streaming: target.streaming,
         raw_root,
@@ -336,6 +343,7 @@ impl Storage {
     pub async fn new(
         c: &Config,
         secrets: Arc<Secrets>,
+        native_control: Arc<native::control::Control>,
         budget: &Budget,
         physical: Arc<dyn crate::model::PhysicalStore>,
         remote_parts: Option<Arc<dyn crate::model::cluster::NodeWrites>>,
@@ -369,6 +377,12 @@ impl Storage {
         }
         let disk = Arc::new(Disk {
             root: c.instance.data_path.clone(),
+            data: c
+                .instance
+                .data_limit
+                .as_deref()
+                .map(|limit| data_space::Budget::open(&c.instance.data_path, config::bytes(limit)?))
+                .transpose()?,
             limits: [
                 c.instance
                     .multipart_limit
@@ -399,6 +413,9 @@ impl Storage {
             pending: Mutex::new(HashSet::new()),
         });
         disk.initialize().await?;
+        if let Some(data) = &disk.data {
+            data.start();
+        }
         let aging = Duration::from_secs(30);
         let defaults = (
             budget.storage_read_slots,
@@ -418,6 +435,8 @@ impl Storage {
             let mut backend = build_store(
                 StoreOptions::from_profile(&profile)?,
                 &secrets,
+                native_control.clone(),
+                c.instance.region.clone(),
                 &shared_permits,
                 row,
                 &profile,
@@ -432,6 +451,8 @@ impl Storage {
             targets.insert(id, Arc::new(backend));
         }
         let s = Self {
+            native_control,
+            region: c.instance.region.clone(),
             write_backlog: Mutex::new(backlog::Backlog::new(physical.write_backlog().await?)),
             maintenance,
             access: Arc::new(crate::status::access::Access::new(
@@ -623,12 +644,41 @@ impl Storage {
                 .as_deref()
                 .context("local storage floor is missing")?,
         )?;
-        Ok(Some(local::Space::claim(
-            root,
-            floor,
-            bytes,
-            &self.disk.space_for(root)?,
-        )?))
+        Ok(Some(self.disk.reserve_space(root, floor, bytes)?))
+    }
+
+    async fn put_bytes(
+        &self,
+        target: &StoreBackend,
+        backend: Arc<dyn ObjectStore>,
+        path: Path,
+        bytes: Bytes,
+        permit: StorePermit,
+    ) -> Result<()> {
+        let mut space = self.local_space(target, bytes.len() as u64)?;
+        if let Some(space) = &mut space {
+            let root = target.raw_root.as_ref().and_then(|p| p.parent()).unwrap();
+            space.observe(vec![root.join(path.as_ref())])?;
+        }
+        let diagnostics = self.diagnostics.clone();
+        let write = async move {
+            let _permit = permit;
+            let _space = space;
+            #[cfg(feature = "fault-injection")]
+            if _space.is_some() {
+                crate::faults::point("data-directory-write").await;
+            }
+            backend
+                .put(&path, bytes.into())
+                .await
+                .inspect_err(|error| diagnostics.backend(error))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        if target.is_local && self.disk.data.is_some() {
+            tokio::spawn(write).await?
+        } else {
+            write.await
+        }
     }
     fn local_cache(&self, storage_id: Option<Uuid>) -> Result<CachePolicy> {
         let target = self.store_backend(storage_id.context("source has no storage")?)?;
@@ -777,6 +827,8 @@ impl Storage {
                 build_store(
                     StoreOptions::from_profile(&profile)?,
                     &self.secrets,
+                    self.native_control.clone(),
+                    self.region.clone(),
                     &self.shared_permits,
                     row,
                     &profile,
@@ -913,10 +965,14 @@ impl Storage {
         }
         Ok(())
     }
-    pub async fn check_identity(&self) -> Result<()> {
+    pub async fn check_identity(&self, startup: bool) -> Result<()> {
         let ids = self.storage_ids();
         ensure!(!ids.is_empty(), "no store is configured");
         for id in ids {
+            // Native nodes must register with the listener before their first verified I/O.
+            if startup && self.store_backend(id)?.native.is_some() {
+                continue;
+            }
             self.check_storage(id).await?;
         }
         Ok(())
@@ -990,7 +1046,13 @@ impl Storage {
             .await?;
         }
         let options = StoreOptions::from_profile(profile)?;
-        let target = VerifiedStore::build(&record, options, &self.secrets)?;
+        let target = VerifiedStore::build_control(
+            &record,
+            options,
+            &self.secrets,
+            self.native_control.clone(),
+            self.region.clone(),
+        )?;
         let _permit = crate::storage::resource_gate::PRIORITY
             .scope(
                 crate::storage::resource_gate::MAINTENANCE,
@@ -1005,7 +1067,7 @@ impl Storage {
             .load(record.id)
             .await
             .with_context(|| format!("storage profile is missing for {}", record.id))?;
-        self.verify_store_with_profile(record, &profile).await
+        self.verify_store_with_profile(record, &profile, true).await
     }
 
     pub(crate) async fn verify_relocation(
@@ -1021,8 +1083,20 @@ impl Storage {
             )?;
         }
         let options = StoreOptions::from_profile(profile)?;
-        let previous = VerifiedStore::build(source, options, &self.secrets)?;
-        let next = VerifiedStore::build(target, options, &self.secrets)?;
+        let previous = VerifiedStore::build_control(
+            source,
+            options,
+            &self.secrets,
+            self.native_control.clone(),
+            self.region.clone(),
+        )?;
+        let next = VerifiedStore::build_control(
+            target,
+            options,
+            &self.secrets,
+            self.native_control.clone(),
+            self.region.clone(),
+        )?;
         let _permit = self.controls.acquire().await?;
         next.verify_relocation(
             &previous,
@@ -1036,6 +1110,7 @@ impl Storage {
         &self,
         record: StoreRecord,
         profile: &StorageProfile,
+        probe_writes: bool,
     ) -> Result<()> {
         if let Some(path) = &record.path {
             local::validate_storage_path(
@@ -1043,15 +1118,27 @@ impl Storage {
                 &PathBuf::from(path).join(record.prefix.trim_matches('/')),
             )?;
         }
-        let target =
-            VerifiedStore::build(&record, StoreOptions::from_profile(profile)?, &self.secrets)?;
+        let target = VerifiedStore::build_control(
+            &record,
+            StoreOptions::from_profile(profile)?,
+            &self.secrets,
+            self.native_control.clone(),
+            self.region.clone(),
+        )?;
         let _permit = crate::storage::resource_gate::PRIORITY
             .scope(
                 crate::storage::resource_gate::MAINTENANCE,
                 self.controls.acquire(),
             )
             .await?;
-        target.verify().await
+        target.verify().await?;
+        if probe_writes
+            && record.enabled
+            && let Some(native) = &target.native
+        {
+            native.probe().await?;
+        }
+        Ok(())
     }
     async fn check_storage_inner(&self, target: &StoreBackend) -> Result<()> {
         // A restarting control must verify the marker while data nodes still hold read permits.
@@ -1198,22 +1285,12 @@ impl Storage {
             .copied()
             .collect()
     }
-    fn shared_staging_id(&self) -> Result<Uuid> {
-        ensure!(
-            self.staging.is_some(),
-            "shared staging requires a node deployment"
-        );
-        let id = self
-            .staging_storage_id
-            .context("cluster mode requires uploads.staging_storage_id")?;
-        let target = self.store_backend(id)?;
-        ensure!(
-            !target.is_local,
-            "cluster staging storage must be S3-compatible"
-        );
-        Ok(id)
-    }
-    async fn claim_staging(&self, storage_id: Uuid, key: &str, bytes: u64) -> Result<()> {
+    pub(crate) async fn claim_staging(
+        &self,
+        storage_id: Uuid,
+        key: &str,
+        bytes: u64,
+    ) -> Result<()> {
         self.staging
             .as_ref()
             .context("shared staging requires a node deployment")?
@@ -1234,19 +1311,39 @@ impl Storage {
         Ok(())
     }
     async fn put_staged(&self, storage_id: Uuid, key: &str, data: Bytes) -> Result<()> {
-        self.ensure_storage_verified(storage_id).await?;
         self.claim_staging(storage_id, key, data.len() as u64)
             .await?;
-        let target = self.store_backend(storage_id)?;
-        let result = target
-            .backend
-            .put(&Path::from(key), data.into())
-            .await
-            .inspect_err(|e| self.diagnostics.backend(e));
-        if let Err(error) = result {
+        let result = self.put_reserved_tail(storage_id, key, data).await;
+        if result.is_err() {
             let _ = self.release_staging(storage_id, key).await;
-            return Err(error.into());
         }
+        result
+    }
+    pub(crate) async fn put_reserved_tail(
+        &self,
+        storage_id: Uuid,
+        key: &str,
+        data: Bytes,
+    ) -> Result<()> {
+        self.ensure_storage_verified(storage_id).await?;
+        let target = self.store_backend(storage_id)?;
+        let mut options = object_store::PutOptions::default();
+        if target.native.is_some() {
+            let owner = Uuid::parse_str(
+                key.strip_prefix(STAGING_PREFIX)
+                    .context("invalid staging key")?,
+            )?;
+            options.mode = object_store::PutMode::Create;
+            options.extensions.insert(native::store::Publication {
+                owner,
+                area: crate::content::fragment::Area::Blocks,
+            });
+        }
+        target
+            .backend
+            .put_opts(&Path::from(key), data.into(), options)
+            .await
+            .inspect_err(|e| self.diagnostics.backend(e))?;
         Ok(())
     }
     async fn read_staged(&self, storage_id: Uuid, key: &str, bound: usize) -> Result<Vec<u8>> {
@@ -1274,22 +1371,41 @@ impl Storage {
         self.release_staging(storage_id, key).await
     }
     pub(crate) async fn shared_staging_ready(&self) -> Result<()> {
-        let _ = self.shared_staging_id()?;
         ensure!(
             self.staging_bytes_limit.is_none_or(|n| n > 0),
             "uploads.staging_bytes_limit must be positive"
         );
+        let ids = match self.staging_storage_id {
+            Some(id) => vec![id],
+            None => self.targets.read().unwrap().keys().copied().collect(),
+        };
+        for id in ids {
+            let target = self.store_backend(id)?;
+            ensure!(
+                !target.is_local,
+                "cluster staging requires a shared backend"
+            );
+            self.ensure_storage_verified(id).await?;
+            if let Some(native) = &target.native {
+                native.probe().await?;
+            }
+        }
         Ok(())
     }
     pub(crate) async fn write_fragment(
         &self,
         id: Uuid,
+        staging_storage_id: Option<Uuid>,
         data: &[u8],
     ) -> Result<(Option<Uuid>, Option<String>, Option<Fragment>)> {
         if self.staging.is_none() {
             return Ok((None, None, Some(self.disk.write_fragment(id, data).await?)));
         }
-        let storage_id = self.shared_staging_id()?;
+        let storage_id = staging_storage_id.context("upload has no shared staging backend")?;
+        ensure!(
+            !self.store_backend(storage_id)?.is_local,
+            "cluster staging requires a shared backend"
+        );
         let key = fragment_key(id);
         self.put_staged(storage_id, &key, Bytes::copy_from_slice(data))
             .await?;
@@ -1326,7 +1442,7 @@ impl Storage {
                 (offset as u64)
                     .checked_add(source.size as u64)
                     .is_some_and(|end| end <= length),
-                "multipart range exceeds file"
+                codec::IntegrityError::Length
             );
             file.seek(std::io::SeekFrom::Start(offset as u64)).await?;
             let mut bytes = vec![0; source.size as usize];
@@ -1462,7 +1578,7 @@ impl Storage {
             let removal = CacheRemoval::new(&e.pins);
             let path = e.file.path(&self.disk.root, id);
             drop(fifo);
-            let result = CacheFile::remove(path).await;
+            let result = CacheFile::remove(path, &self.disk).await;
             fifo = self.fifo.lock().await;
             match result {
                 Ok(()) => {}
@@ -1475,7 +1591,7 @@ impl Storage {
         }
         let path = self.pending_chunk_path(id, compressed);
         tokio::fs::create_dir_all(path.parent().unwrap()).await?;
-        let ticket = loop {
+        let mut ticket = loop {
             if fifo.entries.len() < policy.max_entries
                 && let Ok(ticket) =
                     self.disk
@@ -1493,7 +1609,7 @@ impl Storage {
             drop(fifo);
             #[cfg(feature = "fault-injection")]
             crate::faults::point("cache-delete").await;
-            let result = CacheFile::remove(path).await;
+            let result = CacheFile::remove(path, &self.disk).await;
             fifo = self.fifo.lock().await;
             match result {
                 Ok(()) => {}
@@ -1510,6 +1626,7 @@ impl Storage {
         };
         drop(fifo);
         let tmp = path.with_extension(if compressed { "zst.tmp" } else { "raw.tmp" });
+        ticket.observe(vec![tmp.clone(), path.clone()])?;
         tokio::fs::create_dir_all(path.parent().unwrap()).await?;
         let result = async {
             let mut f = tokio::fs::OpenOptions::new()
@@ -1758,7 +1875,6 @@ impl Storage {
         let size = encoded.len();
         #[cfg(feature = "fault-injection")]
         crate::faults::point("storage-put-permitted").await;
-        let space = self.local_space(&target, size as u64)?;
         let backend = if buffered {
             self.physical.buffer_chunk(c, None).await?;
             self.buffered_writes.store(true, Ordering::Release);
@@ -1769,17 +1885,17 @@ impl Storage {
         } else {
             &target.backend
         };
-        let result = backend
-            .put(
-                &self.path_for(storage_id, c.address())?,
-                Bytes::from(encoded).into(),
+        let result = self
+            .put_bytes(
+                &target,
+                backend.clone(),
+                self.path_for(storage_id, c.address())?,
+                Bytes::from(encoded),
+                permit,
             )
-            .await
-            .inspect_err(|e| self.diagnostics.backend(e));
+            .await;
         operation.finish(result.is_err());
         result?;
-        drop(space);
-        drop(permit);
         self.operations[1].bytes(size as u64);
         self.backend_write_bytes
             .fetch_add(size as u64, Ordering::Relaxed);
@@ -2504,7 +2620,7 @@ impl Storage {
         let storage = pack.storage_id.context("pack has no store")?;
         self.ensure_storage_verified(storage).await?;
         let target = self.store_backend(storage)?;
-        let _write = target.writes.acquire().await?;
+        let _write = Arc::new(target.writes.acquire().await?);
         self.background_writable()?;
         let mut operation = self.operations[1].begin();
         self.backend_puts.fetch_add(1, Ordering::Relaxed);
@@ -2515,23 +2631,44 @@ impl Storage {
             let upper = pack.raw_size as usize
                 + 8
                 + pack.member_count as usize * crate::content::pack::MAX_MEMBER_TAG;
-            let mut writer = pack_writer::Writer::new(
-                target.backend.clone(),
-                path,
-                target.raw_root.as_ref().and_then(|p| p.parent()),
-                upper,
-            )
-            .await?;
+            let mut writer = if let Some(native) = &target.native
+                && upper > crate::content::pack::SINGLE_PUT
             {
-                let _space = self.local_space(&target, frame::HEADER.len() as u64)?;
-                writer.put(Bytes::from_static(frame::HEADER)).await?;
-            }
+                pack_writer::Writer::spool(
+                    native.clone(),
+                    path,
+                    upper,
+                    self.file_cache(),
+                    self.local_cache(Some(storage))?,
+                    None,
+                )
+                .await?
+            } else {
+                pack_writer::Writer::new(
+                    target.backend.clone(),
+                    path,
+                    target.raw_root.as_ref().and_then(|p| p.parent()),
+                    upper,
+                    Some((
+                        self.disk.clone(),
+                        target
+                            .profile
+                            .min_free_space
+                            .as_deref()
+                            .map(config::bytes)
+                            .transpose()?
+                            .unwrap_or(0),
+                        _write.clone(),
+                    )),
+                )
+                .await?
+            };
+            writer.put(Bytes::from_static(frame::HEADER)).await?;
             let mut builder = frame::Builder::new();
             let mut entries = Vec::with_capacity(pack.member_count as usize);
             futures_util::pin_mut!(files);
             while let Some((chunk, file)) = files.try_next().await? {
-                let (position, body) = builder.append(&chunk, &file)?;
-                let _space = self.local_space(&target, body.len() as u64)?;
+                let (position, _) = builder.append(&chunk, &file)?;
                 entries.push((chunk.id, frame::Entry::new(&chunk, position)?));
                 writer.put(file.slice(codec::FILE_HEADER.len()..)).await?;
             }
@@ -2582,12 +2719,15 @@ impl Storage {
         let size = data.len() as u64;
         #[cfg(feature = "fault-injection")]
         crate::faults::point("storage-put-permitted").await;
-        let _space = self.local_space(&target, size)?;
-        let result = target
-            .backend
-            .put(path, Bytes::from(data).into())
-            .await
-            .inspect_err(|e| self.diagnostics.backend(e));
+        let result = self
+            .put_bytes(
+                &target,
+                target.backend.clone(),
+                path.clone(),
+                Bytes::from(data),
+                _permit,
+            )
+            .await;
         operation.finish(result.is_err());
         result?;
         self.operations[1].bytes(size);
@@ -2601,11 +2741,21 @@ impl Storage {
         self.background_writable()?;
         let mut operation = self.operations[2].begin();
         self.backend_deletes.fetch_add(1, Ordering::Relaxed);
-        let result = match target.backend.delete(path).await {
-            Err(object_store::Error::NotFound { .. }) => Ok(()),
-            result => result,
-        }
-        .inspect_err(|e| self.diagnostics.backend(e));
+        let result = if target.is_local && self.disk.data.is_some() {
+            let root = target.raw_root.as_ref().and_then(|p| p.parent()).unwrap();
+            match self.disk.remove_committed(root.join(path.as_ref())).await {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        } else {
+            match target.backend.delete(path).await {
+                Err(object_store::Error::NotFound { .. }) => Ok(()),
+                result => result
+                    .inspect_err(|e| self.diagnostics.backend(e))
+                    .map_err(anyhow::Error::from),
+            }
+        };
         operation.finish(result.is_err());
         result?;
         Ok(())

@@ -121,8 +121,23 @@ pub(in super::super) async fn begin_node_write(
     authority.lock(&mut tx).await?;
     let mut completion = None;
     let upload = if let Some(manifest) = &input.intent.completion {
-        let (upload, summary, live) =
-            prepare_node_completion(&mut tx, &input, bucket.id, &authority, manifest).await?;
+        let result = prepare_node_completion(
+            &mut tx,
+            state.node_id,
+            &input,
+            bucket.id,
+            &authority,
+            manifest,
+        )
+        .await;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.is::<crate::model::node_tail::Pending>())
+        {
+            tx.commit().await?;
+            return Err(result.err().unwrap());
+        }
+        let (upload, summary, live) = result?;
         if live || upload.state == "completed" {
             let reply = write::Reply {
                 operation: input.operation,
@@ -228,7 +243,10 @@ pub(in super::super) async fn begin_node_write(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::SourceUnavailable)?;
-    ensure!(r#type == "s3", Error::SourceUnavailable);
+    ensure!(
+        matches!(r#type.as_str(), "s3" | "mokyu"),
+        Error::SourceUnavailable
+    );
     if let Some(id) = block_key {
         queries::lock_managed_key(id)
             .fetch_optional(&mut *tx)
@@ -698,6 +716,98 @@ pub(super) async fn require_node_write(
             .ok_or(Error::NodeExpired)?;
     }
     Ok(stream)
+}
+
+pub(in super::super) async fn authorize_storage_marker(
+    tx: &mut Transaction<'_, Postgres>,
+    node: &crate::cluster::NodeState,
+    run: crate::model::session::Run,
+    operation: Uuid,
+    storage: Uuid,
+) -> Result<i64> {
+    let row = queries::node_write(node.node_id, operation)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::NodeOperationMissing)?;
+    ensure!(
+        row.credential_generation == node.credential_generation
+            && row.boot_id == run.boot
+            && row.fence == run.fence,
+        Error::NodeExpired
+    );
+    require_node_write(tx, &row).await?;
+    if row.storage_id != Some(storage) {
+        ensure!(
+            queries::node_write_tail(node.node_id, operation)
+                .fetch_optional(&mut **tx)
+                .await?
+                .is_some_and(|tail| tail.storage_id == storage && !tail.committed),
+            s3s::s3_error!(AccessDenied)
+        );
+    }
+    Ok(chrono::Utc::now().timestamp_micros() + row.valid_for_ms * 1000)
+}
+
+pub(in super::super) async fn authorize_storage_upload(
+    tx: &mut Transaction<'_, Postgres>,
+    node: &crate::cluster::NodeState,
+    run: crate::model::session::Run,
+    input: &crate::model::storage_native::access::Upload,
+    prefix: &str,
+) -> Result<(Uuid, i64)> {
+    let row = queries::node_write(node.node_id, input.operation)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(Error::NodeOperationMissing)?;
+    ensure!(
+        row.credential_generation == node.credential_generation
+            && row.boot_id == run.boot
+            && row.fence == run.fence,
+        Error::NodeExpired
+    );
+    require_node_write(tx, &row).await?;
+    if input.batch.is_none()
+        && let Some(tail) = queries::node_write_tail(node.node_id, input.operation)
+            .fetch_optional(&mut **tx)
+            .await?
+        && tail.storage_id == input.storage
+        && input.matches(prefix, object_store::path::Path::from(tail.object_key))?
+    {
+        ensure!(!tail.committed, Error::NodeExpired);
+        return Ok((
+            input.tail(prefix, tail.fragment_id, tail.size)?,
+            chrono::Utc::now().timestamp_micros() + row.valid_for_ms * 1000,
+        ));
+    }
+    ensure!(
+        row.storage_id == Some(input.storage),
+        s3s::s3_error!(AccessDenied)
+    );
+    let owner = if let Some(batch) = input.batch {
+        let batch = queries::node_write_batch(node.node_id, input.operation, batch)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(Error::NodeOperationMissing)?;
+        ensure!(
+            batch.ready && batch.commit_hash.is_none(),
+            Error::NodeExpired
+        );
+        input.chunks(prefix, &batch.plan, batch.packing.as_deref())?
+    } else if row.completion_upload.is_some() {
+        let (plan, _) = super::native::storage_completion(tx, node, run, input.operation).await?;
+        input.raw(prefix, plan.upload.source, i64::try_from(plan.size()?)?)?
+    } else {
+        let raw = queries::node_raw_write(node.node_id, input.operation)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(Error::NodeOperationMissing)?;
+        ensure!(!raw.committed, Error::NodeExpired);
+        input.raw(prefix, raw.source_id, raw.size)?
+    };
+    Ok((
+        owner,
+        chrono::Utc::now().timestamp_micros() + row.valid_for_ms * 1000,
+    ))
 }
 
 async fn node_chunk_permits(
@@ -1527,9 +1637,12 @@ pub(in super::super) async fn prepare_node_tail(
                 .await?;
         }
         let settings = queries::node_staging_settings().fetch_one(&mut *tx).await?;
-        let storage = settings
-            .staging_storage_id
-            .ok_or(Error::SourceUnavailable)?;
+        let upload = row.upload_id.ok_or(Error::NodeOperationConflict)?;
+        let staging = queries::upload_staging::load(upload)
+            .fetch_one(&mut *tx)
+            .await?;
+        let local = staging.tail_upload != "immediate";
+        let storage = staging.storage_id.ok_or(Error::SourceUnavailable)?;
         ensure!(
             queries::cluster_staging_valid(Some(storage))
                 .fetch_one(&mut *tx)
@@ -1551,13 +1664,24 @@ pub(in super::super) async fn prepare_node_tail(
             offset: input.offset,
             size: input.size,
             hash: input.hash,
-            staging_storage: Some(storage),
-            staging_key: Some(path.clone()),
+            staging_storage: (!local).then_some(storage),
+            staging_key: (!local).then(|| path.clone()),
             file: None,
             file_offset: None,
         })
         .execute(&mut *tx)
         .await?;
+        if local {
+            queries::upload_staging::add_tail(
+                fragment.into(),
+                upload,
+                node.node_id,
+                &path,
+                chrono::Utc::now().timestamp_micros(),
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
         queries::insert_node_tail(node.node_id, &input, &hash, fragment, storage, &path)
             .execute(&mut *tx)
             .await?;
@@ -1566,7 +1690,7 @@ pub(in super::super) async fn prepare_node_tail(
             .await?
     };
     let mut reply = tail.reply();
-    if !tail.committed {
+    if !tail.committed && !tail.local {
         require_node_write(&mut tx, &row).await?;
         let record = queries::node_read_storages(&[tail.storage_id])
             .fetch_optional(&mut *tx)
@@ -1622,6 +1746,13 @@ pub(in super::super) async fn commit_node_tail(
             row.next_offset == tail.offset_bytes,
             Error::NodeOperationConflict
         );
+        super::super::storage_native::publish_staged(
+            &mut tx,
+            (!tail.local).then_some(tail.storage_id),
+            tail.fragment_id,
+            tail.size as u64,
+        )
+        .await?;
         ensure!(
             queries::seal_fragment(tail.fragment_id.into())
                 .execute(&mut *tx)
@@ -1747,7 +1878,7 @@ pub(in super::super) async fn prepare_node_raw(
             .filter(|source| {
                 source.validate().is_ok()
                     && !source.pending_upload
-                    && source.medium == "shared_s3"
+                    && source.medium == "shared"
                     && source.digest.as_deref() == Some(input.input.digest.as_slice())
             })
     } else {
@@ -1778,11 +1909,7 @@ pub(in super::super) async fn prepare_node_raw(
             stream,
             storage,
             row.profile.revision,
-            if input.input.local {
-                "local"
-            } else {
-                "shared_s3"
-            },
+            if input.input.local { "local" } else { "shared" },
             "durable",
         )
         .fetch_one(&mut *tx)
@@ -1886,6 +2013,7 @@ pub(in super::super) async fn commit_node_raw(
             .await?
             .medium
             == "local";
+        super::super::storage_native::publish_raw(&mut tx, source, raw.size as u64).await?;
         ensure!(
             queries::raw_finish(stream, source, raw.size, &raw.digest, true)
                 .execute(&mut *tx)

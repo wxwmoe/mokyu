@@ -5,6 +5,7 @@ pub(crate) mod limits;
 pub(crate) mod node;
 pub(crate) mod runtime;
 mod settings;
+pub(crate) mod storage;
 
 pub use file::FileConfig;
 pub use limits::{Budget, bytes, cache_bytes, seconds};
@@ -34,6 +35,7 @@ impl std::ops::Deref for Config {
 
 impl Config {
     pub fn validate_role(&self, role: &str) -> anyhow::Result<()> {
+        storage::validate(&self.instance, role)?;
         anyhow::ensure!(
             matches!(role, "single" | "control"),
             "data and worker use node configuration"
@@ -133,7 +135,7 @@ mod tests {
 
     #[test]
     fn cluster_connection_limits_leave_room_for_queries() {
-        let mut config = toml::from_str::<FileConfig>("[database]\ntype='postgres'\n")
+        let mut config = toml::from_str::<FileConfig>("[instance]\nnode_url='tcp://control.example:9003'\nlisten_node='0.0.0.0:9003'\n[database]\ntype='postgres'\n")
             .unwrap()
             .into_config();
         for role in ["data", "worker", "node"] {
@@ -245,7 +247,7 @@ mod tests {
 
     #[test]
     fn replica_configuration_preserves_primary_credentials_and_role_boundaries() {
-        let primary = "[database]\nhost='primary'\nport=5433\nname='mokyu'\nuser='writer'\npassword='primary-secret'\nssl_mode='verify-full'\n";
+        let primary = "[instance]\nnode_url='tcp://control.example:9003'\nlisten_node='0.0.0.0:9003'\n[database]\nhost='primary'\nport=5433\nname='mokyu'\nuser='writer'\npassword='primary-secret'\nssl_mode='verify-full'\n";
         let load = |extra: &str| -> Config {
             toml::from_str::<FileConfig>(&format!("{primary}{extra}"))
                 .unwrap()
@@ -428,6 +430,18 @@ mod tests {
             }
             restored.uploads.staging_bytes_limit = Some("1GiB".into());
             assert!(restored.validate().is_ok());
+            for mode in ["immediate", "on_demand_timeout", "on_demand"] {
+                restored.uploads.tail_upload = mode.into();
+                assert!(restored.validate().is_ok());
+            }
+            restored.uploads.tail_upload = "unknown".into();
+            assert!(restored.validate().is_err());
+            restored.uploads.tail_upload = "immediate".into();
+            for timeout in ["0s", "bad", "18446744073709551615d"] {
+                restored.uploads.tail_upload_timeout = timeout.into();
+                assert!(restored.validate().is_err());
+            }
+            restored.uploads.tail_upload_timeout = "600s".into();
             for role in ["control", "worker", "data", "node"] {
                 assert_eq!(
                     backend.validate_role(role).is_ok(),

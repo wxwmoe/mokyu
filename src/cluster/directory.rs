@@ -257,6 +257,12 @@ impl Discovery {
         self.expires.load(std::sync::atomic::Ordering::Acquire) > chrono::Utc::now().timestamp()
     }
 
+    #[cfg(test)]
+    pub(crate) fn seed(&self, announcement: &Announcement) -> Result<()> {
+        std::fs::write(&self.path, serde_json::to_vec(announcement)?)?;
+        Ok(())
+    }
+
     pub(crate) async fn controls(
         &self,
         local: &super::IdentityFile,

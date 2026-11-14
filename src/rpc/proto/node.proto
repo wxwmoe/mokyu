@@ -10,6 +10,7 @@ enum NodeMethod {
   NODE_METHOD_NODE_CONTROL_REPORT_NODE = 261;
   NODE_METHOD_NODE_CONTROL_CLOSE_NODE = 262;
   NODE_METHOD_NODE_CONTROL_REPORT_OBSERVATIONS = 263;
+  NODE_METHOD_NODE_CONTROL_RESOLVE_PEER = 264;
   NODE_METHOD_NODE_SESSIONS_NODE_SESSION = 513;
   NODE_METHOD_NODE_WORK_EXCHANGE = 769;
   NODE_METHOD_NODE_WORK_CHECKPOINT_RAW_PAGES = 770;
@@ -50,16 +51,173 @@ enum NodeMethod {
   NODE_METHOD_NODE_MULTIPART_PREPARE_NATIVE_COMPLETE = 1801;
   NODE_METHOD_NODE_MULTIPART_STAGE_NATIVE_PAGES = 1802;
   NODE_METHOD_NODE_MULTIPART_ADOPT_NATIVE_COMPLETE = 1803;
+  NODE_METHOD_STORAGE_CONTROL_ANNOUNCE = 2049;
+  NODE_METHOD_STORAGE_CONTROL_SAMPLE = 2050;
+  NODE_METHOD_NODE_STORAGE_READ = 2305;
+  NODE_METHOD_NODE_STORAGE_RENEW_READ = 2306;
+  NODE_METHOD_NODE_STORAGE_REPORT_READ_DAMAGE = 2307;
+  NODE_METHOD_NODE_STORAGE_PREPARE_UPLOAD = 2308;
+  NODE_METHOD_NODE_STORAGE_ADVANCE_WINDOW = 2309;
+  NODE_METHOD_NODE_STORAGE_WRITE_WINDOW = 2310;
+  NODE_METHOD_NODE_STORAGE_ACCEPT_UPLOAD = 2311;
+  NODE_METHOD_NODE_STORAGE_RENEW_UPLOAD = 2312;
+  NODE_METHOD_NODE_STORAGE_MAINTAIN = 2313;
+  NODE_METHOD_NODE_STORAGE_REPLICATE = 2314;
+  NODE_METHOD_STORAGE_NODE_INSPECT = 2561;
+  NODE_METHOD_STORAGE_NODE_LAYOUTS = 2562;
+  NODE_METHOD_STORAGE_NODE_WRITE = 2563;
+  NODE_METHOD_STORAGE_NODE_FORWARD = 2564;
+  NODE_METHOD_STORAGE_NODE_READ = 2565;
+  NODE_METHOD_STORAGE_NODE_STATE = 2566;
+  NODE_METHOD_STORAGE_NODE_VERIFY = 2567;
+  NODE_METHOD_STORAGE_NODE_REMOVE = 2568;
+  NODE_METHOD_STORAGE_NODE_PUBLISH = 2569;
+  NODE_METHOD_STORAGE_NODE_INVENTORY = 2570;
   NODE_METHOD_NODE_IDENTITY_REGISTER = 3073;
   NODE_METHOD_NODE_IDENTITY_ROTATION = 3074;
   NODE_METHOD_NODE_IDENTITY_CONFIRM = 3075;
   NODE_METHOD_NODE_TRANSPORT_ECHO = 3329;
 }
 
+service StorageControl {
+  rpc Announce(StorageAnnouncement) returns (StorageRegistration);
+  rpc Sample(StorageSample) returns (StorageSampleReply);
+}
+
+service NodeStorage {
+  rpc Read(NativeReadRequest) returns (NativeReadReply);
+  rpc RenewRead(NativeReadRenewal) returns (StorageRequest);
+  rpc ReportReadDamage(NativeMaintenanceRequest) returns (StorageResult);
+  rpc PrepareUpload(NativeUploadRequest) returns (NativePrepared);
+  rpc AdvanceWindow(NativeAdvance) returns (NativeAdvanced);
+  rpc WriteWindow(NativeWriteWindow) returns (StorageResult);
+  rpc AcceptUpload(NativeUploadResult) returns (StorageResult);
+  rpc RenewUpload(NativeReadRenewal) returns (StorageRequest);
+  rpc Maintain(NativeMaintenanceRequest) returns (StorageResult);
+  rpc Replicate(NativeMaintenanceRequest) returns (StorageResult);
+}
+
+message NativeMaintenanceRequest {
+  Run run = 1;
+  bytes input_json = 2;
+}
+
+message NativePrepared {
+  bytes result_json = 1;
+  bytes window_json = 2;
+}
+
+message NativeAdvance {
+  NativeWriteWindow next = 1;
+  bytes receipts_json = 2;
+  uint32 desired = 3;
+  uint32 sequence_ms = 4;
+}
+
+message NativeAdvanced {
+  uint32 accepted_through = 1;
+  bytes window_json = 2;
+}
+
+message NativeUploadRequest {
+  Run run = 1;
+  bytes input_json = 2;
+  optional string region = 3;
+  bool first_window = 4;
+}
+
+message NativeWriteWindow {
+  Run run = 1;
+  bytes input_json = 2;
+  string operation_id = 3;
+  uint32 sequence = 4;
+}
+
+message NativeUploadResult {
+  Run run = 1;
+  bytes input_json = 2;
+  string operation_id = 3;
+  bytes receipts_json = 4;
+}
+
+message NativeReadRequest {
+  Run run = 1;
+  bytes request_json = 2;
+  optional bytes first_window_json = 3;
+}
+
+message NativeReadReply { bytes plan_json = 1; }
+
+message NativeReadRenewal {
+  Run run = 1;
+  bytes access_json = 2;
+  bytes grant_json = 3;
+}
+
+service StorageNode {
+  rpc Inspect(StorageInspect) returns (StorageInspection);
+  rpc Layouts(StorageInspect) returns (stream StorageOutput);
+  rpc Write(stream StorageInput) returns (StorageResult);
+  rpc Forward(stream StorageInput) returns (StorageResult);
+  rpc Read(stream StorageInput) returns (stream StorageOutput);
+  rpc State(StorageRequest) returns (StorageResult);
+  rpc Verify(stream StorageInput) returns (stream StorageVerification);
+  rpc Remove(StorageRequest) returns (StorageResult);
+  rpc Publish(StorageRequest) returns (StorageResult);
+  rpc Inventory(stream StorageInput) returns (stream StorageOutput);
+}
+
+message StorageSample {
+  Run run = 1;
+  bytes sample_json = 2;
+  bytes report_json = 3;
+}
+message StorageSampleReply {
+  bool announce = 1;
+  bool report_accepted = 2;
+}
+
+message StorageAnnouncement {
+  int64 sampled_us = 3;
+  Run run = 1;
+  bytes announcement_json = 2;
+}
+
+message StorageRegistration {
+  bool supports_samples = 2;
+  bytes registration_json = 1;
+}
+
+message StorageInspect {
+  Run run = 1;
+  string manifest = 2;
+}
+message StorageInspection { bytes identity_json = 1; }
+
+message StorageRequest { bytes grant_json = 1; }
+message StorageInput {
+  bytes grant_json = 1;
+  bytes data = 2;
+  bool complete = 3;
+}
+message StorageResult { bytes result_json = 1; }
+message StorageVerification {
+  uint64 verified_units = 1;
+  bytes result_json = 2;
+}
+message StorageOutput {
+  bytes data = 1;
+  bytes page_json = 2;
+  bool complete = 3;
+}
+
 message LatencyProbe { bytes ticket = 1; }
 message LatencyReply {}
 
+message PeerQuery { string node_id = 1; bytes certificate_json = 2; }
+message PeerReply { bytes endpoint_json = 1; }
 service NodeControl {
+  rpc ResolvePeer(PeerQuery) returns (PeerReply);
   rpc Probe(LatencyProbe) returns (LatencyReply);
   rpc PrepareRequest(PrepareRequestInput) returns (RequestReply);
   rpc SyncNode(SyncRequest) returns (SyncReply);
@@ -567,6 +725,7 @@ message PreparedTail {
   repeated Material materials = 5;
   Cached storage = 6;
   repeated Grant grants = 7;
+  bool local = 8;
 }
 
 message PrepareRequestInput {
@@ -676,22 +835,22 @@ message Run {
 }
 
 message Hello {
-  optional string node_url = 6;
-  optional string region = 5;
   uint32 protocol = 1;
   string boot_id = 2;
   string connection_id = 3;
   uint64 previous_epoch = 4;
+  optional string region = 5;
+  optional string node_url = 6;
 }
 
 message Pulse {
-  uint32 latency_policy = 7;
   uint64 sequence = 1;
   bool draining = 2;
   repeated GrantRef renew = 3;
   repeated GrantRef release = 4;
   bool renew_run = 5;
   repeated string applied = 6;
+  uint32 latency_policy = 7;
 }
 
 message Ping { uint64 nonce = 1; }
@@ -729,18 +888,23 @@ message NodeState {
   uint64 pending_uploads = 6;
   string deployment_mode = 7;
   uint64 mode_revision = 8;
+  uint64 handoff_revision = 9;
+  bool storage_closed = 10;
 }
 
 message Welcome {
-  optional string region = 6;
   Run run = 1;
   uint64 epoch = 2;
   uint64 valid_for_ms = 3;
   NodeState state = 4;
   string control_id = 5;
+  optional string region = 6;
+  bytes probe_ticket = 7;
+  int64 control_time_us = 8;
 }
 
 message PulseReply {
+  bytes probe_ticket = 5;
   uint64 sequence = 1;
   uint64 valid_for_ms = 2;
   NodeState state = 3;
@@ -992,6 +1156,8 @@ message ReadReply {
   optional bytes origin_range_json = 20;
 }
 
+message NodeEcho { fixed64 nonce = 1; }
+
 message NodeFailure {
   uint32 code = 1;
   string message = 2;
@@ -1000,7 +1166,6 @@ message NodeFailure {
   optional string retry_reason = 5;
 }
 
-message NodeEcho { fixed64 nonce = 1; }
 service NodeTransport {
   rpc Echo(NodeEcho) returns (NodeEcho);
 }

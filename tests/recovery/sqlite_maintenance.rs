@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::model::Id;
 use crate::model::bucket::CreateBucket;
 use crate::model::maintenance::MaintenanceStore;
+use crate::model::multipart::MultipartStore;
 use crate::model::{
     AccountStore, BucketStore, ChunkStore, PhysicalStore, QuotaStore, StreamStore, StreamTail,
     TaskControlStore,
@@ -119,7 +120,7 @@ async fn sqlite_maintenance_contract() -> Result<()> {
         .bind(location_id)
         .fetch_one(db)
         .await?;
-    let recovery = backend.recovery_fragments(Id::default()).await?;
+    let recovery = backend.recovery_fragments(Id::default(), None).await?;
     assert_eq!(recovery[0].source.location_id, location_id);
     assert_eq!(recovery.len(), 1);
     assert_eq!(
@@ -134,7 +135,91 @@ async fn sqlite_maintenance_contract() -> Result<()> {
         recovery[0].source.staging_storage_id.is_none()
             && recovery[0].source.staging_object_key.is_none()
     );
-    assert!(backend.recovery_fragments(fragment).await?.is_empty());
+    assert!(backend.recovery_fragments(fragment, None).await?.is_empty());
+    let file = Uuid::new_v4();
+    let owner = Uuid::new_v4();
+    sqlx::query("INSERT INTO multipart_files(id,storage_id,node_id) VALUES(?,?,?)")
+        .bind(file)
+        .bind(storage)
+        .bind(owner)
+        .execute(db)
+        .await?;
+    sqlx::query("UPDATE fragments SET file_id=?,file_offset=0 WHERE id=?")
+        .bind(file)
+        .bind(fragment)
+        .execute(db)
+        .await?;
+    for (node, count) in [(None, 0), (Some(Uuid::new_v4()), 0), (Some(owner), 1)] {
+        assert_eq!(
+            backend.recovery_fragments(Id::default(), node).await?.len(),
+            count
+        );
+    }
+    sqlx::query("UPDATE multipart_files SET state='sealed',reclaim_pending=true WHERE id=?")
+        .bind(file)
+        .execute(db)
+        .await?;
+    let other = Some(Uuid::new_v4());
+    for (node, count) in [(None, 0), (other, 0), (Some(owner), 1)] {
+        assert_eq!(
+            backend
+                .pending_files(Some(storage), node, true, 10)
+                .await?
+                .len(),
+            count
+        );
+    }
+    assert_eq!(
+        backend.local_ranges(stream, 64).await?[0].fragment_id,
+        Some(fragment)
+    );
+    sqlx::query("UPDATE fragments SET file_id=NULL,file_offset=NULL,staging_storage_id=?,staging_object_key='shared' WHERE id=?")
+        .bind(storage)
+        .bind(fragment)
+        .execute(db)
+        .await?;
+    assert!(
+        backend.local_ranges(stream, 64).await?[0]
+            .fragment_id
+            .is_none()
+    );
+    for (node, count) in [(None, 0), (other, 0), (Some(owner), 1)] {
+        assert_eq!(
+            backend
+                .unused_files(Some(storage), node, true, 10)
+                .await?
+                .len(),
+            count
+        );
+    }
+    sqlx::query("UPDATE multipart_files SET node_id=NULL WHERE id=?")
+        .bind(file)
+        .execute(db)
+        .await?;
+    for include_unowned in [false, true] {
+        assert_eq!(
+            backend
+                .unused_files(Some(storage), other, include_unowned, 10)
+                .await?
+                .len(),
+            usize::from(include_unowned)
+        );
+        assert_eq!(
+            backend
+                .pending_files(Some(storage), other, include_unowned, 10)
+                .await?
+                .len(),
+            usize::from(include_unowned)
+        );
+    }
+    sqlx::query("UPDATE fragments SET staging_storage_id=NULL,staging_object_key=NULL WHERE id=?")
+        .bind(fragment)
+        .execute(db)
+        .await?;
+    sqlx::query("DELETE FROM multipart_files WHERE id=?")
+        .bind(file)
+        .execute(db)
+        .await?;
     assert!(backend.claim_fragment(fragment).await?.is_none());
     assert!(
         backend
@@ -207,7 +292,8 @@ async fn sqlite_maintenance_contract() -> Result<()> {
         .bind(storage)
         .execute(db)
         .await?;
-    assert!(!backend.expired_uploads(100, None).await?.contains(&pending));
+    // A frozen upload without an execution lease can still expire.
+    assert!(backend.expired_uploads(100, None).await?.contains(&pending));
     let expiring = Uuid::new_v4();
     sqlx::query("INSERT INTO uploads(id,bucket_id,object_key,access_key,state,touched_at) VALUES(?,?,CAST('expiring' AS BLOB),'fixture','active',CAST(unixepoch('subsec')*1000000 AS INTEGER)-3600000000)").bind(expiring).bind(bucket).execute(db).await?;
     assert!(
@@ -228,6 +314,25 @@ async fn sqlite_maintenance_contract() -> Result<()> {
         .bind(storage)
         .execute(db)
         .await?;
+    sqlx::query("UPDATE uploads SET state='completing',completion_token=?,completion_expires_at=CAST(unixepoch('subsec')*1000000 AS INTEGER)+3600000000 WHERE id=?")
+        .bind(Uuid::new_v4()).bind(expiring).execute(db).await?;
+    assert!(
+        !backend
+            .expired_uploads(100, None)
+            .await?
+            .contains(&expiring)
+    );
+    assert!(!crate::model::MultipartStore::expire(&backend, expiring).await?);
+    sqlx::query("UPDATE uploads SET completion_expires_at=1 WHERE id=?")
+        .bind(expiring)
+        .execute(db)
+        .await?;
+    assert!(
+        backend
+            .expired_uploads(100, Some(storage))
+            .await?
+            .contains(&expiring)
+    );
     assert!(crate::model::MultipartStore::expire(&backend, expiring).await?);
     assert!(!crate::model::MultipartStore::expire(&backend, expiring).await?);
     assert!(!crate::model::MultipartStore::expire(&backend, Uuid::new_v4()).await?);

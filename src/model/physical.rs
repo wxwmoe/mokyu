@@ -89,6 +89,15 @@ impl PhysicalSource {
         }
     }
 
+    pub(crate) fn shared_path(&self) -> object_store::path::Path {
+        let layout = crate::storage::location::Layout::S3;
+        match self {
+            Self::Chunk(c) => layout.chunk(c.address()),
+            Self::Pack(p) => layout.pack(p.address()),
+            Self::Raw(r) => layout.object(r.address()),
+        }
+    }
+
     pub(crate) fn storage(&self) -> Result<Uuid> {
         use anyhow::Context;
         match self {
@@ -152,7 +161,7 @@ impl PhysicalSource {
                 r.home_storage_id = (home != storage).then_some(home);
                 r.storage_id = storage;
                 r.address = Some(address);
-                r.medium = if local { "local" } else { "shared_s3" }.into();
+                r.medium = if local { "local" } else { "shared" }.into();
             }
         }
     }
@@ -239,7 +248,7 @@ mod tier_material_tests {
             size: 13,
             digest: Some(vec![7; 16]),
             state: "ready".into(),
-            medium: "shared_s3".into(),
+            medium: "shared".into(),
             pending_upload: false,
             revision: 2,
             quarantine_code: None,

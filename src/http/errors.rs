@@ -25,6 +25,25 @@ impl IntoResponse for HttpError {
     }
 }
 impl HttpError {
+    fn s3_error(&self) -> Option<&s3s::S3Error> {
+        self.0.downcast_ref().or_else(|| {
+            let object_store::Error::Generic {
+                store: "Mokyu",
+                source,
+            } = self.0.downcast_ref::<object_store::Error>()?
+            else {
+                return None;
+            };
+            let mut current: &(dyn std::error::Error + 'static) = source.as_ref();
+            loop {
+                if let Some(error) = current.downcast_ref() {
+                    return Some(error);
+                }
+                current = current.source()?;
+            }
+        })
+    }
+
     fn response(self) -> Response {
         if let Some(pending) = self.0.downcast_ref::<crate::model::node::NodeDrain>() {
             let mut response = StatusCode::CONFLICT.into_response();
@@ -46,7 +65,7 @@ impl HttpError {
             response.extensions_mut().insert(*conflict);
             return response;
         }
-        let status = if let Some(e) = self.0.downcast_ref::<s3s::S3Error>() {
+        let status = if let Some(e) = self.s3_error() {
             e.status_code().unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
         } else {
             StatusCode::INTERNAL_SERVER_ERROR
@@ -63,16 +82,11 @@ impl HttpError {
         }
         let mut response = (status, Json(message)).into_response();
         response.extensions_mut().insert(ErrorCode(
-            self.0
-                .downcast_ref::<s3s::S3Error>()
+            self.s3_error()
                 .map(|error| error.code().as_str().to_owned())
                 .unwrap_or_else(|| "InternalError".into()),
         ));
-        if let Some(headers) = self
-            .0
-            .downcast_ref::<s3s::S3Error>()
-            .and_then(|e| e.headers())
-        {
+        if let Some(headers) = self.s3_error().and_then(|e| e.headers()) {
             response.headers_mut().extend(headers.clone());
         }
         if let Some(detail) = self.0.downcast_ref::<crate::model::InputDetail>() {
@@ -91,8 +105,6 @@ pub(crate) fn problem(status: StatusCode, code: &'static str) -> HttpError {
 }
 impl HttpError {
     pub(super) fn has_code(&self, code: s3s::S3ErrorCode) -> bool {
-        self.0
-            .downcast_ref::<s3s::S3Error>()
-            .is_some_and(|e| e.code() == &code)
+        self.s3_error().is_some_and(|e| e.code() == &code)
     }
 }

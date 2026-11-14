@@ -13,7 +13,9 @@ async fn scan(app: Arc<App>) -> Result<()> {
         let wake = app.wake_maintenance.notified();
         tokio::pin!(wake);
         wake.as_mut().enable();
-        if app.writable().is_ok() {
+        if let Some(_control) = app.control_admission.enter()
+            && app.writable().is_ok()
+        {
             match app.journal.seed_page(128).await {
                 Ok(true) => {
                     tokio::task::yield_now().await;
@@ -33,6 +35,8 @@ async fn step(
     token: Uuid,
     cache: &mut Option<Arc<Remote>>,
 ) -> Result<(bool, u64)> {
+    #[cfg(feature = "fault-injection")]
+    crate::faults::point("journal-export-claimed").await;
     let id = ledger.storage_id;
     if app.storage.store_backend(id).is_err() {
         app.storage.refresh_store(id).await?;
@@ -52,6 +56,7 @@ async fn step(
             &app.secrets,
             ledger,
             token,
+            target.native.clone(),
         )
         .await?;
         if target.revision != remote.revision {
@@ -67,7 +72,19 @@ async fn step(
             .storage
             .pack_memory(usize::try_from(file.byte_count)?.saturating_mul(2))
             .await?;
-        return Ok((remote.publish(db, &app.storage, id, token, &file).await?, 0));
+        return Ok((
+            remote
+                .publish(
+                    db,
+                    &app.storage,
+                    id,
+                    token,
+                    &file,
+                    &app.secrets.credential_key,
+                )
+                .await?,
+            0,
+        ));
     }
     let open = match ledger.open_file {
         Some(file) => Some(db.open(id, file).await?),
@@ -90,7 +107,19 @@ async fn step(
                 .storage
                 .pack_memory(usize::try_from(file.byte_count)?.saturating_mul(2))
                 .await?;
-            return Ok((remote.publish(db, &app.storage, id, token, file).await?, 0));
+            return Ok((
+                remote
+                    .publish(
+                        db,
+                        &app.storage,
+                        id,
+                        token,
+                        file,
+                        &app.secrets.credential_key,
+                    )
+                    .await?,
+                0,
+            ));
         }
     }
     let mut prepared = false;
@@ -129,11 +158,28 @@ async fn step(
         tokio::task::spawn_blocking(move || publication::unpack(&decoder.format(), drafts))
             .await??;
     let known = db.known(id, remote.journal.writer_epoch, &ids).await?;
+    if remote.native.is_some()
+        && let Some(capture) = db.native_capture(id, token).await?
+    {
+        let writer = remote.clone();
+        let state = ledger.clone();
+        let records = capture.records.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            publication::allocate_native(&state, vec![], records, vec![], &writer.format())
+        })
+        .await??;
+        db.native_allocate(id, token, &capture, &plan).await?;
+        return Ok((true, 0));
+    }
     let writer = remote.clone();
     let state = ledger.clone();
     let wait = deadline(ledger, open.as_ref());
     let plan = tokio::task::spawn_blocking(move || {
-        publication::allocate(&state, open, records, known, &writer.format())
+        if writer.native.is_some() {
+            publication::allocate_native(&state, records, vec![], known, &writer.format())
+        } else {
+            publication::allocate(&state, open, records, known, &writer.format())
+        }
     })
     .await??;
     if !plan.frames.is_empty() {
@@ -190,6 +236,9 @@ async fn store(
         tokio::pin!(wake);
         wake.as_mut().enable();
         let slot = slots.acquire().await?;
+        let Some(control) = app.control_admission.enter() else {
+            return Ok(());
+        };
         let token = Uuid::new_v4();
         let Some(ledger) = app.journal.claim(id, token).await? else {
             return Ok(());
@@ -219,6 +268,7 @@ async fn store(
                 .collect::<String>()
         });
         app.journal.release(id, token, message.as_deref()).await?;
+        drop(control);
         drop(slot);
         let (progress, wait) = result?;
         if progress {
@@ -247,7 +297,7 @@ async fn publish(app: Arc<App>) -> Result<()> {
             }
         }
         active.retain(|_, job: &mut tokio::task::AbortHandle| !job.is_finished());
-        if app.writable().is_ok() {
+        if !app.control_admission.closed() && app.writable().is_ok() {
             match app.journal.sources().await {
                 Ok(ids) => {
                     for id in ids {

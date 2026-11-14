@@ -135,6 +135,7 @@ impl App {
         crate::faults::point("chunk-allocated").await;
         if accepted.is_none()
             && profile.upload_cache
+            && !self.storage.is_native(storage_id)?
             && self
                 .stage_chunk(stream, offset, &c, Bytes::copy_from_slice(&raw), &profile)
                 .await?

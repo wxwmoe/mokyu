@@ -19,6 +19,7 @@ pub(super) enum Role {
     Worker,
     Data,
     Node,
+    Storage,
 }
 impl Role {
     pub(super) fn title(self) -> &'static str {
@@ -28,6 +29,7 @@ impl Role {
             Self::Worker => "worker",
             Self::Data => "data",
             Self::Node => "node",
+            Self::Storage => "storage",
         }
     }
     pub(super) fn uses_storage(self) -> bool {
@@ -48,7 +50,7 @@ pub(super) async fn run_role(app: Arc<app::App>, role: Role) -> Result<()> {
     match role {
         Role::Single => run_single(app).await,
         Role::Control => run_control(app).await,
-        Role::Worker | Role::Data | Role::Node => {
+        Role::Worker | Role::Data | Role::Node | Role::Storage => {
             anyhow::bail!("node roles require the API runtime")
         }
     }
@@ -84,6 +86,7 @@ async fn run_single(app: Arc<app::App>) -> Result<()> {
         result = crate::rpc::transport::control::serve(app.clone()), if app.deployment_mode() == "single_control" => result?,
         result = cluster::report::run(app.clone(), false), if app.deployment_mode() == "single_control" => result?,
         result = cluster::report::aggregate(app.clone()), if app.deployment_mode() == "single_control" => result?,
+        result = app.storage.native_control.maintain_cluster(&app), if app.deployment_mode() == "single_control" => result?,
         result = cluster::notifications::run(app.clone()), if app.deployment_mode() == "single_control" => result?,
         result = lifecycle::run(app.clone()) => result?,
         result = crate::worker::journal::run(app.clone()) => result?,
@@ -126,6 +129,7 @@ async fn run_control(app: Arc<app::App>) -> Result<()> {
     if app.mode_mismatch().await? || app.recovery_required() {
         return run_control_restricted(app).await;
     }
+    cluster::handoff::refresh(&app).await?;
     let control_listener = TcpListener::bind(&app.config.instance.listen_control)
         .await
         .context("control listener")?;
@@ -137,6 +141,7 @@ async fn run_control(app: Arc<app::App>) -> Result<()> {
         result = crate::worker::scheduler::prune_write_receipts(&app) => result?,
         result = cluster::notifications::run(app.clone()) => result?,
         result = cluster::report::aggregate(app.clone()) => result?,
+        result = app.storage.native_control.maintain_cluster(&app) => result?,
         result = access::run(app.clone()) => result?,
         result = crate::worker::scheduler::run(app.clone()) => result?,
         result = serve_router(control_listener, control::router(app.clone()), connections, app.clone()) => result?,
@@ -183,7 +188,7 @@ async fn run_single_mismatch(app: Arc<app::App>) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .expect("SIGTERM handler");
     let mut reload = super::RELOAD.subscribe();

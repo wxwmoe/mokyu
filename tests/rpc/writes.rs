@@ -27,7 +27,7 @@ async fn node_write_admission_recovers_replies_and_renews_over_sessions() -> Res
     );
     let controls = Controls::new().await?;
     let context = controls
-        .context(NodeConfig::parse(&config, "data")?, "data")
+        .context(Controls::data_config(&config)?, "data")
         .await?;
     controls.choose(&[0]);
     let mut states = context.subscribe();

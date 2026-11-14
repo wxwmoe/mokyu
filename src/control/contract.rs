@@ -86,6 +86,26 @@ pub(super) fn routes() -> (Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(super::settings::save_section))
         .routes(routes!(super::settings::reset_section))
         .routes(routes!(super::storage::list, super::storage::create))
+        .routes(routes!(
+            super::storage_clusters::list,
+            super::storage_clusters::create
+        ))
+        .routes(routes!(super::storage_clusters::update))
+        .routes(routes!(super::storage_clusters::takeover))
+        .routes(routes!(super::storage_clusters::sources))
+        .routes(routes!(super::storage_clusters::repair))
+        .routes(routes!(super::storage_clusters::space))
+        .routes(routes!(super::storage_clusters::health))
+        .routes(routes!(super::storage_clusters::start_run))
+        .routes(routes!(super::storage_clusters::cancel_run))
+        .routes(routes!(super::storage_clusters::start_move))
+        .routes(routes!(super::storage_clusters::move_state))
+        .routes(routes!(super::storage_clusters::verify_backups))
+        .routes(routes!(super::storage_clusters::backup_points))
+        .routes(routes!(super::storage_clusters::members))
+        .routes(routes!(super::storage_clusters::groups))
+        .routes(routes!(super::storage_clusters::preview_groups))
+        .routes(routes!(super::storage_clusters::state))
         .routes(routes!(super::external::list, super::external::create))
         .routes(routes!(super::replication::list))
         .merge(
@@ -160,6 +180,7 @@ pub(super) fn routes() -> (Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(super::cluster::rekey_node))
         .routes(routes!(super::cluster::settings))
         .routes(routes!(super::cluster::node_status))
+        .routes(routes!(super::cluster::node_handoff))
         .routes(routes!(super::cluster::node_config))
         .routes(routes!(super::cluster::node_runtime))
         .routes(routes!(super::cluster::release))
@@ -389,6 +410,12 @@ mod tests {
             ("/api/v1/domains", "post"),
             ("/api/v1/domains/{host}", "delete"),
             ("/api/v1/cluster/recover", "post"),
+            ("/api/v1/storage-clusters/{id}/backups", "get"),
+            ("/api/v1/storage-clusters/{id}/verify-backups", "post"),
+            (
+                "/api/v1/storage-clusters/{id}/fragments/{fragment}/repair",
+                "post",
+            ),
         ] {
             assert!(schema["paths"][path][method].is_object(), "{method} {path}");
         }

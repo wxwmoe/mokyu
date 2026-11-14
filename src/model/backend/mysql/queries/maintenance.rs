@@ -266,7 +266,7 @@ pub(in super::super) fn lock_cleanup_fragment(
         Option<String>,
     ),
 > {
-    sqlx::query_as("SELECT location_id,sealed,owner_stream,file_id,staging_storage_id,staging_object_key FROM fragments f WHERE id=? AND NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.unit='fragment' AND h.address=f.location_id) AND NOT EXISTS(SELECT 1 FROM extents WHERE fragment_id=f.id) AND NOT EXISTS(SELECT 1 FROM node_read_sources ns JOIN node_read_windows w ON w.id=ns.window_id JOIN node_reads nr ON nr.read_id=w.read_id WHERE ns.location_id=f.location_id AND nr.expires_at>UTC_TIMESTAMP(6)) FOR UPDATE SKIP LOCKED").bind(id)
+    sqlx::query_as("SELECT location_id,sealed,owner_stream,file_id,staging_storage_id,staging_object_key FROM fragments f WHERE id=? AND NOT EXISTS(SELECT 1 FROM journal_holds h WHERE h.unit='fragment' AND h.address=f.location_id) AND NOT EXISTS(SELECT 1 FROM journal_snapshot_holds h WHERE h.unit='fragment' AND h.address=f.location_id) AND NOT EXISTS(SELECT 1 FROM journal_restore_materials h JOIN journal_recoveries j ON j.id=h.job WHERE h.unit='fragment' AND h.address=f.location_id AND j.state NOT IN ('completed','cancelled')) AND NOT EXISTS(SELECT 1 FROM extents WHERE fragment_id=f.id) AND NOT EXISTS(SELECT 1 FROM node_read_sources ns JOIN node_read_windows w ON w.id=ns.window_id JOIN node_reads nr ON nr.read_id=w.read_id WHERE ns.location_id=f.location_id AND nr.expires_at>UTC_TIMESTAMP(6)) FOR UPDATE SKIP LOCKED").bind(id)
 }
 
 pub(in super::super) fn remove_fragment_row(id: Id) -> Statement<'static> {
@@ -547,14 +547,18 @@ impl MaintenanceStore for Backend {
     }
     async fn fragment_exists(&self, id: Uuid) -> Result<bool> {
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fragments WHERE location_id=?) OR EXISTS(SELECT 1 FROM multipart_files WHERE id=?)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM fragments f WHERE f.location_id=? AND (f.staging_storage_id IS NULL OR EXISTS(SELECT 1 FROM node_read_sources nr JOIN node_read_windows v ON v.id=nr.window_id JOIN node_reads r ON r.read_id=v.read_id WHERE nr.source_type='fragment' AND nr.location_id=f.location_id AND r.expires_at>UTC_TIMESTAMP(6)))) OR EXISTS(SELECT 1 FROM multipart_files WHERE id=?)")
                 .bind(id).bind(id)
                 .fetch_one(&self.pool)
                 .await?,
         )
     }
-    async fn recovery_fragments(&self, after: Id) -> Result<Vec<RecoveryFragment>> {
-        Ok(sqlx::query_as("SELECT f.id,f.location_id AS fragment_location,f.size,f.hash,f.staging_storage_id,f.staging_object_key,f.file_id,f.file_offset,m.storage_id AS file_storage,CASE WHEN m.source_id IS NOT NULL THEN m.id END AS raw_source FROM fragments f LEFT JOIN multipart_files m ON m.id=f.file_id WHERE f.id>? AND EXISTS(SELECT 1 FROM extents WHERE fragment_id=f.id) ORDER BY f.id LIMIT 128").bind(after).fetch_all(&self.pool).await?)
+    async fn recovery_fragments(
+        &self,
+        after: Id,
+        node: Option<Uuid>,
+    ) -> Result<Vec<RecoveryFragment>> {
+        Ok(sqlx::query_as("SELECT f.id,f.location_id AS fragment_location,f.size,f.hash,f.staging_storage_id,f.staging_object_key,f.file_id,f.file_offset,m.storage_id AS file_storage,CASE WHEN m.source_id IS NOT NULL THEN m.id END AS raw_source FROM fragments f LEFT JOIN multipart_files m ON m.id=f.file_id WHERE f.id>? AND EXISTS(SELECT 1 FROM extents WHERE fragment_id=f.id) AND (m.node_id IS NULL OR m.node_id=? OR f.staging_storage_id IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM multipart_tails t WHERE t.fragment_id=f.id) ORDER BY f.id LIMIT 128").bind(after).bind(node).fetch_all(&self.pool).await?)
     }
     async fn fragment_uploads(&self, id: Id) -> Result<Vec<Uuid>> {
         Ok(sqlx::query_scalar("SELECT DISTINCT p.upload_id FROM parts p JOIN extents e ON e.stream_id=p.stream_id WHERE e.fragment_id=?").bind(id).fetch_all(&self.pool).await?)
@@ -834,7 +838,17 @@ pub(in super::super) async fn collect_uploads(
     batch: i64,
     storage: Option<Uuid>,
 ) -> Result<Vec<Uuid>> {
-    Ok(sqlx::query_scalar("SELECT u.id FROM uploads u JOIN buckets b ON b.id=u.bucket_id JOIN storage_profiles p ON p.storage_id=b.storage_id WHERE (? IS NULL OR b.storage_id=?) AND u.state='active' AND u.touched_at<TIMESTAMPADD(SECOND,-(CAST(LEFT(p.multipart_idle_timeout,LENGTH(p.multipart_idle_timeout)-1) AS UNSIGNED)*CASE RIGHT(p.multipart_idle_timeout,1) WHEN 'm' THEN 60 WHEN 'h' THEN 3600 WHEN 'd' THEN 86400 ELSE 1 END),CURRENT_TIMESTAMP(6)) ORDER BY u.touched_at,u.id LIMIT ?").bind(storage).bind(storage).bind(batch).fetch_all(&mut *db).await?)
+    Ok(sqlx::query_scalar(concat!(
+        "SELECT u.id FROM uploads u JOIN buckets b ON b.id=u.bucket_id
+         JOIN storage_profiles p ON p.storage_id=b.storage_id WHERE (? IS NULL OR b.storage_id=?) AND ",
+        include_str!("idle_upload.sql"),
+        " ORDER BY u.touched_at,u.id LIMIT ?"
+    ))
+    .bind(storage)
+    .bind(storage)
+    .bind(batch)
+    .fetch_all(&mut *db)
+    .await?)
 }
 
 pub(in super::super) async fn collect_chunks(

@@ -123,7 +123,7 @@ pub(in super::super) fn embedded() -> Scalar<'static, Uuid> {
 
 pub(in super::super) fn mode() -> Rows<'static, (bool, String, i64, bool)> {
     sqlx::query_as(
-        "SELECT maintenance,deployment_mode,deployment_mode_revision,(remote_work AND NOT maintenance AND (EXISTS(SELECT 1 FROM raw_processing w JOIN raw_sources r ON r.id=w.source_id WHERE r.medium='shared_s3' AND NOT r.pending_upload AND w.next_attempt_at<=UTC_TIMESTAMP(6) AND NOT EXISTS(SELECT 1 FROM raw_uploads u WHERE u.source_id=r.id) AND (w.token IS NULL OR w.lease_expires_at IS NULL OR w.lease_expires_at<UTC_TIMESTAMP(6)) AND NOT EXISTS(SELECT 1 FROM tasks j WHERE j.id=w.token AND j.state IN ('queued','running','paused','failed'))) OR EXISTS(SELECT 1 FROM tasks t WHERE (t.state='queued' OR t.state='paused' AND EXISTS(SELECT 1 FROM redundancy_links l WHERE l.id=t.id AND l.state='idle' AND (l.next_reconcile_at<=UTC_TIMESTAMP(6) OR EXISTS(SELECT 1 FROM transfer_changes c WHERE c.task_id=l.id))) OR t.state='failed' AND t.updated_at<TIMESTAMPADD(SECOND,-30,UTC_TIMESTAMP(6)) AND EXISTS(SELECT 1 FROM redundancy_links l WHERE l.id=t.id AND l.state<>'paused')) AND ((t.task_type IN ('gc','cleanup') AND JSON_EXTRACT(t.detail,'$.storage_id') IS NOT NULL AND (t.task_type<>'gc' OR NOT (SELECT gc_paused FROM mokyu_meta WHERE id=1))) OR t.task_type IN ('pack','unpack','rewrite') OR (t.task_type='integrity' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY)='external_test' OR JSON_EXTRACT(t.detail,'$.source_operation') IS NOT NULL OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.mode')) AS BINARY) IN ('head','full') AND CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.phase')) AS BINARY) IN ('raw','chunks')))) OR ((t.task_type='storage_migration' AND ((CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY) IN ('tiering','replication','mirroring') AND (NOT (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY) <=> 'replication') OR COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.external')) AS BINARY)='true',FALSE) OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.phase')) AS BINARY) <=> 'verify'))) OR JSON_EXTRACT(t.detail,'$.job') IS NOT NULL) OR t.task_type='upload' AND CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY) IN ('deduplicate','cdc'))))))) OR (remote_work AND EXISTS(SELECT 1 FROM tasks WHERE task_type='sweep' AND state='queued')) FROM mokyu_meta WHERE id=1",
+        "SELECT maintenance,deployment_mode,deployment_mode_revision,(remote_work AND NOT maintenance AND (EXISTS(SELECT 1 FROM raw_processing w JOIN raw_sources r ON r.id=w.source_id WHERE r.medium='shared' AND NOT r.pending_upload AND w.next_attempt_at<=UTC_TIMESTAMP(6) AND NOT EXISTS(SELECT 1 FROM raw_uploads u WHERE u.source_id=r.id) AND (w.token IS NULL OR w.lease_expires_at IS NULL OR w.lease_expires_at<UTC_TIMESTAMP(6)) AND NOT EXISTS(SELECT 1 FROM tasks j WHERE j.id=w.token AND j.state IN ('queued','running','paused','failed'))) OR EXISTS(SELECT 1 FROM tasks t WHERE (t.state='queued' OR t.state='paused' AND EXISTS(SELECT 1 FROM redundancy_links l WHERE l.id=t.id AND l.state='idle' AND (l.next_reconcile_at<=UTC_TIMESTAMP(6) OR EXISTS(SELECT 1 FROM transfer_changes c WHERE c.task_id=l.id))) OR t.state='failed' AND t.updated_at<TIMESTAMPADD(SECOND,-30,UTC_TIMESTAMP(6)) AND EXISTS(SELECT 1 FROM redundancy_links l WHERE l.id=t.id AND l.state<>'paused')) AND ((t.task_type IN ('gc','cleanup') AND JSON_EXTRACT(t.detail,'$.storage_id') IS NOT NULL AND (t.task_type<>'gc' OR NOT (SELECT gc_paused FROM mokyu_meta WHERE id=1))) OR t.task_type IN ('pack','unpack','rewrite') OR (t.task_type='integrity' AND (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY)='external_test' OR JSON_EXTRACT(t.detail,'$.source_operation') IS NOT NULL OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.mode')) AS BINARY) IN ('head','full') AND CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.phase')) AS BINARY) IN ('raw','chunks')))) OR ((t.task_type='storage_migration' AND ((CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY) IN ('tiering','replication','mirroring','native') AND (NOT (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY) <=> 'replication') OR COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.external')) AS BINARY)='true',FALSE) OR (CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.phase')) AS BINARY) <=> 'verify'))) OR JSON_EXTRACT(t.detail,'$.job') IS NOT NULL) OR t.task_type='upload' AND CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.operation')) AS BINARY) IN ('deduplicate','cdc'))))))) OR (remote_work AND EXISTS(SELECT 1 FROM tasks WHERE task_type='sweep' AND state='queued')) FROM mokyu_meta WHERE id=1",
     )
 }
 
@@ -148,7 +148,7 @@ pub(in super::super) fn release_handoff() -> Statement<'static> {
 }
 
 pub(in super::super) fn pending_files(node: Uuid) -> Rows<'static, (i64, i64, i64, i64, i64)> {
-    sqlx::query_as("SELECT (SELECT count(*) FROM pending_uploads WHERE node_id=?),(SELECT count(*) FROM raw_uploads WHERE node_id=?),(SELECT count(*) FROM native_parts p JOIN uploads u ON u.id=p.upload_id WHERE p.node_id=? AND u.state IN ('active','completing')),(SELECT count(*) FROM node_writes WHERE node_id=? AND (phase='preparing' OR phase='active' AND expires_at>UTC_TIMESTAMP(6))),(SELECT count(*) FROM node_reads WHERE node_id=? AND expires_at>UTC_TIMESTAMP(6))").bind(node).bind(node).bind(node).bind(node).bind(node)
+    sqlx::query_as("SELECT (SELECT count(*) FROM pending_uploads WHERE node_id=?),(SELECT count(*) FROM raw_uploads WHERE node_id=?),(SELECT count(*) FROM native_parts p JOIN uploads u ON u.id=p.upload_id WHERE p.node_id=? AND p.remote_etag IS NULL AND u.state IN ('active','completing')),(SELECT count(*) FROM node_writes WHERE node_id=? AND (phase='preparing' OR phase='active' AND expires_at>UTC_TIMESTAMP(6))),(SELECT count(*) FROM node_reads WHERE node_id=? AND expires_at>UTC_TIMESTAMP(6))").bind(node).bind(node).bind(node).bind(node).bind(node)
 }
 
 pub(in super::super) fn active_grants() -> Scalar<'static, bool> {
@@ -161,6 +161,14 @@ pub(in super::super) fn control_directory() -> Rows<'static, (i64, Option<String
     sqlx::query_as(
         "SELECT m.node_directory_revision,n.node_endpoint FROM mokyu_meta m LEFT JOIN nodes n ON n.role='control' AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation WHERE m.id=1 ORDER BY n.id LIMIT 33",
     )
+}
+
+pub(in super::super) async fn registered_endpoint(
+    backend: &Backend,
+    id: Uuid,
+) -> anyhow::Result<Option<crate::cluster::directory::Endpoint>> {
+    let json:Option<String>=sqlx::query_scalar("SELECT n.node_endpoint FROM nodes n WHERE n.id=? AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND n.key_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing')").bind(id).fetch_optional(&backend.pool).await?;
+    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
 }
 
 pub(in super::super) fn publish_endpoint(
@@ -199,12 +207,4 @@ pub(in super::super) fn advertise(
         .bind(endpoint.map(|e| e.region))
         .bind(endpoint.map(|e| e.url))
         .bind(id)
-}
-
-pub(in super::super) async fn registered_endpoint(
-    backend: &Backend,
-    id: Uuid,
-) -> anyhow::Result<Option<crate::cluster::directory::Endpoint>> {
-    let json:Option<String>=sqlx::query_scalar("SELECT n.node_endpoint FROM nodes n WHERE n.id=? AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND n.key_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing')").bind(id).fetch_optional(&backend.pool).await?;
-    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
 }

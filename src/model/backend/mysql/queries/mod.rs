@@ -1,5 +1,20 @@
 //! MySQL statements and native row decoding.
 
+pub(super) mod node_handoff;
+pub(super) mod node_rotation;
+pub(super) mod upload_staging;
+
+pub(super) mod storage_backup;
+pub(super) mod storage_capacity;
+pub(super) mod storage_cluster;
+pub(super) mod storage_journal;
+pub(super) mod storage_move;
+pub(super) mod storage_native;
+pub(super) mod storage_payload;
+pub(super) mod storage_recovery;
+pub(super) mod storage_repair;
+pub(super) mod storage_runs;
+
 use super::{Backend, transactions};
 use crate::authorization::{Action, Principal};
 use crate::model::Id;
@@ -27,7 +42,7 @@ use sqlx::{
 use uuid::Uuid;
 type Statement<'q> = Query<'q, MySql, MySqlArguments>;
 type Scalar<'q, T> = QueryScalar<'q, MySql, T, MySqlArguments>;
-type Rows<'q, T> = sqlx::query::QueryAs<'q, MySql, T, MySqlArguments>;
+pub(super) type Rows<'q, T> = sqlx::query::QueryAs<'q, MySql, T, MySqlArguments>;
 use crate::app::Bucket;
 use crate::app::{Extent, StoredStream};
 use crate::content::{codec::Chunk, pack::Pack};
@@ -169,4 +184,3 @@ pub(super) mod work_audit;
 pub(super) mod work_rewrite;
 pub(super) mod work_sources;
 pub(super) mod work_sweep;
-pub(super) mod node_rotation;

@@ -6,6 +6,7 @@ use tonic::{Code, Status};
 const MESSAGE: u8 = 1;
 const END: u8 = 2;
 const STATUS: u8 = 3;
+const ACCEPTED: u8 = 4;
 const ERROR_LIMIT: usize = 4096;
 
 pub(crate) async fn send_message<W, T>(writer: &mut W, msg: &T, limit: usize) -> Result<()>
@@ -83,51 +84,64 @@ where
                 .map(Some)
                 .map_err(|_| Status::invalid_argument("invalid protobuf message"))
         }
-        STATUS => {
-            let len = usize::from(reader.read_u16().await.map_err(io)?);
-            if len > ERROR_LIMIT {
-                return Err(Status::data_loss("invalid node error"));
-            }
-            let mut bytes = vec![0; len];
-            reader.read_exact(&mut bytes).await.map_err(io)?;
-            let failure = crate::rpc::wire::NodeFailure::decode(bytes.as_slice())
-                .map_err(|_| Status::data_loss("invalid node error"))?;
-            if !(1..=16).contains(&failure.code) {
-                return Err(Status::data_loss("invalid node error code"));
-            }
-            let mut error = Status::new(Code::from_i32(failure.code as i32), failure.message);
-            if let Some(code) = failure.service_code {
-                if code.len() > 128 {
-                    return Err(Status::data_loss("invalid service error code"));
-                }
-                error.metadata_mut().insert(
-                    "mokyu-s3-code",
-                    code.parse()
-                        .map_err(|_| Status::data_loss("invalid service error code"))?,
-                );
-            }
-            if let Some(reason) = failure.retry_reason {
-                if reason.len() > 64 {
-                    return Err(Status::data_loss("invalid node retry reason"));
-                }
-                error.metadata_mut().insert(
-                    "mokyu-retryable",
-                    reason
-                        .parse()
-                        .map_err(|_| Status::data_loss("invalid node retry reason"))?,
-                );
-            }
-            if let Some(after) = failure.retry_after_seconds {
-                error
-                    .metadata_mut()
-                    .insert("retry-after", after.to_string().parse().unwrap());
-            }
-            Err(error)
-        }
+        STATUS => Err(read_status(reader).await?),
         _ => Err(Status::data_loss("unknown node message kind")),
     }
 }
 
 pub(crate) fn io(_: std::io::Error) -> Status {
     Status::unavailable("node stream interrupted")
+}
+
+pub(crate) async fn accept(writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), Status> {
+    writer.write_u8(ACCEPTED).await.map_err(io)?;
+    writer.flush().await.map_err(io)
+}
+pub(crate) async fn accepted(reader: &mut (impl AsyncRead + Unpin)) -> Result<(), Status> {
+    match reader.read_u8().await.map_err(io)? {
+        ACCEPTED => Ok(()),
+        STATUS => Err(read_status(reader).await?),
+        _ => Err(Status::data_loss("missing node stream acceptance")),
+    }
+}
+async fn read_status(reader: &mut (impl AsyncRead + Unpin)) -> Result<Status, Status> {
+    let len = usize::from(reader.read_u16().await.map_err(io)?);
+    if len > ERROR_LIMIT {
+        return Err(Status::data_loss("invalid node error"));
+    }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).await.map_err(io)?;
+    let failure = crate::rpc::wire::NodeFailure::decode(bytes.as_slice())
+        .map_err(|_| Status::data_loss("invalid node error"))?;
+    if !(1..=16).contains(&failure.code) {
+        return Err(Status::data_loss("invalid node error code"));
+    }
+    let mut error = Status::new(Code::from_i32(failure.code as i32), failure.message);
+    if let Some(code) = failure.service_code {
+        if code.len() > 128 {
+            return Err(Status::data_loss("invalid service error code"));
+        }
+        error.metadata_mut().insert(
+            "mokyu-s3-code",
+            code.parse()
+                .map_err(|_| Status::data_loss("invalid service error code"))?,
+        );
+    }
+    if let Some(reason) = failure.retry_reason {
+        if reason.len() > 64 {
+            return Err(Status::data_loss("invalid node retry reason"));
+        }
+        error.metadata_mut().insert(
+            "mokyu-retryable",
+            reason
+                .parse()
+                .map_err(|_| Status::data_loss("invalid node retry reason"))?,
+        );
+    }
+    if let Some(after) = failure.retry_after_seconds {
+        error
+            .metadata_mut()
+            .insert("retry-after", after.to_string().parse().unwrap());
+    }
+    Ok(error)
 }

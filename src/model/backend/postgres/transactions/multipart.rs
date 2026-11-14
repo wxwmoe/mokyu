@@ -57,6 +57,7 @@ pub(super) async fn create_multipart_in(
     let id = queries::insert_multipart(&input)
         .fetch_one(&mut **db)
         .await?;
+    super::super::upload_staging::pin(db, id, input.bucket).await?;
     if let Some(web) = input.web {
         queries::insert_web_upload(id, &web, expected)
             .execute(&mut **db)
@@ -326,14 +327,15 @@ pub(super) async fn abort_multipart_in(
     expired: bool,
 ) -> Result<bool> {
     authority.lock(db).await?;
-    if expired
-        && queries::lock_upload_state(upload)
+    if expired {
+        // Wait for the parent lock before checking its current part leases.
+        if queries::lock_upload_state(upload)
             .fetch_optional(&mut **db)
             .await?
-            .as_deref()
-            != Some("active")
-    {
-        return Ok(false);
+            .is_none()
+        {
+            return Ok(false);
+        }
     }
     if queries::abort_multipart(upload, expired)
         .execute(&mut **db)

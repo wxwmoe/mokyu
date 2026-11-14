@@ -58,9 +58,31 @@ impl App {
                 count += 1;
             }
         }
-        let physical = self
+        let mut physical = self
             .reclaim_physical(grace_seconds as f64, storage_id, batch, min_storage_seconds)
             .await?;
+        if !self.maintenance.load(Ordering::Acquire) {
+            let backend = self.storage.store_backend(storage_id)?;
+            if let Some(native) = &backend.native {
+                let limit = batch
+                    .saturating_sub(physical)
+                    .min(crate::model::node_work::MAX_ITEMS);
+                for operation in self
+                    .native_storage
+                    .collect_candidates(storage_id, limit)
+                    .await?
+                {
+                    match native.reclaim_blocks(operation).await {
+                        Ok(true) => physical += 1,
+                        Ok(false) => (),
+                        Err(error) => {
+                            self.statistics.gc_failures.fetch_add(1, Ordering::Relaxed);
+                            tracing::warn!(%error, %operation, "native physical deletion will be retried");
+                        }
+                    }
+                }
+            }
+        }
         Ok((count, physical))
     }
 
@@ -200,29 +222,29 @@ impl App {
             }
         }
         let mut cursor = Id::default();
+        let node = self.node.get().map(|local| local.node_id);
         loop {
-            let rows = self.maintenance_store.recovery_fragments(cursor).await?;
+            let rows = self
+                .maintenance_store
+                .recovery_fragments(cursor, node)
+                .await?;
             if rows.is_empty() {
                 break;
             }
             for row in rows {
-                let id = row.id;
-                let source = row.source;
-                let data = self
-                    .storage
-                    .read_fragment(source.location_id, &source)
-                    .await;
-                if !data.is_ok_and(|bytes| {
-                    bytes.len() == source.size as usize
-                        && blake3::hash(&bytes).as_bytes() == source.hash.as_slice()
-                }) {
-                    let uploads: Vec<Uuid> = self.maintenance_store.fragment_uploads(id).await?;
-                    for upload in uploads {
-                        self.abort_upload(upload).await?;
-                        tracing::error!(upload_id=%upload,fragment_id=%id,"multipart source missing or corrupt; upload invalidated");
+                cursor = row.id;
+                match self.storage.recovery_fragment_intact(&row.source).await {
+                    Ok(true) => continue,
+                    Err(error) => {
+                        tracing::warn!(fragment_id=%row.id, %error, "could not verify multipart source; keeping upload");
+                        continue;
                     }
+                    Ok(false) => (),
                 }
-                cursor = id;
+                for upload in self.maintenance_store.fragment_uploads(row.id).await? {
+                    self.abort_upload(upload).await?;
+                    tracing::error!(upload_id=%upload,fragment_id=%row.id,"multipart source missing or corrupt; upload invalidated");
+                }
             }
         }
         Ok(())
@@ -385,10 +407,11 @@ impl App {
         let mut removed = 0;
         let mut compacted = 0;
         {
-            let owner = self.processor_node().map(|node| node.node_id);
+            let owner = self.node.get().map(|node| node.node_id);
+            let include_unowned = self.role == "single";
             for file in self
                 .multipart
-                .unused_files(storage_id, owner, batch)
+                .unused_files(storage_id, owner, include_unowned, batch)
                 .await?
             {
                 if Instant::now() >= deadline {
@@ -413,7 +436,7 @@ impl App {
             }
             for file in self
                 .multipart
-                .pending_files(storage_id, owner, batch)
+                .pending_files(storage_id, owner, include_unowned, batch)
                 .await?
             {
                 if Instant::now() >= deadline {

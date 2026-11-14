@@ -342,6 +342,11 @@ pub(super) async fn check(
         .publish_write(node, key, publish(completion, &summary.etag))
         .await?;
     assert_eq!(published.phase, write::Phase::Published);
+    sqlx::query("UPDATE uploads SET touched_at=now()-interval '2 days' WHERE id=$1")
+        .bind(upload)
+        .execute(pool)
+        .await?;
+    assert!(!crate::model::MultipartStore::expire(peer, upload).await?);
     sqlx::query("UPDATE uploads SET completion_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
         .bind(upload).execute(pool).await?;
     let cleanup = Uuid::now_v7();

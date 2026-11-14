@@ -16,6 +16,8 @@ mod mirroring_transactions;
 mod native_parts;
 #[path = "../../shared/node/files.rs"]
 mod node_files;
+#[path = "../../shared/node_handoff.rs"]
+mod node_handoff;
 #[path = "../../shared/node/inventory.rs"]
 mod node_inventory;
 #[path = "../../shared/node/mutations.rs"]
@@ -45,6 +47,24 @@ mod read_reports;
 mod replica_transactions;
 #[path = "../../shared/staging.rs"]
 mod staging;
+#[path = "../../shared/storage_backup.rs"]
+mod storage_backup;
+#[path = "../../shared/storage_capacity.rs"]
+mod storage_capacity;
+#[path = "../../shared/storage_cluster.rs"]
+mod storage_cluster;
+#[path = "../../shared/storage_journal.rs"]
+mod storage_journal;
+#[path = "../../shared/storage_native.rs"]
+mod storage_native;
+#[path = "../../shared/storage_payload.rs"]
+mod storage_payload;
+#[path = "../../shared/storage_recovery.rs"]
+mod storage_recovery;
+#[path = "../../shared/storage_repair.rs"]
+mod storage_repair;
+#[path = "../../shared/storage_runs.rs"]
+mod storage_runs;
 #[path = "../../shared/tier_access.rs"]
 mod tier_access;
 #[path = "../../shared/tier_moves.rs"]
@@ -52,6 +72,8 @@ mod tier_move_transactions;
 #[path = "../../shared/tier.rs"]
 mod tier_transactions;
 mod transactions;
+#[path = "../../shared/upload_staging.rs"]
+mod upload_staging;
 #[path = "../../shared/work/audit.rs"]
 mod work_audit;
 #[path = "../../shared/work/collect.rs"]
@@ -88,6 +110,7 @@ const CONTROL_SYNC: &str =
     "SQLite single control requires io.sqlite_synchronous=full. Save full and restart the primary";
 
 pub(crate) struct Backend {
+    drain_cursor: tokio::sync::Mutex<uuid::Uuid>,
     read_reports: tokio::sync::Mutex<()>,
     integrity_rates: std::sync::Arc<crate::storage::rate::IntegrityRates>,
     control_epoch: Option<i64>,

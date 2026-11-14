@@ -34,8 +34,8 @@ pub(in super::super) fn runtime_aggregate_lock() -> Scalar<'static, bool> {
 
 pub(in super::super) fn runtime_aggregate_due(
     interval: f64,
-) -> Rows<'static, (DateTime<Utc>, i64, bool)> {
-    sqlx::query_as("SELECT now(),(SELECT count(*) FROM nodes WHERE enabled),NOT EXISTS(SELECT 1 FROM runtime_samples WHERE data->>'scope'='cluster' AND sampled_at>now()-$1*interval '1 second')").bind(interval)
+) -> Rows<'static, (DateTime<Utc>, bool)> {
+    sqlx::query_as("SELECT now(),NOT EXISTS(SELECT 1 FROM runtime_samples WHERE data->>'scope'='cluster' AND sampled_at>now()-$1*interval '1 second')").bind(interval)
 }
 
 pub(in super::super) fn node_runtime_sample<'a>(
@@ -64,7 +64,14 @@ pub(in super::super) fn runtime_node_window(
     ),
 > {
     // The cap bounds coordinator memory; omitted nodes remain in expected coverage.
-    sqlx::query_as("WITH members AS (SELECT id FROM nodes WHERE enabled AND last_seen_at>=now()-$2*interval '1 second' ORDER BY id LIMIT 4096), samples AS (SELECT n.id,s.received_at,s.data,s.sequence FROM members n JOIN node_reports r ON r.node_id=n.id CROSS JOIN LATERAL (SELECT received_at,data,sequence FROM node_runtime_samples s WHERE s.node_id=n.id AND s.boot_id=r.boot_id AND s.received_at>=now()-$1*interval '1 second' ORDER BY received_at DESC,sequence DESC LIMIT 2) s) SELECT s.id,s.received_at,s.data,e.expected FROM (SELECT count(*) AS expected FROM nodes WHERE enabled) e LEFT JOIN samples s ON true ORDER BY s.id,s.received_at DESC,s.sequence DESC").bind(seconds).bind(CONTACT_SECONDS)
+    sqlx::query_as("WITH reporters AS NOT MATERIALIZED (
+            SELECT id,last_seen_at FROM nodes WHERE enabled AND role IN ('control','data','worker','node')
+        ), members AS (
+            SELECT id FROM reporters WHERE last_seen_at>=now()-$2*interval '1 second' ORDER BY id LIMIT 4096
+        ), samples AS (
+            SELECT n.id,s.received_at,s.data,s.sequence FROM members n JOIN node_reports r ON r.node_id=n.id
+            CROSS JOIN LATERAL (SELECT received_at,data,sequence FROM node_runtime_samples s WHERE s.node_id=n.id AND s.boot_id=r.boot_id AND s.received_at>=now()-$1*interval '1 second' ORDER BY received_at DESC,sequence DESC LIMIT 2) s
+        ) SELECT s.id,s.received_at,s.data,e.expected FROM (SELECT count(*) AS expected FROM reporters) e LEFT JOIN samples s ON true ORDER BY s.id,s.received_at DESC,s.sequence DESC").bind(seconds).bind(CONTACT_SECONDS)
 }
 
 pub(in super::super) fn node_runtime_history(
@@ -331,7 +338,7 @@ pub(in super::super) fn allocated_source(
     chunk: &Chunk,
 ) -> sqlx::QueryBuilder<Postgres> {
     let mut query = sqlx::QueryBuilder::new(
-        "SELECT l.encoding_id FROM chunks c JOIN chunk_encodings l ON l.encoding_id=c.current_encoding_id AND l.chunk_id=c.id WHERE c.state='uploading' AND l.state='uploading' AND l.quarantined_at IS NULL AND l.owner_task IS NULL AND c.id=",
+        "SELECT COALESCE(s.type='mokyu',FALSE) FROM chunks c JOIN chunk_encodings l ON l.encoding_id=c.current_encoding_id AND l.chunk_id=c.id LEFT JOIN storages s ON s.id=l.storage_id WHERE c.state='uploading' AND l.state='uploading' AND l.quarantined_at IS NULL AND l.owner_task IS NULL AND c.id=",
     );
     query
         .push_bind(chunk.id)
@@ -341,7 +348,7 @@ pub(in super::super) fn allocated_source(
         .push_bind(chunk.encoding_id)
         .push(" AND l.encoding_id=")
         .push_bind(chunk.location_id)
-        .push(" FOR UPDATE");
+        .push(" FOR UPDATE OF c,l");
     query
 }
 

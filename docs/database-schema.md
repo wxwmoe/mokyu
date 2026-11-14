@@ -30,21 +30,57 @@ PostgreSQL 的区块、物理编码、区块包、审计事件和巡检问题采
 | `key_replacements` | `id`、`actor`、`plan`、`result`、`expires_at` | 关联存储换 key 的预览和幂等结果；预览十分钟、完成结果七天，过期由现有清理流程分批回收；不保存密钥材料 |
 | `setup_tokens` | `token_hash`、`created_at`、`expires_at` | Web 首次管理员设置的一次性 token；CLI 初始化不依赖它 |
 | `web_users`、`sessions`、`api_tokens` | 用户、会话和个人 API token 字段 | Web 认证、CSRF、授权修订和会话撤销 |
-| `nodes` | `id`、`name`、`role`、`credential_encrypted`、`credential_generation`、`enabled`、`status`、`recovery_required`、`lease_expires_at` | control/worker/data/node 身份和状态；凭据代次为非空正 BIGINT，默认 1，轮换递增 |
+| `nodes` | `id`、`name`、`role`、`credential_encrypted`、`credential_generation`、`enabled`、`status`、`recovery_required`、`lease_expires_at` | control/worker/data/node/storage 身份和状态；凭据代次为非空正 BIGINT，默认 1，轮换递增 |
 | `node_boots` | `node_id`、`credential_generation`、`boot_id`、`created_at`、`retired_at` | `(node_id,boot_id)` 主键，节点级联外键；代次为非空正 BIGINT，两个 ID 为 UUID；创建时间默认数据库时钟，退役时间可空；每代最多 4096 个 boot，轮换后清理旧代历史 |
 | `node_sessions` | `node_id`、`credential_generation`、`boot_id`、`fence`、`epoch`、`connection_id`、`expires_at`、`sequence`、`draining` | 每节点一行，主键/级联节点外键及 `(node_id,boot_id)` 外键；ID 为 UUID，代次与 epoch 为正 BIGINT；sequence 非负默认 0，draining 默认 false；其余均非空且无默认值；到期时间为数据库时钟的 90 秒租约 |
 | `node_access` | `node_id`、`boot_id`、`sequence`、`request_hash`、`received_at`、`gap_since` | PostgreSQL 每节点一行，UUID 主键/级联节点外键；boot 为 UUID，sequence 为正 BIGINT，摘要为 32 字节 BYTEA，两个时间为 TIMESTAMPTZ；全部非空且无默认值；保存访问观测的去重回执及覆盖缺口，与统计更新原子提交 |
-| `notification_consumers` | `node_id`、`generation`、`role`、`expires_at` | PostgreSQL 每节点一个消费代次；UUID 节点主键/级联外键，代次为 UUID，角色为 control/data/worker/node，到期时间为 TIMESTAMPTZ；节点对应连接 ID，control 对应 boot |
+| `notification_consumers` | `node_id`、`generation`、`role`、`expires_at` | PostgreSQL 每节点一个消费代次；UUID 节点主键/级联外键，代次为 UUID，角色为 control/data/worker/node/storage，到期时间为 TIMESTAMPTZ；节点对应连接 ID，control 对应 boot |
 | `notifications` | `id`、`transaction_id`、`scope`、`resource_id`、`object_key`、`created_at` | PostgreSQL 事务内的重要缓存事件；UUID 主键，事务 ID 为 xid8；scope 为 object/bucket/storage，资源为 UUID，key 最多 1024 字节；事务、范围、资源和 key 联合唯一，同事务合并相同目标 |
 | `notification_targets` | `notification_id`、`node_id`、`generation`、`claim_token`、`claim_until`、`attempts`、`applied_at`、`retired_at` | PostgreSQL 事件、节点、代次复合主键；事件级联外键，UUID 领取令牌与 TIMESTAMPTZ 到期成对出现；应用与退役状态互斥，未完成目标有部分索引；领取过期可由其他 control 重试，完成事件分批回收 |
 
 单容器不创建 `nodes` 记录或 `node.json`。群集节点凭据只写入本节点 `node.json`。释放节点时会清除其凭据、回收任务 lease 并允许同名节点重新注册；部署密钥丢失或改变不能作为普通升级处理。
 
+## 存储群集
+
+群集控制记录与 storage 的物理文件分开。storage 不连接元数据库，使用 `media.json`、`cluster.json` 和不可变清单历史保存介质身份及已确认布局，见[存储群集](storage-clusters.md)。
+
+| 表 | 字段与类型 | 约束 |
+| --- | --- | --- |
+| `storage_cluster_lock` | `id` 整数 | 主键，仅允许 1；初始化一行，串行化管理目录修改，不用于正文 I/O |
+| `storage_clusters` | `id` UUID、`name` 文本、`revision` 正整数、`policy` JSON、`manifest` JSON | 均非空，无字段默认值；UUID 主键，名称唯一且应用限制 1–128 字节；策略和清单通过 CAS 一并保存 |
+| `storage_cluster_history` | `cluster_id` UUID、`revision` 正整数、`manifest` JSON、`digest` 64 字符十六进制摘要 | 均非空，无默认值；群集外键，`(cluster_id,revision)` 主键；追加后不可修改 |
+| `storage_devices` | `media_id` UUID、`node_id` UUID、可空 `cluster_id` UUID、`observed_at` 整数微秒时间、`announcement` JSON | 介质主键，节点唯一外键，群集外键；除群集外均非空且无默认值；未入群介质也保留登记与旧布局线索 |
+| `storage_payloads` | `operation`、`namespace_id`、`payload_id`、`cluster_id` 为 UUID。`revision` 为正整数，`intent` 为 JSON，`state` 默认为 prepared。`write_until`、`protected_until`、`collect_after` 为微秒整数，默认 0。`collect_after` 为下次回收时间，`collect_cursor` 为上次扫描到的分片 UUID | 回收游标和回收租约标识 `collect_token` 可空。持有租约期间，`collect_after` 记录租约到期时间。操作为主键，命名空间、载荷和修订联合唯一，群集为外键。状态可取 prepared、published 或 retired。保护水位与重试时间非负。按命名空间、状态、回收重试时间和操作建立索引 |
+| `storage_fragments` | `id`、`operation`、`media_id` 为 UUID；`sequence`、`copy_index`、`shard_index`、`file_bytes` 为整数；`header` 二进制；`required` 布尔；`root`、`commitment` 可空二进制；`deleted` 布尔默认 false | 除两种摘要外全部非空；分片主键、操作外键和操作/序号/套号/片号唯一；头恰为 320 字节；两个摘要同时为空或各 32 字节；文件至少 432 字节；按介质/操作及操作/删除状态/分片建立索引 |
+| `storage_repairs` | `id`、`operation` 为 UUID；`sequence` 为整数；`original_receipt` JSON；`candidate_id` 可空 UUID，`candidate` 可空 JSON；`state` 文本默认 queued；`original_removed`、`candidate_removed`、`collecting` 布尔默认 false；`protected_until` 非负微秒整数默认 0 | 原片 UUID 主键、载荷操作外键；其余字段非空且无默认值；状态限 queued/healthy/writing/installed；按操作/状态/原片索引。保留原回执和新片候选，切换只更新原物理槽位 |
+| `storage_backups` | `id`、`operation` 为 UUID；`ordinal` 为 0–255；`storage_group` 可空；`created_at`、`verify_since`、可空 `verified_at` 为微秒整数 | 备份任务主键，载荷外键；操作内序号唯一、已分配的组唯一。核验起点默认 0，其余字段无默认值。按完成时间和建立时间查询欠账 |
+| `storage_backup_files` | `backup_id`、`media_id` 为 UUID，`sequence`、`shard` 为整数，`receipt` JSON，`verified_at` 可空微秒整数 | 备份任务/序号/分片联合主键、任务外键，其他字段均非空且无默认值。独立保存备份实际介质和原始分片回执，支持按介质查找与按时间复核 |
+| `storage_backup_discards` | `media_id`、`fragment_id` 为 UUID 联合主键，`receipt` 保存原分片回执，`ready_at` 为微秒整数，`token` 为可空 UUID，`removed` 默认为假 | 撤回未确认的分片时登记。按到期时间领取清理，删除许可过期前保留记录，以隔离迟到的请求。SQLite 按删除状态和到期时间分页扫描，并按备份、序列和分片查找已移交的文件 |
+| `storage_member_moves` | 群集、盘组、源介质、目标介质、状态、限速与检查时间 | 一次迁移独占两个端点；按群集和状态查找可续跑任务，切换后旧片仍受读取租约与恢复点保护 |
+| `storage_backup_moves` | 迁移任务、备份、序号、分片、原回执和复制/清除标记 | 任务/备份/序号/分片联合主键；逐片核对后才切换同一备份组的介质，保留回滚和清理进度 |
+| `storage_cluster_runs` | 群集、布局修订、操作、扫描上界与游标、操作租约、限速及已核验字节；成员和灾后读取的备份组可空 | 保存重建、巡检和同步进度；只有指定备份组的在任重建任务可以读取已核验的备份片 |
+| `storage_run_snapshots` | 任务、后端和快照 UUID | 任务/后端联合主键；重建逐后端等待新的恢复点确认，中断后可继续 |
+| `storage_backup_scans` | `cluster_id`、`after_id`、`through_id` 为 UUID，`verify_since`、`last_served` 为微秒整数 | 群集主键与级联删除外键。每次请求记录扫描上界，按最近服务时间轮转。重启后从最后一页继续 |
+| `storage_recovery_objects` | `catalog` UUID，`path_hash` 二进制，`path` 文本，`revision` 整数，`published` 布尔，`intent` JSON | 全部非空且无默认值；恢复目录/路径摘要联合主键，目录外键级联删除。保留完整路径以核对摘要碰撞；不发布为在线映射 |
+| `storage_recovery_shards` | `catalog`、`operation` 为 UUID，`sequence`、`copy_index`、`shard_index` 为整数，`receipt` JSON | 全部非空且无默认值；目录/操作/序号/分片/套号联合主键，目录外键级联删除。还原指定来源的候选回执 |
+| `storage_recovery_catalogs` | `id`、`namespace_id` 为 UUID，`anchor` 为历史群集清单 JSON，`publication` 为可空发布证明 JSON，`indexed_revision` 为非负整数默认 0 | 除发布证明外非空；恢复目录 UUID 主键，固定命名空间、受信布局和恢复水位；按连续证明建立文件目录，未完成时禁止读取目录 |
+| `storage_recovery_files` | `catalog`、`operation` 为 UUID；`path_hash` 为 32 字节摘要，`path` 文本；`publication_revision`、`through_sequence` 为整数；`part` JSON，`decoded` 可空 JSON；`retired` 布尔默认 false | 目录/操作联合主键、目录外键级联删除；修订为正数，水位非负；按目录/路径摘要/修订建立索引，退役版本不会回退为旧文件；解析摘要绑定日志密钥及已验证载荷摘要 |
+| `storage_journal_sources` | `operation`、`namespace_id`、`cursor_id` 为 UUID；`path` 文本；`revision` 正整数默认 1，`allocated_revision`、`published_revision` 非负整数默认 0；`file_id` 可空 UUID | 操作主键及载荷外键；只登记元数据日志依赖的物理来源，按修订和分页游标条件分配；文件删除时清空文件外键，来源保护另行结算；已发布物理修订仅在恢复证据确认后推进，不随旧日志文件清理丢失 |
+| `storage_journal_publications` | `id`、`namespace_id`、`cluster_id` 为 UUID；`revision`、`manifest_revision` 为正整数；`proof` JSON；`settled` 布尔默认 false | 全部非空；证据主键、命名空间/修订唯一；保存签名发布链、引导标记及完整载荷清单，结算与日志水位同事务 |
+| `storage_journal_receipts` | `namespace_id`、`media_id` 为 UUID；`revision` 非负整数 | 全部非空，无字段默认值；命名空间/介质联合主键；记录逐介质已确认的连续发布证据，用于中断重试和新成员补齐 |
+| `journal_snapshots` 的原生检查点 | `checkpoint_body` 可空二进制；`checkpoint_size` 非空整数默认 0 | 原生后端保存独立路径认证的检查点正文，发布成功后释放正文，保留实际字节数供回收统计；local/S3 沿用索引正文 |
+| `storage_recovery_cursors` | `catalog`、`media` 为 UUID，`scope` 文本，`revision` 正整数，`cursor_value` JSON，`batch_hash` 32 字节二进制 | 全部非空，无默认值；目录/介质/扫描范围联合主键，目录外键级联删除；游标与同批记录在一个事务提交 |
+| `storage_recovery_entries` | `catalog`、`owner_id`、`id` 为 UUID；`category`、`position`、`encoded_bytes` 为整数；`content_hash` 为 32 字节摘要，`content` 为 JSON | 全部非空，无默认值；目录/类别/记录/位置联合主键；类别 0–6，位置非负，单项至多 8 MiB；目录外键级联删除，按目录/类别/所属载荷/记录/位置建立索引；物理记录的暂存身份包含日志写入代次 |
+
+UUID、JSON 和整数分别使用各数据库的原生表示，SQLite 为受约束的 BLOB、TEXT 和 INTEGER。`storages.cluster_id` 为可空群集外键，原生 `mokyu` 后端必须绑定群集且不得带 local/S3 连接字段，其他类型必须为空。群集成员尚未完成排空时不能释放节点身份；本机数据不会随节点凭据轮换删除。
+
+物理映射按载荷操作锁定，批次最多 256 个目标；不会把管理目录锁用于正文流式 I/O。写入计划先持久保存，回执只证明分片完整，载荷发布另有事务边界。读写保护到期前不能物理回收，退役操作仍保留身份以拒绝迟到重放。文件字段见[原生分片格式](storage-fragments.md)。
+
 ## storage、桶与对象
 
 | 表 | 关键字段 | 约束 |
 | --- | --- | --- |
-| `storages` | `id`、`name`、`type`、`path`、`endpoint_url`、`remote_bucket_name`、`region`、`prefix`、加密凭据、`identity_marker`、`block_key_id`、`enabled` | `type` 为 `local` 或 `s3`；保存连接信息时核对已有 `mokyu.json`，不会把空目标隐式初始化 |
+| `storages` | `id`、`name`、`type`、`path`、`endpoint_url`、`remote_bucket_name`、`region`、`prefix`、加密凭据、`identity_marker`、`block_key_id`、`enabled` | `type` 为 `local`、`s3` 或 `mokyu`；后者绑定群集，前两者保存连接信息时核对已有 `mokyu.json`，不会把空目标隐式初始化 |
 | `storage_profiles` | `storage_id`、`revision`、`cdc_enabled`、`deduplication_enabled`、`write_processing`、`write_durability`（非空，默认 durable，可选 buffered/volatile）、`write_flush_interval`（bigint/SQLite integer，秒，默认 0）、`write_backlog_max_age`（相同类型，秒，默认 300）、`background_scheduling`（非空文本，默认 balanced，可选 foreground）、`public_cache_validation`（非空文本，默认 strict，可选 background）、`cors_cache_enabled`（非空布尔，SQLite integer 0/1，默认 false）、`public_cache_refresh_interval` / `public_cache_max_age`（非空时长文本，默认 1s / 5s）、`read_source_validation`（strict/background，默认 strict）、`source_validation_max_age`（时长文本，默认 5s）、`read_integrity`（inline/background/off，默认 inline）、`http_compression_enabled`（布尔，默认 true）、`file_delivery`（非空文本，默认 application，或 x_accel_redirect/x_sendfile）、`file_delivery_prefix`（可空文本，代理模式必填，application 为 null）、`upload_cache_overflow`（fallback/reject）、连接/重试、cache、compression、pack、integrity、migration、并发和字节预算字段 | 每个 storage 一行类型化策略；storage 级读写/control/维护及完整性预算在群集内共享 |
 | `storage_permits` | `token`、`storage_id`、`direction`、`holder_id`、`acquired_at`、`expires_at` | 短租约，按 storage 和方向限制群集总并发 |
 | `buckets` | `id`、`name`、`project_id`、`storage_id`、设置和状态字段 | `storage_id` 创建时绑定且不可修改；同一 storage 内去重，跨 storage 不去重 |
@@ -79,7 +115,7 @@ storage 连接和 profile 修改只改变后续写入及新请求的策略；已
 
 | `raw_uploads` | `source_id` 主键及级联外键；可空执行 `token`、32 字节 `content_hash`、`last_error`；`deduplicate`、`background` 固定接收时策略；`next_attempt_at` 默认当前时间、`attempts` 默认 0 | S3 raw 的必须排空队列，群集另保存 `node_id` 和 `lease_expires_at`，只由所属节点处理；按来源保存，不依赖原对象名称；失败保留唯一缓存，完成后清除待上传标记并释放 pin |
 
-UUID、时间、整数分别使用各数据库既有原生类型。原始来源使用 local、memory 或 shared_s3，确认策略为 durable、buffered 或 volatile；memory 必须带非空 boot_id，其余介质必须为空；完整读取校验长度和 MD5。逻辑用量按对象字节计量，物理用量按独立来源去重，并将共享收益归属到相应桶和项目；raw 没有编码节省。物理库存同时区分保留引用及待回收来源。
+UUID、时间、整数分别使用各数据库既有原生类型。原始来源使用 local、memory 或 shared，确认策略为 durable、buffered 或 volatile；memory 必须带非空 boot_id，其余介质必须为空；完整读取校验长度和 MD5。逻辑用量按对象字节计量，物理用量按独立来源去重，并将共享收益归属到相应桶和项目；raw 没有编码节省。物理库存同时区分保留引用及待回收来源。
 
 ## 逻辑区块和物理来源
 

@@ -184,7 +184,7 @@ async fn mysql_maintenance_contract() -> Result<()> {
         .bind(location_id)
         .fetch_one(db)
         .await?;
-    let recovery = backend.recovery_fragments(Id::default()).await?;
+    let recovery = backend.recovery_fragments(Id::default(), None).await?;
     assert_eq!(recovery[0].source.location_id, location_id);
     assert_eq!(recovery.len(), 1);
     assert_eq!(
@@ -199,7 +199,7 @@ async fn mysql_maintenance_contract() -> Result<()> {
         recovery[0].source.staging_storage_id.is_none()
             && recovery[0].source.staging_object_key.is_none()
     );
-    assert!(backend.recovery_fragments(fragment).await?.is_empty());
+    assert!(backend.recovery_fragments(fragment, None).await?.is_empty());
     assert!(backend.claim_fragment(fragment).await?.is_none());
     assert!(
         backend
@@ -272,7 +272,8 @@ async fn mysql_maintenance_contract() -> Result<()> {
         .bind(storage)
         .execute(db)
         .await?;
-    assert!(!backend.expired_uploads(100, None).await?.contains(&pending));
+    // A frozen upload without an execution lease can still expire.
+    assert!(backend.expired_uploads(100, None).await?.contains(&pending));
     let expiring = Uuid::new_v4();
     sqlx::query("INSERT INTO uploads(id,bucket_id,object_key,access_key,state,touched_at) VALUES(?,?,'expiring','fixture','active',UTC_TIMESTAMP(6)-INTERVAL 1 HOUR)").bind(expiring).bind(bucket).execute(db).await?;
     assert!(
@@ -296,6 +297,25 @@ async fn mysql_maintenance_contract() -> Result<()> {
         .bind(storage)
         .execute(db)
         .await?;
+    sqlx::query("UPDATE uploads SET state='completing',completion_token=?,completion_expires_at=CURRENT_TIMESTAMP(6) + INTERVAL 1 HOUR WHERE id=?")
+        .bind(Uuid::new_v4()).bind(expiring).execute(db).await?;
+    assert!(
+        !backend
+            .expired_uploads(100, None)
+            .await?
+            .contains(&expiring)
+    );
+    assert!(!crate::model::MultipartStore::expire(&backend, expiring).await?);
+    sqlx::query("UPDATE uploads SET completion_expires_at='2000-01-01' WHERE id=?")
+        .bind(expiring)
+        .execute(db)
+        .await?;
+    assert!(
+        backend
+            .expired_uploads(100, Some(storage))
+            .await?
+            .contains(&expiring)
+    );
     assert!(crate::model::MultipartStore::expire(&backend, expiring).await?);
     assert!(!crate::model::MultipartStore::expire(&backend, expiring).await?);
     assert!(!crate::model::MultipartStore::expire(&backend, Uuid::new_v4()).await?);

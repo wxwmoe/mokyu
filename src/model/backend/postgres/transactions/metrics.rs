@@ -350,7 +350,7 @@ pub(in super::super) async fn aggregate_runtime(
     {
         return Ok(());
     }
-    let (at, expected, due) = queries::runtime_aggregate_due(interval as f64)
+    let (at, due) = queries::runtime_aggregate_due(interval as f64)
         .fetch_one(&mut *tx)
         .await?;
     if due {
@@ -358,7 +358,7 @@ pub(in super::super) async fn aggregate_runtime(
             queries::runtime_node_window(interval.saturating_mul(3).saturating_add(30) as f64)
                 .fetch_all(&mut *tx)
                 .await?;
-        let expected = rows.first().map(|row| row.3).unwrap_or(expected);
+        let expected = rows.first().context("missing runtime coverage")?.3;
         let samples = rows
             .into_iter()
             .filter_map(|(id, at, sample, _)| {

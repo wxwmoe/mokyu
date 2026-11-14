@@ -1,29 +1,3 @@
-use super::super::Backend;
-use crate::{authorization::Principal, model::Error};
-use anyhow::{Result, ensure};
-pub(in super::super) type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
-pub(in super::super) async fn begin_sample(backend: &Backend) -> Result<Tx<'_>> {
-    let mut tx = backend.pool.begin().await?;
-    backend.fence_control(&mut tx).await?;
-    check_mode(&mut tx).await?;
-    Ok(tx)
-}
-
-async fn check_mode(tx: &mut Tx<'_>) -> Result<()> {
-    let mode: String = sqlx::query_scalar("SELECT deployment_mode FROM mokyu_meta WHERE singleton")
-        .fetch_one(&mut **tx)
-        .await?;
-    ensure!(
-        matches!(mode.as_str(), "single_control" | "cluster"),
-        Error::NodeInactive
-    );
-    Ok(())
-}
-
-pub(in super::super) async fn admin(tx: &mut Tx<'_>, principal: &Principal) -> Result<()> {
-    principal.lock_admin(tx).await
-}
-
 use super::{Rows, Scalar, Statement};
 use crate::model::node_rotation::{Member, Rotation};
 use uuid::Uuid;
@@ -83,7 +57,7 @@ pub(in super::super) fn now() -> Scalar<'static, i64> {
 }
 
 pub(in super::super) async fn retire(
-    tx: &mut Tx<'_>,
+    tx: &mut super::storage_cluster::Tx<'_>,
     id: Uuid,
 ) -> anyhow::Result<()> {
     super::clear_node_session(id).execute(&mut **tx).await?;

@@ -243,6 +243,14 @@ pub(in super::super) fn control_directory() -> Rows<'static, (i64, Option<String
     )
 }
 
+pub(in super::super) async fn registered_endpoint(
+    backend: &super::super::Backend,
+    id: Uuid,
+) -> anyhow::Result<Option<crate::cluster::directory::Endpoint>> {
+    let json:Option<String>=sqlx::query_scalar("SELECT n.node_endpoint FROM nodes n WHERE n.id=$1 AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND n.key_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing')").bind(id).fetch_optional(&backend.pool).await?;
+    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
+}
+
 pub(in super::super) fn publish_endpoint(
     id: Uuid,
     generation: i64,
@@ -263,12 +271,4 @@ pub(in super::super) fn set_node_key(id: Uuid, generation: i64, public: &str) ->
         .bind(public)
         .bind(generation)
         .bind(id)
-}
-
-pub(in super::super) async fn registered_endpoint(
-    backend: &super::super::Backend,
-    id: Uuid,
-) -> anyhow::Result<Option<crate::cluster::directory::Endpoint>> {
-    let json:Option<String>=sqlx::query_scalar("SELECT n.node_endpoint FROM nodes n WHERE n.id=$1 AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND n.key_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing')").bind(id).fetch_optional(&backend.pool).await?;
-    Ok(json.as_deref().map(serde_json::from_str).transpose()?)
 }

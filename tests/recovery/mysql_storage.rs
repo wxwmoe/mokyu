@@ -13,6 +13,7 @@ fn record(name: &str, deployment: Uuid) -> Record {
         id,
         name: name.into(),
         r#type: "local".into(),
+        cluster_id: None,
         path: Some(format!("/data/{id}")),
         endpoint_url: None,
         remote_bucket_name: None,
@@ -107,7 +108,7 @@ async fn mysql_storage_contract() -> Result<()> {
         changed.min_storage_duration = invalid.into();
         assert!(changed.min_storage_seconds().is_err());
     }
-    assert!(!profile.cache_enabled && !profile.upload_cache && !profile.pack_enabled);
+    assert!(!profile.cache_enabled && !profile.upload_cache && profile.pack_enabled);
     assert!(!profile.compression_enabled);
     assert_eq!(profile.request_timeout, "30s");
 
@@ -149,7 +150,7 @@ async fn mysql_storage_contract() -> Result<()> {
     assert!(creation.writer.finish().await.is_err());
     assert_eq!(backend.list().await?.len(), 1);
     let mut invalid_profile = profile.clone();
-    invalid_profile.pack_enabled = true;
+    invalid_profile.upload_cache = true;
     let error = backend
         .update("local".into(), invalid_profile.clone())
         .await
@@ -191,6 +192,11 @@ async fn mysql_storage_contract() -> Result<()> {
         .prepare(&remote, None, None, None, None, None)
         .await?;
     creation.writer.finish().await?;
+    let node_record = super::queries::work::storage(remote.id)
+        .fetch_one(db)
+        .await?;
+    assert_eq!(node_record.id, remote.id);
+    assert!(node_record.cluster_id.is_none());
     let profile = backend.load(remote.id).await?;
     assert!(
         profile.cache_enabled
@@ -271,6 +277,22 @@ async fn mysql_storage_contract() -> Result<()> {
         "succeeded"
     );
 
+    let stale = backend.edit("remote").await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        backend.update("remote".into(), stale.profile.clone()),
+    )
+    .await??;
+    assert!(matches!(
+        crate::model::error(
+            &stale
+                .update
+                .finish(&remote, None, &stale.profile)
+                .await
+                .unwrap_err()
+        ),
+        Some(crate::model::Error::StorageProfileConflict)
+    ));
     let edit = backend.edit("remote").await?;
     assert_eq!(edit.mode, "single");
     let mut disabled = remote.clone();

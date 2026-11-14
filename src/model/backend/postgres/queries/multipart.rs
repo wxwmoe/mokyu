@@ -168,7 +168,17 @@ pub(in super::super) fn begin_upload_completion<'a>(
 }
 
 pub(in super::super) fn abort_multipart(id: Uuid, expired: bool) -> Statement<'static> {
-    sqlx::query("UPDATE uploads SET state='aborted',touched_at=now() WHERE id=$1 AND state IN ('active','completing') AND output_stream IS NULL AND (NOT $2 OR (state='active' AND NOT EXISTS(SELECT 1 FROM parts part JOIN stream_leases l ON l.stream_id=part.write_token WHERE part.upload_id=uploads.id AND l.expires_at>now()) AND EXISTS(SELECT 1 FROM buckets b JOIN storage_profiles p ON p.storage_id=b.storage_id WHERE b.id=uploads.bucket_id AND uploads.touched_at<now()-(left(p.multipart_idle_timeout,-1)::bigint*CASE right(p.multipart_idle_timeout,1) WHEN 'm' THEN 60 WHEN 'h' THEN 3600 WHEN 'd' THEN 86400 ELSE 1 END)*interval '1 second')))").bind(id).bind(expired)
+    sqlx::query(concat!(
+        "UPDATE uploads AS u SET state='aborted',touched_at=clock_timestamp()
+         WHERE u.id=$1 AND u.state IN ('active','completing') AND u.output_stream IS NULL
+         AND (NOT $2 OR EXISTS (
+             SELECT 1 FROM buckets b JOIN storage_profiles p ON p.storage_id=b.storage_id
+             WHERE b.id=u.bucket_id AND ",
+        include_str!("idle_upload.sql"),
+        "))"
+    ))
+    .bind(id)
+    .bind(expired)
 }
 
 pub(in super::super) fn upload_bucket(id: Uuid) -> Scalar<'static, Uuid> {
@@ -244,16 +254,13 @@ pub(in super::super) fn mark_unreferenced_chunks(chunks: &[Id]) -> Statement<'_>
 
 const TRANSFER_VIEW: &str = "SELECT u.id,u.bucket_id,b.name bucket_name,u.object_key,u.state,CASE WHEN w.upload_id IS NULL THEN 's3' ELSE 'web' END source,w.user_id,COALESCE(NULLIF(a.display_name,''),NULLIF(a.username,''),c.label,'S3 application') owner,w.file_name,w.expected_size::text,w.part_size::text,w.modified_at,CASE WHEN u.state='completed' THEN COALESCE(s.size,w.expected_size,0) ELSE COALESCE((SELECT sum(quota_size) FROM parts WHERE upload_id=u.id),0) END::text received_bytes,(SELECT count(*) FROM parts WHERE upload_id=u.id) parts,CASE WHEN u.state<>'completed' THEN 'pending' WHEN u.durable_at IS NOT NULL THEN 'stored' WHEN u.output_stream IS NULL THEN 'unavailable' WHEN EXISTS(SELECT 1 FROM extents e JOIN chunks ch ON ch.id=e.chunk_id WHERE e.stream_id=u.output_stream AND NOT EXISTS(SELECT 1 FROM chunk_encodings l WHERE l.chunk_id=ch.id AND l.state='ready') AND NOT EXISTS(SELECT 1 FROM packs p WHERE p.id=ch.pack_id AND p.state='ready')) THEN 'pending' ELSE 'stored' END remote_state,u.created_at,u.touched_at,p.multipart_idle_timeout FROM uploads u JOIN buckets b ON b.id=u.bucket_id JOIN storage_profiles p ON p.storage_id=b.storage_id LEFT JOIN web_uploads w ON w.upload_id=u.id LEFT JOIN web_users a ON a.id=w.user_id LEFT JOIN s3_credentials c ON c.access_key_id=u.access_key LEFT JOIN streams s ON s.id=u.output_stream WHERE ";
 
-pub(in super::super) fn upload_transfers(
+fn visible_uploads(
+    view: &'static str,
     admin: bool,
     user: Uuid,
     token: Option<Uuid>,
-    q: &TransferFilter,
-    cursor: Option<(DateTime<Utc>, Uuid)>,
-    id: Option<Uuid>,
-    limit: i64,
 ) -> sqlx::QueryBuilder<Postgres> {
-    let mut sql = sqlx::QueryBuilder::<Postgres>::new(TRANSFER_VIEW);
+    let mut sql = sqlx::QueryBuilder::<Postgres>::new(view);
     if admin {
         sql.push("true");
     } else {
@@ -268,6 +275,19 @@ pub(in super::super) fn upload_transfers(
             .push_bind(user)
             .push(" OR 'bucket.settings'=ANY(g.actions)))");
     }
+    sql
+}
+
+pub(in super::super) fn upload_transfers(
+    admin: bool,
+    user: Uuid,
+    token: Option<Uuid>,
+    q: &TransferFilter,
+    cursor: Option<(DateTime<Utc>, Uuid)>,
+    id: Option<Uuid>,
+    limit: i64,
+) -> sqlx::QueryBuilder<Postgres> {
+    let mut sql = visible_uploads(TRANSFER_VIEW, admin, user, token);
     if let Some(id) = id {
         sql.push(" AND u.id=").push_bind(id);
     } else {
@@ -308,13 +328,56 @@ pub(in super::super) fn upload_transfers(
 
 #[async_trait::async_trait]
 impl MultipartStore for Backend {
+    async fn claim_tail(
+        &self,
+        node: Uuid,
+        token: Uuid,
+    ) -> Result<Option<crate::model::node_native::Work>> {
+        let mut tx = super::storage_payload::begin(self).await?;
+        let work = super::super::upload_staging::claim_tail(&mut tx, node, token).await?;
+        tx.commit().await?;
+        Ok(work)
+    }
+    async fn finish_tail(
+        &self,
+        work: &crate::model::node_native::Work,
+        token: Uuid,
+        result: &crate::model::node_native::ResultValue,
+    ) -> Result<()> {
+        let mut tx = super::storage_payload::begin(self).await?;
+        super::super::storage_native::multipart_receipt(&mut tx, work, result.value.as_deref())
+            .await?;
+        anyhow::ensure!(
+            super::super::upload_staging::finish_tail(&mut tx, work, token, result).await? == 1,
+            crate::model::Error::NodeExpired
+        );
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn request_tails(
+        &self,
+        upload: Uuid,
+        local: Option<Uuid>,
+        numbers: &[i32],
+    ) -> Result<Vec<Uuid>> {
+        let mut tx = super::storage_payload::begin(self).await?;
+        let owners = super::super::upload_staging::request(&mut tx, upload, local, numbers).await?;
+        tx.commit().await?;
+        Ok(owners)
+    }
+    async fn staging(&self, upload: Uuid) -> Result<crate::model::multipart::Staging> {
+        Ok(super::upload_staging::load(upload)
+            .fetch_one(&self.pool)
+            .await?)
+    }
     async fn pending_files(
         &self,
         storage: Option<Uuid>,
         node: Option<Uuid>,
+        include_unowned: bool,
         limit: i64,
     ) -> Result<Vec<crate::model::multipart::MultipartFile>> {
-        Ok(sqlx::query_as("SELECT id,upload_id,storage_id,source_id,state FROM multipart_files WHERE node_id IS NOT DISTINCT FROM $3 AND reclaim_pending AND state='sealed' AND ($1::uuid IS NULL OR storage_id=$1) ORDER BY id LIMIT $2").bind(storage).bind(limit).bind(node).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT id,upload_id,storage_id,source_id,state FROM multipart_files WHERE (node_id=$3 OR (node_id IS NULL AND $4)) AND reclaim_pending AND state='sealed' AND ($1::uuid IS NULL OR storage_id=$1) ORDER BY id LIMIT $2").bind(storage).bind(limit).bind(node).bind(include_unowned).fetch_all(&self.pool).await?)
     }
     async fn clear_reclaim(&self, id: Uuid) -> Result<()> {
         sqlx::query(
@@ -370,9 +433,10 @@ impl MultipartStore for Backend {
         &self,
         storage: Option<Uuid>,
         node: Option<Uuid>,
+        include_unowned: bool,
         limit: i64,
     ) -> Result<Vec<crate::model::multipart::MultipartFile>> {
-        Ok(sqlx::query_as("SELECT f.id,f.upload_id,f.storage_id,f.source_id,f.state FROM multipart_files f WHERE f.node_id IS NOT DISTINCT FROM $3 AND ($1::uuid IS NULL OR storage_id=$1) AND NOT EXISTS(SELECT 1 FROM fragments WHERE file_id=f.id) AND (f.state<>'open' OR NOT EXISTS(SELECT 1 FROM uploads WHERE id=f.upload_id AND state IN ('active','completing'))) ORDER BY f.id LIMIT $2").bind(storage).bind(limit).bind(node).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT f.id,f.upload_id,f.storage_id,f.source_id,f.state FROM multipart_files f WHERE (f.node_id=$3 OR (f.node_id IS NULL AND $4)) AND ($1::uuid IS NULL OR storage_id=$1) AND NOT EXISTS(SELECT 1 FROM fragments WHERE file_id=f.id) AND (f.state<>'open' OR NOT EXISTS(SELECT 1 FROM uploads WHERE id=f.upload_id AND state IN ('active','completing'))) ORDER BY f.id LIMIT $2").bind(storage).bind(limit).bind(node).bind(include_unowned).fetch_all(&self.pool).await?)
     }
     async fn claim_file(&self, id: Uuid) -> Result<bool> {
         Ok(sqlx::query("UPDATE multipart_files AS f SET state='deleting' WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM fragments WHERE file_id=f.id) AND (f.state<>'open' OR NOT EXISTS(SELECT 1 FROM uploads WHERE id=f.upload_id AND state IN ('active','completing')))").bind(id).execute(&self.pool).await?.rows_affected()>0)
@@ -398,6 +462,14 @@ impl MultipartStore for Backend {
         Ok(upload_part(upload, number)
             .fetch_optional(&self.pool)
             .await?)
+    }
+    async fn selected_streams(
+        &self,
+        upload: Uuid,
+        numbers: &[i32],
+    ) -> Result<Vec<crate::app::StoredStream>> {
+        Ok(sqlx::query_as("SELECT s.* FROM parts p JOIN streams s ON s.id=p.stream_id WHERE p.upload_id=$1 AND p.part_number=ANY($2) AND s.state='ready' ORDER BY p.part_number")
+            .bind(upload).bind(numbers).fetch_all(&self.pool).await?)
     }
     async fn tail(&self, stream: Id) -> Result<Option<Extent>> {
         Ok(upload_stream_tail(stream)
@@ -514,6 +586,25 @@ impl MultipartStore for Backend {
     }
     async fn expire(&self, upload: Uuid) -> Result<bool> {
         transactions::abort_multipart(&self.pool, &Permit::system(), upload, true).await
+    }
+    async fn transfer_access(
+        &self,
+        principal: &Principal,
+        user: Uuid,
+        id: Uuid,
+    ) -> Result<Option<crate::model::multipart::TransferAccess>> {
+        let mut tx = self.pool.begin().await?;
+        let admin = principal.lock_identity(&mut tx).await?;
+        let mut query = visible_uploads(
+            "SELECT u.bucket_id,b.name bucket_name,u.object_key,w.user_id,w.expected_size,w.part_size FROM uploads u JOIN buckets b ON b.id=u.bucket_id LEFT JOIN web_uploads w ON w.upload_id=u.id WHERE ",
+            admin,
+            user,
+            principal.token_id(),
+        );
+        query.push(" AND u.id=").push_bind(id);
+        let row = query.build_query_as().fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(row)
     }
     async fn transfers(
         &self,

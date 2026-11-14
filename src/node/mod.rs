@@ -1,7 +1,5 @@
 mod access;
 mod body;
-mod cache;
-mod checks;
 mod completion_waiters;
 pub(crate) mod delivery;
 mod files;
@@ -14,6 +12,7 @@ pub(crate) mod resources;
 mod session;
 mod settings;
 pub(crate) mod status;
+pub(crate) mod storage;
 pub(crate) mod work;
 pub(crate) mod writes;
 
@@ -108,6 +107,7 @@ pub(crate) struct State {
     pub(crate) maintenance: bool,
     pub(crate) draining: bool,
     pub(crate) work_pending: bool,
+    handoff_revision: u64,
     pub(crate) pending_uploads: Option<u64>,
     pub(crate) control_id: Option<Uuid>,
     pub(crate) last_error: Option<String>,
@@ -118,7 +118,7 @@ pub(crate) struct NodeContext {
     pub(crate) budget: OnceLock<Budget>,
     body: Mutex<Option<body::Limits>>,
     uploads: Mutex<Option<writes::Limits>>,
-    pub(crate) client: Client,
+    pub(crate) client: Arc<Client>,
     pub(crate) resources: Arc<resources::Resources>,
     pub(crate) observations: observations::Reports,
     pub(crate) access: Arc<crate::status::access::Access>,
@@ -128,6 +128,7 @@ pub(crate) struct NodeContext {
     pub(crate) statistics: crate::status::stats::Statistics,
     io: Arc<io::Io>,
     cache_epoch: Arc<std::sync::atomic::AtomicU64>,
+    handoff_checked: std::sync::atomic::AtomicU64,
     foreground: Mutex<std::sync::Weak<reads::Reads>>,
     pub(crate) serving: AtomicBool,
     boot: Uuid,
@@ -157,7 +158,11 @@ impl NodeContext {
             &config.instance.data_path,
             identity,
         )?;
-        let client = client.with_region(config.instance.region.clone()).with_node_url(config.instance.node_url.clone());
+        let client = Arc::new(
+            client
+                .with_region(config.instance.region.clone())
+                .with_node_url(config.instance.node_url.clone()),
+        );
         Ok(Arc::new(Self {
             config,
             budget: OnceLock::new(),
@@ -175,6 +180,7 @@ impl NodeContext {
             statistics: crate::status::stats::Statistics::default(),
             io: Arc::new(io::Io::default()),
             cache_epoch: Arc::default(),
+            handoff_checked: Default::default(),
             foreground: Mutex::default(),
             serving: AtomicBool::new(false),
             boot: Uuid::new_v4(),
@@ -188,6 +194,7 @@ impl NodeContext {
                 maintenance: false,
                 draining: false,
                 work_pending: false,
+                handoff_revision: 0,
                 pending_uploads: None,
                 control_id: None,
                 last_error: None,

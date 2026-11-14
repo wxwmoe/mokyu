@@ -31,8 +31,17 @@ pub(in super::super) async fn set_deployment_mode(
             .fetch_one(&mut *tx)
             .await?;
         ensure!(
-            valid_staging,
-            ModeConflict("cluster mode requires an enabled S3 uploads.staging_storage_id")
+            valid_staging
+                || queries::empty_storage_bootstrap()
+                    .fetch_one(&mut *tx)
+                    .await?,
+            ModeConflict("configured staging storage must be enabled or awaiting bootstrap")
+        );
+    }
+    if mode == "single" {
+        ensure!(
+            !queries::has_storage_clusters().fetch_one(&mut *tx).await?,
+            ModeConflict("storage clusters require a clustered deployment")
         );
     }
     if mode == "single" || current == "cluster" && mode == "single_control" {
@@ -91,22 +100,19 @@ pub(in super::super) async fn release_node(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| anyhow::anyhow!("node not found or already released"))?;
+    ensure!(
+        !queries::storage_cluster::member_node(id)
+            .fetch_one(&mut *tx)
+            .await?,
+        "remove storage membership before releasing its node identity"
+    );
+    let pending = queries::node_handoff::counts(&mut tx, id).await?;
+    ensure!(pending.empty(), pending);
     if backend.control_epoch.is_some() {
-        let (role, chunks, raw, parts, writes, reads) =
-            queries::retirement(id).fetch_one(&mut *tx).await?;
+        let (role, _) = queries::node_handoff::role(id).fetch_one(&mut *tx).await?;
         ensure!(
             role != "control",
             crate::model::runtime::ModeConflict("the embedded control cannot be released")
-        );
-        ensure!(
-            chunks + raw + parts + writes + reads == 0,
-            crate::model::node::NodeDrain {
-                chunks,
-                raw,
-                parts,
-                writes,
-                reads
-            }
         );
         queries::release_handoff().execute(&mut *tx).await?;
     }
@@ -178,6 +184,9 @@ pub(in super::super) async fn report_node(
         .await?
         .rows_affected()
         == 1;
+    if role == "control" && written {
+        super::super::node_handoff::observed(&mut tx, state.node_id, report).await?;
+    }
     tx.commit().await?;
     Ok(written)
 }

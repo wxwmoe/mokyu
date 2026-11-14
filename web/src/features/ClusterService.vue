@@ -3,11 +3,11 @@ import { computed, ref, watch } from 'vue'
 import { useQuery } from '@tanstack/vue-query'
 import { useRoute, useRouter } from 'vue-router'
 import { Network, HeartPulse, Settings2, ArrowUpRight, Copy, RefreshCw, Cloud } from 'lucide-vue-next'
-import { api, bytes, params } from '../api/client'
+import { api, bytes, params, write } from '../api/client'
 import type { components } from '../api/schema'
 import { useDeployment, nodeTone } from '../app/cluster'
 import { t, date } from '../app/i18n'
-import { copy } from '../app/feedback'
+import { copy, report } from '../app/feedback'
 import UiSelect from '../components/ui/UiSelect.vue'
 import UiListFooter from '../components/ui/UiListFooter.vue'
 import UiDialog from '../components/ui/UiDialog.vue'
@@ -17,8 +17,7 @@ import RuntimeCoverage from '../components/RuntimeCoverage.vue'
 import TrendChart from '../components/TrendChart.vue'
 import { requestHistory, type Runtime } from '../app/insights'
 
-const { status, overview } = useDeployment(10_000)
-const singleControl = computed(() => status.data.value?.deployment_mode === 'single_control')
+const { status, overview, singleControl, nodeRoles } = useDeployment(10_000)
 const route = useRoute(), router = useRouter(), after = ref(''), role = ref(''), contact = ref(''), work = ref(''), name = ref('')
 const configuration = computed(() => typeof route.query.configuration === 'string' ? route.query.configuration : '')
 const section = computed(() => typeof route.query.section === 'string' ? route.query.section : '')
@@ -31,9 +30,19 @@ const detail = useQuery({ queryKey: ['cluster-node-status', selected], enabled: 
 const runtime = useQuery({ queryKey: ['runtime-insights'], queryFn: ({ signal }) => api<Runtime>('/api/v1/usage/runtime', { signal }), refetchInterval: 15_000 })
 const history = useQuery({ queryKey: ['cluster-node-runtime', selected], enabled: computed(() => !!selected.value), queryFn: ({ signal }) => api<components['schemas']['NodeRuntime']>(`/api/v1/cluster/nodes/${encodeURIComponent(selected.value)}/runtime`, { signal }), refetchInterval: () => selected.value ? 30_000 : false })
 const nodeRequests = computed(() => (history.data.value?.history || []).map((p, i, all) => { const before = all[i - 1], seconds = before ? p.uptime_seconds - before.uptime_seconds : 0; return { at: p.received_at, epoch: p.boot_id, value: before?.boot_id === p.boot_id && seconds > 0 && seconds <= p.interval_seconds * 3 && Number(p.point.requests) >= Number(before.point.requests) ? (Number(p.point.requests) - Number(before.point.requests)) / seconds : null } }))
-type Snapshot = { work?: string; runtime?: { started_at: string; uptime_seconds: number; http: Record<string, { active: number; started: number; failed: number }> }; process_memory?: { rss_bytes: number | null }; db_pool_idle?: number; db_pool_size?: number; cache?: Record<string, number>; response_cache?: Record<string, unknown>; compression?: Record<string, unknown>; read_replica?: Record<string, unknown> | null; io?: { backend_queues: Record<string, { running: number; limit: number; queued: Record<string, number>; oldest_wait_seconds: number }> } }
+type Snapshot = { control_operations?: number; work?: string; runtime?: { started_at: string; uptime_seconds: number; http: Record<string, { active: number; started: number; failed: number }> }; process_memory?: { rss_bytes: number | null }; db_pool_idle?: number; db_pool_size?: number; cache?: Record<string, number>; response_cache?: Record<string, unknown>; compression?: Record<string, unknown>; read_replica?: Record<string, unknown> | null; io?: { backend_queues: Record<string, { running: number; limit: number; queued: Record<string, number>; oldest_wait_seconds: number }> } }
 const snapshot = computed(() => detail.data.value?.status as Snapshot | null)
 const connection = computed(() => detail.data.value?.connection)
+const handoff = computed(() => detail.data.value?.handoff), changing = ref(false)
+const responsibilities = computed(() => Object.entries(handoff.value?.storage || handoff.value?.pending || {}).filter(([, count]) => Number(count) > 0))
+async function changeHandoff(action: 'prepare' | 'cancel' | 'resume') {
+  const node = selected.value, current = handoff.value
+  if (!node || !current || changing.value) return
+  changing.value = true
+  try { await write(`/api/v1/cluster/nodes/${encodeURIComponent(node)}/handoff`, { action, revision: current.revision }) }
+  catch (error) { report(error) }
+  finally { if (selected.value === node) await detail.refetch(); changing.value = false }
+}
 const connectionPhase = computed(() => ['connecting', 'ready', 'recovering', 'draining', 'fenced', 'stopped'].includes(connection.value?.phase || '') ? t('nodePhase_' + connection.value!.phase) : t('nodeState_unknown'))
 const milliseconds = (value: number | null | undefined) => value == null ? '—' : `${value} ms`
 const counts = computed(() => overview.data.value?.nodes || [])
@@ -41,8 +50,11 @@ const total = computed(() => counts.value.filter(row => row.contact !== 'release
 const online = computed(() => counts.value.filter(row => row.contact === 'online').reduce((sum, row) => sum + Number(row.count), 0))
 const pending = computed(() => counts.value.filter(row => row.contact !== 'released' && row.configuration === 'restart_required').reduce((sum, row) => sum + Number(row.count), 0))
 const unknown = computed(() => counts.value.filter(row => row.contact !== 'released' && row.configuration === 'unknown').reduce((sum, row) => sum + Number(row.count), 0))
-const roles = computed(() => ['control', 'data', 'worker', 'node'].map(role => ({ role, count: counts.value.filter(row => row.role === role && row.contact !== 'released').reduce((sum, row) => sum + Number(row.count), 0) })))
-const roleOptions = computed(() => [{ value: '', label: t('clusterAllRoles') }, ...roles.value.map(row => ({ value: row.role, label: t('nodeRole_' + row.role) }))])
+const roles = computed(() => ['control', 'data', 'worker', 'storage'].map(role => ({
+  role,
+  count: counts.value.filter(row => row.contact !== 'released' && nodeRoles(row.role).includes(role)).reduce((sum, row) => sum + Number(row.count), 0),
+})))
+const roleOptions = computed(() => [{ value: '', label: t('clusterAllRoles') }, ...['control', 'data', 'worker', 'node', 'storage'].map(value => ({ value, label: t('nodeRole_' + value) }))])
 const contactOptions = computed(() => [{ value: '', label: t('clusterAllContacts') }, ...['online', 'unresponsive', 'not_reported', 'released'].map(value => ({ value, label: t('nodeState_' + value) }))])
 const workOptions = computed(() => [{ value: '', label: t('clusterAllWork') }, ...['normal', 'starting', 'maintenance', 'restricted', 'recovery', 'unknown'].map(value => ({ value, label: t('nodeState_' + value) }))])
 const available = computed(() => counts.value.filter(row => row.contact === 'online' && row.work === 'normal').reduce((sum, row) => sum + Number(row.count), 0))
@@ -61,7 +73,7 @@ function refresh() { void overview.refetch(); void nodes.refetch(); void runtime
   </section>
   <div class="service-metrics cluster-summary">
     <section class="surface service-metric sky"><Network :size="25" /><span>{{ t('clusterNodesOnline') }}</span><strong>{{ online }} / {{ total }}</strong><small>{{ t('clusterAvailable', { count: available }) }}</small><small>{{ t('clusterContactHint') }}</small></section>
-    <section class="surface service-metric lilac"><HeartPulse :size="25" /><span>{{ t('clusterRoles') }}</span><div class="cluster-role-counts"><span v-for="item in roles" :key="item.role">{{ t('nodeRole_' + item.role) }} <strong>{{ item.count }}</strong></span></div><small>{{ t(singleControl ? 'ownerPendingHint' : 'clusterWorkersHint') }}</small></section>
+    <section class="surface service-metric lilac"><HeartPulse :size="25" /><span>{{ t('clusterRoles') }}</span><div class="cluster-role-counts"><span v-for="{ role, count } in roles" :key="role">{{ t(role === 'storage' ? 'clusterRoleStorage' : 'nodeRole_' + role) }} <strong>{{ overview.data.value ? count : '—' }}</strong></span></div><small>{{ t('clusterRolesHint') }}</small></section>
     <section class="surface service-metric mint"><Settings2 :size="25" /><span>{{ t('clusterConfiguration') }}</span><strong>{{ !overview.data.value || !total ? t('nodeState_unknown') : pending ? t('clusterPending', { count: pending }) : unknown ? t('clusterUnknown', { count: unknown }) : t('clusterValuesApplied') }}</strong><RouterLink class="text-button" to="/runtime-config">{{ t('clusterDeploymentSettings') }}<ArrowUpRight :size="15" /></RouterLink></section>
   </div>
   <section class="surface cluster-board">
@@ -72,11 +84,31 @@ function refresh() { void overview.refetch(); void nodes.refetch(); void runtime
       <button v-for="node in nodes.data.value?.items" :key="node.id" class="node-row" @click="router.push({ query: { ...route.query, node: node.id } })"><span class="node-identity"><strong>{{ node.name }}</strong><small>{{ t('nodeRole_' + node.role) }}</small></span><span><small class="node-mobile-label">{{ t('clusterContact') }}</small><span class="badge node-state" :data-tone="nodeTone(node.contact)">{{ t('nodeState_' + node.contact) }}</span></span><span><small class="node-mobile-label">{{ t('clusterWork') }}</small><span class="badge node-state" :data-tone="nodeTone(node.work)">{{ t('nodeState_' + node.work) }}</span></span><span><small class="node-mobile-label">{{ t('clusterConfiguration') }}</small><span class="badge node-state" :data-tone="nodeTone(node.configuration)">{{ t('nodeState_' + node.configuration) }}</span></span><span class="node-time"><small class="node-mobile-label">{{ t('clusterLastReport') }}</small>{{ node.sampled_at ? date(node.sampled_at) : t('nodeState_not_reported') }}<small v-if="!node.report_fresh">{{ t('clusterReportStale') }}</small></span></button>
     </div><EmptyState v-if="nodes.data.value && !nodes.data.value.items.length" compact :title="t('clusterNoNodes')" :description="t('clusterNoNodesHint')" /><UiListFooter :first="!!after" :next="!!nodes.data.value?.next_cursor" @first="after = ''" @next="after = nodes.data.value?.next_cursor || ''" />
   </section>
-  <section class="surface cluster-runtime"><div class="section-heading"><h2>{{ t('requestsOverTime') }}</h2><span class="field-help">{{ t('clusterSampleWindow') }}</span></div><ErrorNotice v-if="runtime.error.value" :error="runtime.error.value" /><TrendChart :points="requestHistory(runtime.data.value)" :label="t('requestsPerSecond')" unit="rate" /></section>
-  <RuntimeCoverage :runtime="runtime.data.value?.cluster" />
+  <section class="surface cluster-runtime">
+    <div class="section-heading"><h2>{{ t('requestsOverTime') }}</h2><span class="field-help">{{ t('clusterSampleWindow') }}</span></div>
+    <ErrorNotice v-if="runtime.error.value" :error="runtime.error.value" />
+    <TrendChart :points="requestHistory(runtime.data.value)" :label="t('requestsPerSecond')" unit="rate" />
+    <RuntimeCoverage :runtime="runtime.data.value?.cluster" />
+  </section>
   <UiDialog v-model:open="open" drawer :title="detail.data.value?.node.name || t('clusterNode')" :description="t('clusterNodeDetailHint')">
-    <ErrorNotice v-if="detail.error.value" :error="detail.error.value" /><template v-if="detail.data.value"><div class="node-detail-status"><span class="badge">{{ t('nodeRole_' + detail.data.value.node.role) }}</span><span v-for="(state, index) in [detail.data.value.node.contact, detail.data.value.node.work, detail.data.value.node.configuration]" :key="index" class="badge node-state" :data-tone="nodeTone(state)">{{ t('nodeState_' + state) }}</span></div><p v-if="!detail.data.value.node.report_fresh" class="info-callout">{{ t('clusterReportStaleHint') }}</p>
+    <ErrorNotice v-if="detail.error.value" :error="detail.error.value" /><template v-if="detail.data.value"><div class="node-detail-status"><span v-for="role in nodeRoles(detail.data.value.node.role)" :key="role" class="badge">{{ t('nodeRole_' + role) }}</span><span v-for="(state, index) in [detail.data.value.node.contact, detail.data.value.node.work, detail.data.value.node.configuration]" :key="index" class="badge node-state" :data-tone="nodeTone(state)">{{ t('nodeState_' + state) }}</span></div><p v-if="!detail.data.value.node.report_fresh" class="info-callout">{{ t('clusterReportStaleHint') }}</p>
       <dl class="facts"><dt>{{ t('clusterNodeId') }}</dt><dd class="technical-key">{{ detail.data.value.node.id }}</dd><dt>{{ t('startedAt') }}</dt><dd>{{ detail.data.value.started_at ? date(detail.data.value.started_at) : '—' }}</dd><dt>{{ t('clusterLastReport') }}</dt><dd>{{ detail.data.value.node.sampled_at ? date(detail.data.value.node.sampled_at) : '—' }}</dd><dt>{{ t('clusterReceivedAt') }}</dt><dd>{{ detail.data.value.node.received_at ? date(detail.data.value.node.received_at) : '—' }}</dd><dt>{{ t('processMemory') }}</dt><dd>{{ snapshot?.process_memory?.rss_bytes == null ? '—' : bytes(snapshot.process_memory.rss_bytes) }}</dd><dt>{{ t('databasePool') }}</dt><dd>{{ snapshot?.db_pool_idle ?? '—' }} / {{ snapshot?.db_pool_size ?? '—' }}</dd></dl>
+      <section v-if="handoff" class="node-detail-section node-handoff">
+        <h3>{{ t('nodeHandoff') }} <span class="badge node-state" role="status" :data-tone="nodeTone(handoff.state)">{{ t('handoff_' + handoff.state) }}</span></h3>
+        <p class="field-help">{{ t('handoffHint_' + handoff.state) }}</p>
+        <p v-if="detail.data.value.node.role === 'control' && !singleControl" class="field-help">{{ t('handoffPeerControl') }}</p>
+        <dl v-if="handoff.state === 'preparing' && snapshot?.control_operations != null" class="facts"><dt>{{ t('handoffControlOperations') }}</dt><dd>{{ snapshot.control_operations }}</dd></dl>
+        <p v-if="handoff.damaged_tails" class="error">{{ t('handoffDamaged', { count: handoff.damaged_tails }) }}</p>
+        <p v-if="handoff.state === 'preparing' && handoff.pending_bytes" class="field-help">{{ t('handoffBytes', { size: bytes(handoff.pending_bytes) }) }}</p>
+        <RouterLink v-if="handoff.storage" to="/storage-clusters">{{ t('scMaintenance') }}</RouterLink>
+        <dl v-if="responsibilities.length" class="facts"><template v-for="[key, count] in responsibilities" :key="key"><dt>{{ t('handoffCount_' + key) }}</dt><dd>{{ count }}</dd></template></dl>
+        <p v-if="handoff.state !== 'serving' && overview.data.value" class="field-help">{{ t('handoffAvailable', { data: overview.data.value.ready_data, workers: overview.data.value.ready_workers }) }}</p>
+        <p v-if="singleControl && handoff.state !== 'serving' && overview.data.value?.remote_work && !overview.data.value.ready_workers" class="field-help">{{ t('singleControlWaiting') }}</p>
+        <button v-if="handoff.state === 'serving'" :disabled="changing" @click="changeHandoff('prepare')">{{ t('handoffPrepare') }}</button>
+        <button v-else-if="handoff.state === 'preparing'" :disabled="changing" @click="changeHandoff('cancel')">{{ t('handoffCancel') }}</button>
+        <button v-else-if="handoff.state === 'offline_ready'" :disabled="changing" @click="changeHandoff('resume')">{{ t('handoffResume') }}</button>
+      </section>
+      <p v-if="singleControl && detail.data.value.node.role === 'control'" class="field-help">{{ t('handoffSoleControl') }}</p>
       <section v-if="connection" class="node-detail-section node-connection"><h3>{{ t('nodeConnection') }}</h3>
         <dl class="facts">
           <dt>{{ t('nodeConnectionState') }}</dt><dd><span class="badge node-state" :data-tone="nodeTone(connection.phase)">{{ connectionPhase }}</span></dd>

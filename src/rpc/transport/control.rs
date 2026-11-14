@@ -69,7 +69,7 @@ pub(crate) async fn call<I: Message, O: Message + Default>(
 }
 
 pub(crate) async fn input<T: Message + Default>(
-    stream: &mut Stream,
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
     limit: usize,
 ) -> Result<T, Status> {
     let input = message::receive::<_, T>(stream, limit)
@@ -109,6 +109,15 @@ pub(crate) async fn serve(app: Arc<App>) -> Result<()> {
     app.node_transport
         .set(pool.clone())
         .map_err(|_| anyhow::anyhow!("node transport already active"))?;
+    app.storage
+        .native_control
+        .peers
+        .set(super::peers::Local {
+            file: (*local).clone(),
+            pool: pool.clone(),
+            nodes: app.node_sessions.clone(),
+        })
+        .map_err(|_| anyhow::anyhow!("local node routes already active"))?;
     let mut maintenance = tokio::time::interval(Duration::from_secs(2));
     let loopback = super::rotation::loopback(&app.config.instance, &local)?;
     let monitor = super::rotation::monitor(

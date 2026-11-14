@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261112120000.
+-- Generated from the complete postgres migration chain through 20261114060500.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -245,6 +245,12 @@ BEGIN
 END
 $$;
 
+CREATE FUNCTION public.lock_storage_discard_dependency(op uuid) RETURNS void
+    LANGUAGE sql STRICT
+    AS $$
+    SELECT pg_advisory_xact_lock(hashtextextended('mokyu:discard:' || op::text,0))
+$$;
+
 CREATE FUNCTION public.mokyu_capture_change(bucket uuid, object_name text, version uuid) RETURNS void
     LANGUAGE plpgsql
     AS $$
@@ -458,6 +464,25 @@ BEGIN
     END IF;
     RETURN NULL;
 END
+$$;
+
+CREATE FUNCTION public.notify_multipart_tail() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_notify('mokyu_tasks','work:'||NEW.node_id::text);
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION public.notify_node_handoff() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    PERFORM pg_notify('mokyu_tasks','node-state');
+    PERFORM pg_notify('mokyu_tasks','work:'||NEW.node_id::text);
+    RETURN NEW;
+END;
 $$;
 
 CREATE FUNCTION public.prevent_bucket_store_change() RETURNS trigger
@@ -782,6 +807,83 @@ BEGIN
         'sha256');
     RETURN NEW;
 END
+$$;
+
+CREATE FUNCTION public.refresh_storage_discard_dependencies() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    slot_id uuid;
+    seq bigint;
+    shard_no integer;
+    op uuid;
+BEGIN
+    IF TG_OP='DELETE' THEN
+        slot_id := OLD.backup_id;
+        seq := OLD.sequence;
+        shard_no := OLD.shard;
+    ELSE
+        slot_id := NEW.backup_id;
+        seq := NEW.sequence;
+        shard_no := NEW.shard;
+    END IF;
+    SELECT operation INTO STRICT op FROM storage_backups WHERE id=slot_id;
+    PERFORM lock_storage_discard_dependency(op);
+    WITH dependencies AS MATERIALIZED (
+        SELECT d.media_id,d.fragment_id,storage_discard_dependency(d.media_id,d.receipt) AS witness
+        FROM storage_backup_discards d
+        WHERE NOT d.removed AND d.media_id<>(d.receipt #>> '{header,media}')::uuid
+            AND (d.receipt #>> '{header,operation}')::uuid=op
+            AND (d.receipt #>> '{header,sequence}')::bigint=seq
+            AND (d.receipt #>> '{header,shard}')::integer=shard_no
+    )
+    UPDATE storage_backup_discards d SET witness_media=c.witness FROM dependencies c
+    WHERE d.media_id=c.media_id AND d.fragment_id=c.fragment_id AND NOT d.removed
+        AND d.witness_media IS DISTINCT FROM c.witness;
+    RETURN NULL;
+END;
+$$;
+
+CREATE FUNCTION public.set_storage_discard_dependency() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    IF TG_OP='UPDATE' AND NEW.removed THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.media_id=(NEW.receipt #>> '{header,media}')::uuid THEN
+        NEW.witness_media := NEW.media_id;
+    ELSE
+        PERFORM lock_storage_discard_dependency((NEW.receipt #>> '{header,operation}')::uuid);
+        NEW.witness_media := storage_discard_dependency(NEW.media_id,NEW.receipt);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION public.storage_discard_dependency(target uuid, saved jsonb) RETURNS uuid
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT CASE WHEN target=(saved #>> '{header,media}')::uuid THEN target
+        ELSE coalesce((SELECT w.media_id FROM storage_discard_witness(target,saved) w),target) END
+$$;
+
+CREATE FUNCTION public.storage_discard_witness(target uuid, saved jsonb) RETURNS TABLE(backup_id uuid, media_id uuid, receipt jsonb, verified_at bigint)
+    LANGUAGE sql STABLE
+    AS $$
+    SELECT f.backup_id, f.media_id, f.receipt, f.verified_at
+    FROM storage_backups b
+    JOIN storage_backup_files f ON f.backup_id=b.id
+        AND f.sequence=(saved #>> '{header,sequence}')::bigint
+        AND f.shard=(saved #>> '{header,shard}')::integer
+    WHERE b.operation=(saved #>> '{header,operation}')::uuid AND EXISTS (
+        SELECT 1 FROM storage_backup_moves m JOIN storage_member_moves j ON j.id=m.job_id
+        WHERE m.backup_id=f.backup_id AND m.sequence=f.sequence AND m.shard=f.shard
+            AND j.cluster_id=(saved #>> '{header,cluster}')::uuid AND m.removed AND m.receipt=saved
+            AND ((m.copied AND j.source_media=target)
+                OR (NOT m.copied AND j.target_media=target AND f.verified_at IS NOT NULL))
+    )
+    ORDER BY (f.media_id=target) DESC, f.backup_id LIMIT 1
 $$;
 
 CREATE FUNCTION public.validate_pack_member_binding() RETURNS trigger
@@ -1465,6 +1567,8 @@ CREATE TABLE public.journal_snapshots (
     attempts bigint DEFAULT 0 NOT NULL,
     retry_after timestamp with time zone,
     error_detail text,
+    checkpoint_body bytea,
+    checkpoint_size bigint DEFAULT 0 NOT NULL,
     CONSTRAINT journal_snapshots_kind_check CHECK ((kind = ANY (ARRAY['append'::text, 'compact'::text, 'new'::text]))),
     CONSTRAINT journal_snapshots_state_check CHECK ((state = ANY (ARRAY['queued'::text, 'building'::text, 'prepared'::text, 'current'::text, 'retained'::text, 'failed'::text, 'gone'::text])))
 );
@@ -1615,6 +1719,14 @@ CREATE TABLE public.mokyu_meta (
     CONSTRAINT mokyu_meta_singleton_check CHECK (singleton)
 );
 
+CREATE TABLE public.multipart_carriers (
+    location_id uuid NOT NULL,
+    upload_id uuid,
+    stream_id uuid,
+    storage_id uuid NOT NULL,
+    created_at bigint NOT NULL
+);
+
 CREATE TABLE public.multipart_files (
     id uuid DEFAULT uuidv7() NOT NULL,
     upload_id uuid,
@@ -1624,6 +1736,18 @@ CREATE TABLE public.multipart_files (
     state text DEFAULT 'open'::text NOT NULL,
     node_id uuid,
     CONSTRAINT multipart_files_state_check CHECK ((state = ANY (ARRAY['open'::text, 'sealed'::text, 'deleting'::text])))
+);
+
+CREATE TABLE public.multipart_tails (
+    fragment_id uuid NOT NULL,
+    upload_id uuid NOT NULL,
+    node_id uuid NOT NULL,
+    created_at bigint NOT NULL,
+    object_key text NOT NULL,
+    requested boolean DEFAULT false NOT NULL,
+    token uuid,
+    retry_at bigint DEFAULT 0 NOT NULL,
+    source_error text
 );
 
 CREATE TABLE public.node_access (
@@ -1664,6 +1788,15 @@ CREATE TABLE public.node_completions (
     manifest_hash text NOT NULL,
     conditions jsonb NOT NULL,
     summary jsonb NOT NULL
+);
+
+CREATE TABLE public.node_handoffs (
+    node_id uuid NOT NULL,
+    operation uuid NOT NULL,
+    revision bigint NOT NULL,
+    state text NOT NULL,
+    CONSTRAINT node_handoffs_revision_check CHECK ((revision > 0)),
+    CONSTRAINT node_handoffs_state_check CHECK ((state = ANY (ARRAY['serving'::text, 'preparing'::text, 'offline_ready'::text, 'resuming'::text])))
 );
 
 CREATE TABLE public.node_key_rotations (
@@ -1962,7 +2095,7 @@ CREATE TABLE public.nodes (
     endpoint_generation bigint,
     CONSTRAINT nodes_credential_generation_check CHECK ((credential_generation > 0)),
     CONSTRAINT nodes_name_check CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 128))),
-    CONSTRAINT nodes_role_check CHECK ((role = ANY (ARRAY['control'::text, 'worker'::text, 'data'::text, 'node'::text])))
+    CONSTRAINT nodes_role_check CHECK ((role = ANY (ARRAY['control'::text, 'data'::text, 'worker'::text, 'node'::text, 'storage'::text])))
 );
 
 CREATE TABLE public.nonce_counters (
@@ -1985,7 +2118,7 @@ CREATE TABLE public.notification_consumers (
     generation uuid NOT NULL,
     role text NOT NULL,
     expires_at timestamp with time zone NOT NULL,
-    CONSTRAINT notification_consumers_role_check CHECK ((role = ANY (ARRAY['control'::text, 'data'::text, 'worker'::text, 'node'::text])))
+    CONSTRAINT notification_consumers_role_check CHECK ((role = ANY (ARRAY['control'::text, 'data'::text, 'worker'::text, 'node'::text, 'storage'::text])))
 );
 
 CREATE TABLE public.notification_targets (
@@ -2327,7 +2460,7 @@ CREATE TABLE public.raw_sources (
     CONSTRAINT raw_sources_content_hash_check CHECK (((content_hash IS NULL) OR (octet_length(content_hash) = 32))),
     CONSTRAINT raw_sources_digest_check CHECK (((digest IS NULL) OR (octet_length(digest) = 16))),
     CONSTRAINT raw_sources_durability_check CHECK ((durability = ANY (ARRAY['durable'::text, 'buffered'::text, 'volatile'::text]))),
-    CONSTRAINT raw_sources_medium_check CHECK ((medium = ANY (ARRAY['local'::text, 'memory'::text, 'shared_s3'::text]))),
+    CONSTRAINT raw_sources_medium_check CHECK ((medium = ANY (ARRAY['local'::text, 'memory'::text, 'shared'::text]))),
     CONSTRAINT raw_sources_page_count_check CHECK ((page_count >= 0)),
     CONSTRAINT raw_sources_profile_revision_check CHECK ((profile_revision > 0)),
     CONSTRAINT raw_sources_revision_check CHECK ((revision > 0)),
@@ -2510,10 +2643,224 @@ CREATE TABLE public.staging_objects (
     CONSTRAINT staging_objects_bytes_check CHECK ((bytes > 0))
 );
 
+CREATE TABLE public.storage_backup_discards (
+    media_id uuid NOT NULL,
+    fragment_id uuid NOT NULL,
+    receipt jsonb NOT NULL,
+    ready_at bigint NOT NULL,
+    token uuid,
+    removed boolean DEFAULT false NOT NULL,
+    witness_media uuid NOT NULL
+);
+
+CREATE TABLE public.storage_backup_files (
+    backup_id uuid NOT NULL,
+    sequence bigint NOT NULL,
+    shard smallint NOT NULL,
+    media_id uuid NOT NULL,
+    receipt jsonb NOT NULL,
+    verified_at bigint
+);
+
+CREATE TABLE public.storage_backup_moves (
+    job_id uuid NOT NULL,
+    backup_id uuid NOT NULL,
+    sequence integer NOT NULL,
+    shard integer NOT NULL,
+    receipt jsonb NOT NULL,
+    copied boolean DEFAULT false NOT NULL,
+    removed boolean DEFAULT false NOT NULL
+);
+
+CREATE TABLE public.storage_backup_scans (
+    cluster_id uuid NOT NULL,
+    after_id uuid NOT NULL,
+    verify_since bigint DEFAULT 0 NOT NULL,
+    through_id uuid DEFAULT '00000000-0000-0000-0000-000000000000'::uuid NOT NULL,
+    last_served bigint DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE public.storage_backups (
+    id uuid NOT NULL,
+    operation uuid NOT NULL,
+    ordinal smallint NOT NULL,
+    verify_since bigint DEFAULT 0 NOT NULL,
+    storage_group character varying(128),
+    created_at bigint NOT NULL,
+    verified_at bigint,
+    CONSTRAINT storage_backup_bounds CHECK (((ordinal >= 0) AND (ordinal < 256)))
+);
+
+CREATE TABLE public.storage_cluster_history (
+    cluster_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    manifest jsonb NOT NULL,
+    digest text NOT NULL,
+    CONSTRAINT storage_cluster_history_digest_check CHECK ((length(digest) = 64)),
+    CONSTRAINT storage_cluster_history_revision_check CHECK ((revision > 0))
+);
+
+CREATE TABLE public.storage_cluster_lock (
+    id integer NOT NULL,
+    CONSTRAINT storage_cluster_lock_id_check CHECK ((id = 1))
+);
+
+CREATE TABLE public.storage_cluster_runs (
+    id uuid NOT NULL,
+    cluster_id uuid NOT NULL,
+    media_id uuid,
+    revision bigint NOT NULL,
+    layout jsonb NOT NULL,
+    kind text NOT NULL,
+    state text NOT NULL,
+    cursor_id uuid NOT NULL,
+    ceiling uuid NOT NULL,
+    check_token uuid,
+    lease_until bigint DEFAULT 0 NOT NULL,
+    checked bigint DEFAULT 0 NOT NULL,
+    byte_count bigint DEFAULT 0 NOT NULL,
+    bytes_per_second bigint NOT NULL,
+    last_error text,
+    backup_group text,
+    CONSTRAINT storage_run_kind CHECK ((kind = ANY (ARRAY['rebuild'::text, 'scrub'::text, 'sync'::text]))),
+    CONSTRAINT storage_run_state CHECK ((state = ANY (ARRAY['objects'::text, 'snapshots'::text, 'completed'::text, 'cancelled'::text])))
+);
+
+CREATE TABLE public.storage_clusters (
+    id uuid NOT NULL,
+    name text NOT NULL,
+    revision bigint NOT NULL,
+    policy jsonb NOT NULL,
+    manifest jsonb NOT NULL,
+    allocation_group uuid,
+    CONSTRAINT storage_clusters_name_check CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 128))),
+    CONSTRAINT storage_clusters_revision_check CHECK ((revision > 0))
+);
+
+CREATE TABLE public.storage_devices (
+    media_id uuid NOT NULL,
+    node_id uuid NOT NULL,
+    cluster_id uuid,
+    observed_at bigint NOT NULL,
+    announcement jsonb NOT NULL
+);
+
+CREATE TABLE public.storage_fragments (
+    id uuid NOT NULL,
+    operation uuid NOT NULL,
+    media_id uuid NOT NULL,
+    sequence bigint NOT NULL,
+    copy_index integer NOT NULL,
+    shard_index integer NOT NULL,
+    header bytea NOT NULL,
+    file_bytes bigint NOT NULL,
+    required boolean NOT NULL,
+    root bytea,
+    commitment bytea,
+    deleted boolean DEFAULT false NOT NULL,
+    CONSTRAINT storage_fragment_copy CHECK (((copy_index >= 0) AND (copy_index <= 255))),
+    CONSTRAINT storage_fragment_header CHECK ((octet_length(header) = 320)),
+    CONSTRAINT storage_fragment_receipt CHECK ((((root IS NULL) AND (commitment IS NULL)) OR ((root IS NOT NULL) AND (commitment IS NOT NULL) AND (octet_length(root) = 32) AND (octet_length(commitment) = 32)))),
+    CONSTRAINT storage_fragment_sequence CHECK (((sequence >= 0) AND (sequence <= '4294967295'::bigint))),
+    CONSTRAINT storage_fragment_shard CHECK (((shard_index >= 0) AND (shard_index <= 255))),
+    CONSTRAINT storage_fragment_size CHECK ((file_bytes >= 432))
+);
+
+CREATE TABLE public.storage_journal_publications (
+    id uuid NOT NULL,
+    namespace_id uuid NOT NULL,
+    cluster_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    manifest_revision bigint NOT NULL,
+    proof jsonb NOT NULL,
+    settled boolean DEFAULT false NOT NULL,
+    CONSTRAINT storage_journal_publications_manifest_revision_check CHECK ((manifest_revision > 0)),
+    CONSTRAINT storage_journal_publications_revision_check CHECK ((revision > 0))
+);
+
+CREATE TABLE public.storage_journal_receipts (
+    namespace_id uuid NOT NULL,
+    media_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    CONSTRAINT storage_journal_receipts_revision_check CHECK ((revision >= 0))
+);
+
+CREATE TABLE public.storage_journal_sources (
+    operation uuid NOT NULL,
+    namespace_id uuid NOT NULL,
+    path text NOT NULL,
+    revision bigint DEFAULT 1 NOT NULL,
+    allocated_revision bigint DEFAULT 0 NOT NULL,
+    cursor_id uuid NOT NULL,
+    file_id uuid,
+    published_revision bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT storage_journal_sources_allocated_revision_check CHECK ((allocated_revision >= 0)),
+    CONSTRAINT storage_journal_sources_published_revision_check CHECK ((published_revision >= 0)),
+    CONSTRAINT storage_journal_sources_revision_check CHECK ((revision > 0))
+);
+
 CREATE TABLE public.storage_maintenance (
     storage_id uuid NOT NULL,
     policy text NOT NULL,
     last_scheduled_at timestamp with time zone NOT NULL
+);
+
+CREATE TABLE public.storage_member_moves (
+    id uuid NOT NULL,
+    cluster_id uuid NOT NULL,
+    group_id uuid NOT NULL,
+    source_media uuid NOT NULL,
+    target_media uuid NOT NULL,
+    state text NOT NULL,
+    created_at bigint NOT NULL,
+    checked_at bigint DEFAULT 0 NOT NULL,
+    bytes_per_second bigint NOT NULL,
+    handoff_operation uuid,
+    interrupted boolean DEFAULT false NOT NULL,
+    copy_token uuid,
+    io_only_until bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT storage_move_members CHECK (((source_media <> target_media) AND (bytes_per_second > 0))),
+    CONSTRAINT storage_move_state CHECK ((state = ANY (ARRAY['moving'::text, 'paused'::text, 'reverting'::text, 'cleaning'::text, 'undo_cleanup'::text, 'completed'::text, 'cancelled'::text])))
+);
+
+CREATE TABLE public.storage_object_writes (
+    operation uuid NOT NULL,
+    owner uuid NOT NULL,
+    condition jsonb NOT NULL,
+    previous uuid
+);
+
+CREATE TABLE public.storage_objects (
+    namespace_id uuid NOT NULL,
+    payload_id uuid NOT NULL,
+    path_hash bytea NOT NULL,
+    path text NOT NULL,
+    revision bigint DEFAULT 0 NOT NULL,
+    head uuid,
+    pending uuid,
+    modified bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT storage_object_path_size CHECK ((octet_length(path) <= 1024)),
+    CONSTRAINT storage_objects_path_hash_check CHECK ((octet_length(path_hash) = 32)),
+    CONSTRAINT storage_objects_revision_check CHECK ((revision >= 0))
+);
+
+CREATE TABLE public.storage_payloads (
+    operation uuid NOT NULL,
+    namespace_id uuid NOT NULL,
+    payload_id uuid NOT NULL,
+    revision bigint NOT NULL,
+    cluster_id uuid NOT NULL,
+    intent jsonb NOT NULL,
+    state text DEFAULT 'prepared'::text NOT NULL,
+    write_until bigint DEFAULT 0 NOT NULL,
+    protected_until bigint DEFAULT 0 NOT NULL,
+    collect_after bigint DEFAULT 0 NOT NULL,
+    collect_cursor uuid,
+    collect_token uuid,
+    CONSTRAINT storage_payload_protection CHECK ((protected_until >= 0)),
+    CONSTRAINT storage_payload_revision CHECK ((revision > 0)),
+    CONSTRAINT storage_payload_state CHECK ((state = ANY (ARRAY['prepared'::text, 'published'::text, 'retired'::text]))),
+    CONSTRAINT storage_payloads_collect_after_check CHECK ((collect_after >= 0))
 );
 
 CREATE TABLE public.storage_permits (
@@ -2639,6 +2986,107 @@ CREATE TABLE public.storage_rate_state (
     CONSTRAINT storage_rate_state_tokens_check CHECK ((tokens >= (0)::numeric))
 );
 
+CREATE TABLE public.storage_recovery_catalogs (
+    id uuid NOT NULL,
+    namespace_id uuid NOT NULL,
+    anchor jsonb NOT NULL,
+    publication jsonb,
+    indexed_revision bigint DEFAULT 0 NOT NULL
+);
+
+CREATE TABLE public.storage_recovery_cursors (
+    catalog uuid NOT NULL,
+    media uuid NOT NULL,
+    scope text NOT NULL,
+    revision bigint NOT NULL,
+    cursor_value jsonb NOT NULL,
+    batch_hash bytea NOT NULL,
+    CONSTRAINT storage_recovery_cursor_hash CHECK ((octet_length(batch_hash) = 32)),
+    CONSTRAINT storage_recovery_cursor_revision CHECK ((revision > 0))
+);
+
+CREATE TABLE public.storage_recovery_entries (
+    catalog uuid NOT NULL,
+    category smallint NOT NULL,
+    owner_id uuid NOT NULL,
+    id uuid NOT NULL,
+    "position" bigint NOT NULL,
+    content_hash bytea NOT NULL,
+    encoded_bytes integer NOT NULL,
+    content jsonb NOT NULL,
+    CONSTRAINT storage_recovery_entry_category CHECK (((category >= 0) AND (category <= 6))),
+    CONSTRAINT storage_recovery_entry_hash CHECK ((octet_length(content_hash) = 32)),
+    CONSTRAINT storage_recovery_entry_position CHECK (("position" >= 0)),
+    CONSTRAINT storage_recovery_entry_size CHECK (((encoded_bytes >= 1) AND (encoded_bytes <= 8388608)))
+);
+
+CREATE TABLE public.storage_recovery_files (
+    catalog uuid NOT NULL,
+    operation uuid NOT NULL,
+    path_hash bytea NOT NULL,
+    path text NOT NULL,
+    publication_revision bigint NOT NULL,
+    through_sequence bigint NOT NULL,
+    retired boolean DEFAULT false NOT NULL,
+    part jsonb NOT NULL,
+    decoded jsonb,
+    CONSTRAINT storage_recovery_file_hash CHECK ((octet_length(path_hash) = 32)),
+    CONSTRAINT storage_recovery_file_revision CHECK ((publication_revision > 0)),
+    CONSTRAINT storage_recovery_file_sequence CHECK ((through_sequence >= 0))
+);
+
+CREATE TABLE public.storage_recovery_objects (
+    catalog uuid NOT NULL,
+    path_hash bytea NOT NULL,
+    path text NOT NULL,
+    revision bigint NOT NULL,
+    published boolean NOT NULL,
+    intent jsonb NOT NULL
+);
+
+CREATE TABLE public.storage_recovery_shards (
+    catalog uuid NOT NULL,
+    operation uuid NOT NULL,
+    sequence bigint NOT NULL,
+    copy_index smallint NOT NULL,
+    shard_index smallint NOT NULL,
+    receipt jsonb NOT NULL
+);
+
+CREATE TABLE public.storage_repairs (
+    id uuid NOT NULL,
+    operation uuid NOT NULL,
+    sequence bigint NOT NULL,
+    original_receipt jsonb NOT NULL,
+    candidate_id uuid,
+    candidate jsonb,
+    state character varying(16) DEFAULT 'queued'::character varying NOT NULL,
+    original_removed boolean DEFAULT false NOT NULL,
+    candidate_removed boolean DEFAULT false NOT NULL,
+    protected_until bigint DEFAULT 0 NOT NULL,
+    collecting boolean DEFAULT false NOT NULL,
+    CONSTRAINT storage_repair_state CHECK (((state)::text = ANY (ARRAY['queued'::text, 'healthy'::text, 'writing'::text, 'installed'::text]))),
+    CONSTRAINT storage_repairs_protected_until_check CHECK ((protected_until >= 0))
+);
+
+CREATE TABLE public.storage_reservations (
+    operation uuid NOT NULL,
+    media_id uuid NOT NULL,
+    cluster_id uuid NOT NULL,
+    bytes bigint NOT NULL,
+    accounting_boot uuid,
+    accounting_revision bigint DEFAULT 0 NOT NULL,
+    complete boolean DEFAULT false NOT NULL,
+    CONSTRAINT storage_reservations_accounting_revision_check CHECK ((accounting_revision >= 0)),
+    CONSTRAINT storage_reservations_bytes_check CHECK ((bytes > 0))
+);
+
+CREATE TABLE public.storage_run_snapshots (
+    run_id uuid NOT NULL,
+    storage_id uuid NOT NULL,
+    snapshot_id uuid NOT NULL
+);
+
 CREATE TABLE public.storages (
     id uuid DEFAULT uuidv7() CONSTRAINT storage_targets_id_not_null NOT NULL,
     name text CONSTRAINT storage_targets_name_not_null NOT NULL,
@@ -2659,9 +3107,10 @@ CREATE TABLE public.storages (
     upload_concurrency integer,
     control_concurrency integer,
     block_key_id uuid,
-    CONSTRAINT storage_targets_check CHECK ((((type = 'local'::text) AND (path IS NOT NULL) AND (endpoint_url IS NULL) AND (remote_bucket_name IS NULL) AND (region IS NULL) AND (access_key_encrypted IS NULL) AND (secret_key_encrypted IS NULL)) OR ((type = 's3'::text) AND (path IS NULL) AND (endpoint_url IS NOT NULL) AND (remote_bucket_name IS NOT NULL) AND (region IS NOT NULL) AND (access_key_encrypted IS NOT NULL) AND (secret_key_encrypted IS NOT NULL)))),
+    cluster_id uuid,
+    CONSTRAINT storage_targets_check CHECK ((((type = 'local'::text) AND (cluster_id IS NULL) AND (path IS NOT NULL) AND (endpoint_url IS NULL) AND (remote_bucket_name IS NULL) AND (region IS NULL) AND (access_key_encrypted IS NULL) AND (secret_key_encrypted IS NULL)) OR ((type = 's3'::text) AND (cluster_id IS NULL) AND (path IS NULL) AND (endpoint_url IS NOT NULL) AND (remote_bucket_name IS NOT NULL) AND (region IS NOT NULL) AND (access_key_encrypted IS NOT NULL) AND (secret_key_encrypted IS NOT NULL)) OR ((type = 'mokyu'::text) AND (cluster_id IS NOT NULL) AND (path IS NULL) AND (endpoint_url IS NULL) AND (remote_bucket_name IS NULL) AND (region IS NULL) AND (access_key_encrypted IS NULL) AND (secret_key_encrypted IS NULL) AND (prefix = ''::text)))),
     CONSTRAINT storage_targets_name_check CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 128))),
-    CONSTRAINT storage_targets_type_check CHECK ((type = ANY (ARRAY['local'::text, 's3'::text]))),
+    CONSTRAINT storage_targets_type_check CHECK ((type = ANY (ARRAY['local'::text, 's3'::text, 'mokyu'::text]))),
     CONSTRAINT stores_control_concurrency_check CHECK (((control_concurrency IS NULL) OR (control_concurrency > 0))),
     CONSTRAINT stores_current_block_key CHECK (((block_key_id IS NULL) OR (block_key_id <> '00000000-0000-0000-0000-000000000000'::uuid))),
     CONSTRAINT stores_read_concurrency_check CHECK (((read_concurrency IS NULL) OR (read_concurrency > 0))),
@@ -3032,6 +3481,17 @@ CREATE TABLE public.transfer_subscriptions (
     active boolean DEFAULT true NOT NULL
 );
 
+CREATE TABLE public.upload_staging (
+    upload_id uuid NOT NULL,
+    storage_id uuid,
+    policy_revision bigint NOT NULL,
+    tail_upload text NOT NULL,
+    tail_wait_seconds bigint NOT NULL,
+    CONSTRAINT upload_staging_policy_revision_check CHECK ((policy_revision > 0)),
+    CONSTRAINT upload_staging_tail_upload_check CHECK ((tail_upload = ANY (ARRAY['immediate'::text, 'on_demand_timeout'::text, 'on_demand'::text]))),
+    CONSTRAINT upload_staging_tail_wait_seconds_check CHECK ((tail_wait_seconds > 0))
+);
+
 CREATE TABLE public.uploads (
     id uuid DEFAULT uuidv7() NOT NULL,
     bucket_id uuid NOT NULL,
@@ -3105,6 +3565,7 @@ INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "u
 INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('requests', '{"s3_domain": null, "s3_region": "us-east-1", "s3_chunk_limit": "8MiB", "read_idle_timeout": "120s", "upload_idle_timeout": "120s"}', '1', now(), NULL);
 INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('uploads', '{"sweep_interval": "5m", "max_active_uploads": null, "staging_storage_id": null, "client_idle_timeout": "120s", "staging_bytes_limit": null}', '2', now(), NULL);
 INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('web', '{"origin": "http://localhost:9002", "secure_cookie": true, "session_lifetime": "12h", "gravatar_base_url": "https://www.gravatar.com/avatar/"}', '1', now(), NULL);
+INSERT INTO "storage_cluster_lock" ("id") VALUES ('1');
 INSERT INTO "usage_summary" ("id", "bucket_ids", "requested_at", "as_of", "data") VALUES ('global', NULL, now(), NULL, NULL);
 
 ALTER TABLE ONLY public.api_tokens
@@ -3323,11 +3784,23 @@ ALTER TABLE ONLY public.mirroring_keys
 ALTER TABLE ONLY public.mokyu_meta
     ADD CONSTRAINT mokyu_meta_pkey PRIMARY KEY (singleton);
 
+ALTER TABLE ONLY public.multipart_carriers
+    ADD CONSTRAINT multipart_carriers_pkey PRIMARY KEY (location_id);
+
+ALTER TABLE ONLY public.multipart_carriers
+    ADD CONSTRAINT multipart_carriers_upload_id_stream_id_key UNIQUE (upload_id, stream_id);
+
 ALTER TABLE ONLY public.multipart_files
     ADD CONSTRAINT multipart_files_pkey PRIMARY KEY (id);
 
 ALTER TABLE ONLY public.multipart_files
     ADD CONSTRAINT multipart_files_source_id_key UNIQUE (source_id);
+
+ALTER TABLE ONLY public.multipart_tails
+    ADD CONSTRAINT multipart_tails_object_key_key UNIQUE (object_key);
+
+ALTER TABLE ONLY public.multipart_tails
+    ADD CONSTRAINT multipart_tails_pkey PRIMARY KEY (fragment_id);
 
 ALTER TABLE ONLY public.node_access
     ADD CONSTRAINT node_access_pkey PRIMARY KEY (node_id);
@@ -3343,6 +3816,9 @@ ALTER TABLE ONLY public.node_completion_parts
 
 ALTER TABLE ONLY public.node_completions
     ADD CONSTRAINT node_completions_pkey PRIMARY KEY (upload_id);
+
+ALTER TABLE ONLY public.node_handoffs
+    ADD CONSTRAINT node_handoffs_pkey PRIMARY KEY (node_id);
 
 ALTER TABLE ONLY public.node_key_rotations
     ADD CONSTRAINT node_key_rotations_operation_id_key UNIQUE (operation_id);
@@ -3578,20 +4054,125 @@ ALTER TABLE ONLY public.sessions
 ALTER TABLE ONLY public.staging_objects
     ADD CONSTRAINT staging_objects_pkey PRIMARY KEY (storage_id, object_key);
 
+ALTER TABLE ONLY public.storage_backup_discards
+    ADD CONSTRAINT storage_backup_discards_pkey PRIMARY KEY (media_id, fragment_id);
+
+ALTER TABLE ONLY public.storage_backups
+    ADD CONSTRAINT storage_backup_domain UNIQUE (operation, storage_group);
+
+ALTER TABLE ONLY public.storage_backup_files
+    ADD CONSTRAINT storage_backup_files_pkey PRIMARY KEY (backup_id, sequence, shard);
+
+ALTER TABLE ONLY public.storage_backup_moves
+    ADD CONSTRAINT storage_backup_moves_pkey PRIMARY KEY (job_id, backup_id, sequence, shard);
+
+ALTER TABLE ONLY public.storage_backups
+    ADD CONSTRAINT storage_backup_ordinal UNIQUE (operation, ordinal);
+
+ALTER TABLE ONLY public.storage_backup_scans
+    ADD CONSTRAINT storage_backup_scans_pkey PRIMARY KEY (cluster_id);
+
+ALTER TABLE ONLY public.storage_backups
+    ADD CONSTRAINT storage_backups_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_cluster_history
+    ADD CONSTRAINT storage_cluster_history_pkey PRIMARY KEY (cluster_id, revision);
+
+ALTER TABLE ONLY public.storage_cluster_lock
+    ADD CONSTRAINT storage_cluster_lock_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_cluster_runs
+    ADD CONSTRAINT storage_cluster_runs_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_clusters
+    ADD CONSTRAINT storage_clusters_name_key UNIQUE (name);
+
+ALTER TABLE ONLY public.storage_clusters
+    ADD CONSTRAINT storage_clusters_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_devices
+    ADD CONSTRAINT storage_devices_node_id_key UNIQUE (node_id);
+
+ALTER TABLE ONLY public.storage_devices
+    ADD CONSTRAINT storage_devices_pkey PRIMARY KEY (media_id);
+
+ALTER TABLE ONLY public.storage_fragments
+    ADD CONSTRAINT storage_fragment_slot UNIQUE (operation, sequence, copy_index, shard_index);
+
+ALTER TABLE ONLY public.storage_fragments
+    ADD CONSTRAINT storage_fragments_pkey PRIMARY KEY (id);
+
 ALTER TABLE ONLY public.usage_history
     ADD CONSTRAINT storage_history_pkey PRIMARY KEY (scope_id, snapshot_at);
 
 ALTER TABLE ONLY public.usage_summary
     ADD CONSTRAINT storage_insights_pkey PRIMARY KEY (id);
 
+ALTER TABLE ONLY public.storage_journal_publications
+    ADD CONSTRAINT storage_journal_publication_revision UNIQUE (namespace_id, revision);
+
+ALTER TABLE ONLY public.storage_journal_publications
+    ADD CONSTRAINT storage_journal_publications_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_journal_receipts
+    ADD CONSTRAINT storage_journal_receipts_pkey PRIMARY KEY (namespace_id, media_id);
+
+ALTER TABLE ONLY public.storage_journal_sources
+    ADD CONSTRAINT storage_journal_sources_pkey PRIMARY KEY (operation);
+
 ALTER TABLE ONLY public.storage_maintenance
     ADD CONSTRAINT storage_maintenance_pkey PRIMARY KEY (storage_id, policy);
+
+ALTER TABLE ONLY public.storage_member_moves
+    ADD CONSTRAINT storage_member_moves_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_object_writes
+    ADD CONSTRAINT storage_object_writes_pkey PRIMARY KEY (operation);
+
+ALTER TABLE ONLY public.storage_objects
+    ADD CONSTRAINT storage_objects_namespace_id_path_hash_key UNIQUE (namespace_id, path_hash);
+
+ALTER TABLE ONLY public.storage_objects
+    ADD CONSTRAINT storage_objects_pkey PRIMARY KEY (namespace_id, payload_id);
+
+ALTER TABLE ONLY public.storage_payloads
+    ADD CONSTRAINT storage_payload_identity UNIQUE (namespace_id, payload_id, revision);
+
+ALTER TABLE ONLY public.storage_payloads
+    ADD CONSTRAINT storage_payloads_pkey PRIMARY KEY (operation);
 
 ALTER TABLE ONLY public.storage_profiles
     ADD CONSTRAINT storage_profiles_pkey PRIMARY KEY (storage_id);
 
 ALTER TABLE ONLY public.storage_rate_state
     ADD CONSTRAINT storage_rate_state_pkey PRIMARY KEY (storage_id, metric);
+
+ALTER TABLE ONLY public.storage_recovery_catalogs
+    ADD CONSTRAINT storage_recovery_catalogs_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_recovery_cursors
+    ADD CONSTRAINT storage_recovery_cursor_id PRIMARY KEY (catalog, media, scope);
+
+ALTER TABLE ONLY public.storage_recovery_entries
+    ADD CONSTRAINT storage_recovery_entry_id PRIMARY KEY (catalog, category, id, "position");
+
+ALTER TABLE ONLY public.storage_recovery_files
+    ADD CONSTRAINT storage_recovery_file_id PRIMARY KEY (catalog, operation);
+
+ALTER TABLE ONLY public.storage_recovery_objects
+    ADD CONSTRAINT storage_recovery_objects_pkey PRIMARY KEY (catalog, path_hash);
+
+ALTER TABLE ONLY public.storage_recovery_shards
+    ADD CONSTRAINT storage_recovery_shards_pkey PRIMARY KEY (catalog, operation, sequence, shard_index, copy_index);
+
+ALTER TABLE ONLY public.storage_repairs
+    ADD CONSTRAINT storage_repairs_pkey PRIMARY KEY (id);
+
+ALTER TABLE ONLY public.storage_reservations
+    ADD CONSTRAINT storage_reservations_pkey PRIMARY KEY (operation, media_id);
+
+ALTER TABLE ONLY public.storage_run_snapshots
+    ADD CONSTRAINT storage_run_snapshots_pkey PRIMARY KEY (run_id, storage_id);
 
 ALTER TABLE ONLY public.storages
     ADD CONSTRAINT storage_targets_name_key UNIQUE (name);
@@ -3679,6 +4260,9 @@ ALTER TABLE ONLY public.transfer_spans
 
 ALTER TABLE ONLY public.transfer_subscriptions
     ADD CONSTRAINT transfer_subscriptions_pkey PRIMARY KEY (task_id);
+
+ALTER TABLE ONLY public.upload_staging
+    ADD CONSTRAINT upload_staging_pkey PRIMARY KEY (upload_id);
 
 ALTER TABLE ONLY public.uploads
     ADD CONSTRAINT uploads_pkey PRIMARY KEY (id);
@@ -3819,11 +4403,19 @@ CREATE INDEX member_external_membership ON public.member_external_grants USING b
 
 CREATE UNIQUE INDEX mirroring_keys_task_idx ON public.mirroring_keys USING btree (task_id);
 
+CREATE INDEX multipart_carriers_storage ON public.multipart_carriers USING btree (storage_id, created_at);
+
+CREATE INDEX multipart_carriers_stream ON public.multipart_carriers USING btree (stream_id);
+
 CREATE INDEX multipart_files_node ON public.multipart_files USING btree (node_id, id);
 
 CREATE INDEX multipart_files_reclaim ON public.multipart_files USING btree (storage_id, id) WHERE reclaim_pending;
 
 CREATE INDEX multipart_files_upload ON public.multipart_files USING btree (upload_id, state);
+
+CREATE INDEX multipart_tails_owner ON public.multipart_tails USING btree (node_id, requested, retry_at, created_at);
+
+CREATE INDEX multipart_tails_upload ON public.multipart_tails USING btree (upload_id);
 
 CREATE INDEX node_multipart_operations_expiry ON public.node_multipart_operations USING btree (node_id, created_at);
 
@@ -3981,7 +4573,61 @@ CREATE INDEX sessions_user ON public.sessions USING btree (user_id, created_at D
 
 CREATE INDEX staging_objects_created ON public.staging_objects USING btree (created_at, storage_id);
 
+CREATE INDEX storage_backup_debt ON public.storage_backups USING btree (verified_at, created_at, id);
+
+CREATE INDEX storage_backup_discard_dependencies ON public.storage_backup_discards USING btree ((((receipt #>> '{header,operation}'::text[]))::uuid), (((receipt #>> '{header,sequence}'::text[]))::bigint), (((receipt #>> '{header,shard}'::text[]))::integer)) WHERE ((NOT removed) AND (media_id <> ((receipt #>> '{header,media}'::text[]))::uuid));
+
+CREATE INDEX storage_backup_discard_due ON public.storage_backup_discards USING btree (removed, ready_at, media_id, fragment_id);
+
+CREATE INDEX storage_backup_discard_media_due ON public.storage_backup_discards USING btree (media_id, (((receipt #>> '{header,cluster}'::text[]))::uuid), ready_at, fragment_id) WHERE (NOT removed);
+
+CREATE INDEX storage_backup_discard_witness_due ON public.storage_backup_discards USING btree (media_id, (((receipt #>> '{header,cluster}'::text[]))::uuid), witness_media, ready_at, fragment_id) WHERE (NOT removed);
+
+CREATE INDEX storage_backup_location ON public.storage_backup_files USING btree (media_id, backup_id);
+
+CREATE INDEX storage_backup_recheck ON public.storage_backup_files USING btree (backup_id, verified_at, sequence, shard);
+
+CREATE INDEX storage_backup_scan_due ON public.storage_backup_scans USING btree (last_served, cluster_id);
+
+CREATE INDEX storage_backup_scan_payload ON public.storage_payloads USING btree (cluster_id, state, operation);
+
+CREATE INDEX storage_backup_scan_window ON public.storage_payloads USING btree (cluster_id, operation);
+
+CREATE INDEX storage_fragment_media ON public.storage_fragments USING btree (media_id, operation);
+
+CREATE INDEX storage_fragment_reclaim ON public.storage_fragments USING btree (operation, deleted, id);
+
+CREATE INDEX storage_journal_pending ON public.storage_journal_sources USING btree (namespace_id, allocated_revision, revision, operation);
+
+CREATE INDEX storage_move_due ON public.storage_member_moves USING btree (state, checked_at, id);
+
+CREATE INDEX storage_move_handoff ON public.storage_member_moves USING btree (handoff_operation, state);
+
+CREATE INDEX storage_move_source ON public.storage_member_moves USING btree (cluster_id, source_media, state);
+
+CREATE INDEX storage_move_target ON public.storage_member_moves USING btree (cluster_id, target_media, state);
+
+CREATE INDEX storage_objects_listing ON public.storage_objects USING btree (namespace_id, path COLLATE "C") WHERE (head IS NOT NULL);
+
+CREATE INDEX storage_payload_collection ON public.storage_payloads USING btree (namespace_id, state, collect_after, operation);
+
 CREATE INDEX storage_permits_active ON public.storage_permits USING btree (storage_id, direction, expires_at);
+
+CREATE INDEX storage_recovery_entry_owner ON public.storage_recovery_entries USING btree (catalog, category, owner_id, id, "position");
+
+CREATE INDEX storage_recovery_file_path ON public.storage_recovery_files USING btree (catalog, path_hash, publication_revision);
+
+CREATE INDEX storage_repair_operation ON public.storage_repairs USING btree (operation, state, id);
+
+CREATE INDEX storage_reservation_settlement ON public.storage_reservations USING btree (media_id, complete, accounting_boot, accounting_revision);
+
+CREATE INDEX storage_reservation_totals ON public.storage_reservations USING btree (cluster_id, media_id);
+
+CREATE INDEX storage_run_cluster ON public.storage_cluster_runs USING btree (cluster_id, state);
+
+CREATE INDEX storage_run_due ON public.storage_cluster_runs USING btree (state, lease_until, id);
+
+CREATE INDEX storages_cluster ON public.storages USING btree (cluster_id);
 
 CREATE INDEX stream_lease_expiry ON public.stream_leases USING btree (expires_at);
 
@@ -4061,6 +4707,8 @@ CREATE INDEX transfer_sources_work ON public.transfer_sources USING btree (task_
 
 CREATE INDEX transfer_subscriptions_bucket ON public.transfer_subscriptions USING btree (bucket_id) WHERE active;
 
+CREATE INDEX upload_staging_storage ON public.upload_staging USING btree (storage_id);
+
 CREATE INDEX uploads_bucket_transfers ON public.uploads USING btree (bucket_id, created_at DESC, id);
 
 CREATE INDEX uploads_expiry ON public.uploads USING btree (state, touched_at, id);
@@ -4123,6 +4771,10 @@ CREATE TRIGGER journal_update AFTER UPDATE ON public.objects FOR EACH ROW WHEN (
 
 CREATE TRIGGER member_authorization AFTER INSERT OR DELETE OR UPDATE ON public.project_members FOR EACH ROW EXECUTE FUNCTION public.invalidate_member_authorization();
 
+CREATE TRIGGER multipart_tail_requested AFTER UPDATE OF requested ON public.multipart_tails FOR EACH ROW WHEN ((new.requested AND (NOT old.requested))) EXECUTE FUNCTION public.notify_multipart_tail();
+
+CREATE TRIGGER node_handoff_changed AFTER INSERT OR UPDATE ON public.node_handoffs FOR EACH ROW EXECUTE FUNCTION public.notify_node_handoff();
+
 CREATE TRIGGER nodes_directory_update AFTER UPDATE OF node_endpoint, enabled, credential_generation ON public.nodes FOR EACH ROW WHEN (((old.role = 'control'::text) AND ((old.node_endpoint IS DISTINCT FROM new.node_endpoint) OR (old.enabled <> new.enabled) OR (old.credential_generation <> new.credential_generation)))) EXECUTE FUNCTION public.bump_node_directory();
 
 CREATE TRIGGER objects_capture AFTER INSERT OR DELETE OR UPDATE OF stream_id ON public.objects FOR EACH ROW EXECUTE FUNCTION public.mokyu_capture_object();
@@ -4166,6 +4818,18 @@ CREATE TRIGGER raw_notify AFTER UPDATE OF quarantine_code ON public.raw_sources 
 CREATE TRIGGER redundancy_links_required AFTER INSERT OR DELETE OR UPDATE OF synchronous, state ON public.redundancy_links FOR EACH ROW EXECUTE FUNCTION public.count_required_targets();
 
 CREATE TRIGGER service_grant_authorization AFTER INSERT OR DELETE OR UPDATE ON public.s3_credential_grants FOR EACH ROW EXECUTE FUNCTION public.invalidate_service_authorization();
+
+CREATE TRIGGER storage_discard_dependency BEFORE INSERT OR UPDATE OF media_id, receipt, removed ON public.storage_backup_discards FOR EACH ROW EXECUTE FUNCTION public.set_storage_discard_dependency();
+
+CREATE TRIGGER storage_discard_file_mapping AFTER UPDATE OF media_id, verified_at ON public.storage_backup_files FOR EACH ROW WHEN (((old.media_id <> new.media_id) OR ((old.verified_at IS NULL) <> (new.verified_at IS NULL)))) EXECUTE FUNCTION public.refresh_storage_discard_dependencies();
+
+CREATE TRIGGER storage_discard_file_presence AFTER INSERT OR DELETE ON public.storage_backup_files FOR EACH ROW EXECUTE FUNCTION public.refresh_storage_discard_dependencies();
+
+CREATE TRIGGER storage_discard_move_delete AFTER DELETE ON public.storage_backup_moves FOR EACH ROW WHEN (old.removed) EXECUTE FUNCTION public.refresh_storage_discard_dependencies();
+
+CREATE TRIGGER storage_discard_move_insert AFTER INSERT ON public.storage_backup_moves FOR EACH ROW WHEN (new.removed) EXECUTE FUNCTION public.refresh_storage_discard_dependencies();
+
+CREATE TRIGGER storage_discard_move_state AFTER UPDATE OF copied, removed, receipt ON public.storage_backup_moves FOR EACH ROW WHEN ((old.removed OR new.removed)) EXECUTE FUNCTION public.refresh_storage_discard_dependencies();
 
 CREATE TRIGGER storages_block_key_validate BEFORE INSERT OR UPDATE OF block_key_id ON public.storages FOR EACH ROW EXECUTE FUNCTION public.validate_store_current_key();
 
@@ -4412,6 +5076,15 @@ ALTER TABLE ONLY public.mirroring_keys
 ALTER TABLE ONLY public.mirroring_keys
     ADD CONSTRAINT mirroring_keys_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.tasks(id) ON DELETE SET NULL;
 
+ALTER TABLE ONLY public.multipart_carriers
+    ADD CONSTRAINT multipart_carriers_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id);
+
+ALTER TABLE ONLY public.multipart_carriers
+    ADD CONSTRAINT multipart_carriers_stream_id_fkey FOREIGN KEY (stream_id) REFERENCES public.streams(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY public.multipart_carriers
+    ADD CONSTRAINT multipart_carriers_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES public.uploads(id) ON DELETE SET NULL;
+
 ALTER TABLE ONLY public.multipart_files
     ADD CONSTRAINT multipart_files_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id);
 
@@ -4424,6 +5097,15 @@ ALTER TABLE ONLY public.multipart_files
 ALTER TABLE ONLY public.multipart_files
     ADD CONSTRAINT multipart_files_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES public.uploads(id) ON DELETE SET NULL;
 
+ALTER TABLE ONLY public.multipart_tails
+    ADD CONSTRAINT multipart_tails_fragment_id_fkey FOREIGN KEY (fragment_id) REFERENCES public.fragments(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.multipart_tails
+    ADD CONSTRAINT multipart_tails_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id);
+
+ALTER TABLE ONLY public.multipart_tails
+    ADD CONSTRAINT multipart_tails_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES public.uploads(id) ON DELETE CASCADE;
+
 ALTER TABLE ONLY public.node_access
     ADD CONSTRAINT node_access_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id) ON DELETE CASCADE;
 
@@ -4435,6 +5117,9 @@ ALTER TABLE ONLY public.node_completion_parts
 
 ALTER TABLE ONLY public.node_completions
     ADD CONSTRAINT node_completions_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES public.uploads(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.node_handoffs
+    ADD CONSTRAINT node_handoffs_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.node_key_rotations
     ADD CONSTRAINT node_key_rotations_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id) ON DELETE CASCADE;
@@ -4724,17 +5409,101 @@ ALTER TABLE ONLY public.sessions
 ALTER TABLE ONLY public.staging_objects
     ADD CONSTRAINT staging_objects_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY public.storage_backup_files
+    ADD CONSTRAINT storage_backup_file_slot FOREIGN KEY (backup_id) REFERENCES public.storage_backups(id);
+
+ALTER TABLE ONLY public.storage_backup_moves
+    ADD CONSTRAINT storage_backup_move_job FOREIGN KEY (job_id) REFERENCES public.storage_member_moves(id);
+
+ALTER TABLE ONLY public.storage_backup_moves
+    ADD CONSTRAINT storage_backup_move_slot FOREIGN KEY (backup_id) REFERENCES public.storage_backups(id);
+
+ALTER TABLE ONLY public.storage_backups
+    ADD CONSTRAINT storage_backup_payload FOREIGN KEY (operation) REFERENCES public.storage_payloads(operation);
+
+ALTER TABLE ONLY public.storage_backup_scans
+    ADD CONSTRAINT storage_backup_scan_cluster FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_cluster_history
+    ADD CONSTRAINT storage_cluster_history_cluster_id_fkey FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id);
+
+ALTER TABLE ONLY public.storage_devices
+    ADD CONSTRAINT storage_devices_cluster_id_fkey FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id);
+
+ALTER TABLE ONLY public.storage_devices
+    ADD CONSTRAINT storage_devices_node_id_fkey FOREIGN KEY (node_id) REFERENCES public.nodes(id);
+
+ALTER TABLE ONLY public.storage_fragments
+    ADD CONSTRAINT storage_fragment_operation FOREIGN KEY (operation) REFERENCES public.storage_payloads(operation);
+
 ALTER TABLE ONLY public.usage_history
     ADD CONSTRAINT storage_history_scope_id_fkey FOREIGN KEY (scope_id) REFERENCES public.usage_summary(id) ON DELETE CASCADE;
 
+ALTER TABLE ONLY public.storage_journal_sources
+    ADD CONSTRAINT storage_journal_source_file FOREIGN KEY (file_id) REFERENCES public.journal_files(id) ON DELETE SET NULL;
+
+ALTER TABLE ONLY public.storage_journal_sources
+    ADD CONSTRAINT storage_journal_source_payload FOREIGN KEY (operation) REFERENCES public.storage_payloads(operation);
+
 ALTER TABLE ONLY public.storage_maintenance
     ADD CONSTRAINT storage_maintenance_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_member_moves
+    ADD CONSTRAINT storage_move_cluster FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id);
+
+ALTER TABLE ONLY public.storage_object_writes
+    ADD CONSTRAINT storage_object_writes_operation_fkey FOREIGN KEY (operation) REFERENCES public.storage_payloads(operation);
+
+ALTER TABLE ONLY public.storage_object_writes
+    ADD CONSTRAINT storage_object_writes_previous_fkey FOREIGN KEY (previous) REFERENCES public.storage_payloads(operation);
+
+ALTER TABLE ONLY public.storage_objects
+    ADD CONSTRAINT storage_objects_head_fkey FOREIGN KEY (head) REFERENCES public.storage_payloads(operation);
+
+ALTER TABLE ONLY public.storage_objects
+    ADD CONSTRAINT storage_objects_pending_fkey FOREIGN KEY (pending) REFERENCES public.storage_payloads(operation);
+
+ALTER TABLE ONLY public.storage_payloads
+    ADD CONSTRAINT storage_payload_cluster FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id);
 
 ALTER TABLE ONLY public.storage_profiles
     ADD CONSTRAINT storage_profiles_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.storage_rate_state
     ADD CONSTRAINT storage_rate_state_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_recovery_cursors
+    ADD CONSTRAINT storage_recovery_cursor_catalog FOREIGN KEY (catalog) REFERENCES public.storage_recovery_catalogs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_recovery_entries
+    ADD CONSTRAINT storage_recovery_entry_catalog FOREIGN KEY (catalog) REFERENCES public.storage_recovery_catalogs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_recovery_files
+    ADD CONSTRAINT storage_recovery_file_catalog FOREIGN KEY (catalog) REFERENCES public.storage_recovery_catalogs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_recovery_objects
+    ADD CONSTRAINT storage_recovery_object_catalog FOREIGN KEY (catalog) REFERENCES public.storage_recovery_catalogs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_recovery_shards
+    ADD CONSTRAINT storage_recovery_shard_catalog FOREIGN KEY (catalog) REFERENCES public.storage_recovery_catalogs(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.storage_repairs
+    ADD CONSTRAINT storage_repair_payload FOREIGN KEY (operation) REFERENCES public.storage_payloads(operation);
+
+ALTER TABLE ONLY public.storage_reservations
+    ADD CONSTRAINT storage_reservation_cluster FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id);
+
+ALTER TABLE ONLY public.storage_reservations
+    ADD CONSTRAINT storage_reservation_payload FOREIGN KEY (operation) REFERENCES public.storage_payloads(operation);
+
+ALTER TABLE ONLY public.storage_cluster_runs
+    ADD CONSTRAINT storage_run_cluster FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id);
+
+ALTER TABLE ONLY public.storage_run_snapshots
+    ADD CONSTRAINT storage_run_snapshot_job FOREIGN KEY (run_id) REFERENCES public.storage_cluster_runs(id);
+
+ALTER TABLE ONLY public.storages
+    ADD CONSTRAINT storages_cluster_id_fkey FOREIGN KEY (cluster_id) REFERENCES public.storage_clusters(id);
 
 ALTER TABLE ONLY public.storage_permits
     ADD CONSTRAINT store_permits_store_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id) ON DELETE CASCADE;
@@ -4879,6 +5648,12 @@ ALTER TABLE ONLY public.transfer_subscriptions
 
 ALTER TABLE ONLY public.transfer_subscriptions
     ADD CONSTRAINT transfer_subscriptions_task_id_fkey FOREIGN KEY (task_id) REFERENCES public.transfer_runs(task_id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY public.upload_staging
+    ADD CONSTRAINT upload_staging_storage_id_fkey FOREIGN KEY (storage_id) REFERENCES public.storages(id);
+
+ALTER TABLE ONLY public.upload_staging
+    ADD CONSTRAINT upload_staging_upload_id_fkey FOREIGN KEY (upload_id) REFERENCES public.uploads(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY public.uploads
     ADD CONSTRAINT uploads_bucket_id_fkey FOREIGN KEY (bucket_id) REFERENCES public.buckets(id);

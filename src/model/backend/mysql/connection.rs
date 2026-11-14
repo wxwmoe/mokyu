@@ -44,6 +44,8 @@ pub(crate) async fn connect(
         node_requests: backend.clone(),
         node_work: backend.clone(),
         node_sessions: backend.clone(),
+        storage_clusters: backend.clone(),
+        storage_payloads: backend.clone(),
         node_inventory: backend.clone(),
         cluster: None,
         metrics: backend.clone(),
@@ -267,6 +269,7 @@ pub(super) async fn open(
         .await
         .map_err(|_| anyhow::anyhow!("cannot open MySQL pool"))?;
     Ok(Backend {
+        drain_cursor: Default::default(),
         read_reports: Default::default(),
         integrity_rates: Default::default(),
         control_epoch,

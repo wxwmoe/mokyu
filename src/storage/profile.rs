@@ -292,6 +292,18 @@ impl StorageProfile {
 }
 
 pub(crate) fn validate(profile: &StorageProfile, storage_type: &str) -> anyhow::Result<()> {
+    validate_fields(profile, storage_type).map_err(|error| {
+        if error.is::<crate::model::Error>() || error.is::<s3s::S3Error>() {
+            error
+        } else {
+            anyhow::Error::from(s3s::s3_error!(InvalidArgument)).context(crate::model::InputDetail(
+                error.to_string().chars().take(2048).collect(),
+            ))
+        }
+    })
+}
+
+fn validate_fields(profile: &StorageProfile, storage_type: &str) -> Result<()> {
     use crate::config::{bytes, cache_bytes, seconds};
     anyhow::ensure!(
         matches!(
@@ -375,7 +387,7 @@ pub(crate) fn validate(profile: &StorageProfile, storage_type: &str) -> anyhow::
         ("local", Some(floor)) => {
             bytes(floor)?;
         }
-        ("s3", None) => {}
+        ("s3" | "mokyu", None) => {}
         _ => anyhow::bail!("min_free_space is required only for local storage"),
     }
     anyhow::ensure!(

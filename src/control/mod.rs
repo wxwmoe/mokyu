@@ -28,6 +28,7 @@ pub(crate) mod service;
 pub(crate) mod settings;
 pub(crate) mod storage;
 mod storage_catalog;
+mod storage_clusters;
 pub(crate) mod storage_policy;
 pub(crate) mod system;
 pub(crate) mod tasks;
@@ -100,8 +101,12 @@ pub fn router(app: Arc<App>) -> Router {
     if app.ensure_mode().is_err() || !app.shared_storage_only() {
         return admin;
     }
-    admin.route(
+    let admin = admin.route(
         crate::cluster::directory::PATH,
         axum::routing::get(crate::cluster::directory::get).with_state(app.clone()),
-    )
+    );
+    admin.layer(axum::middleware::from_fn_with_state(
+        app,
+        crate::cluster::handoff::admit,
+    ))
 }

@@ -97,3 +97,49 @@ where
     }));
     Ok((out, incoming))
 }
+
+pub(crate) async fn exchange<I, O>(
+    conn: &Connection,
+    method: NodeMethod,
+    source: impl futures_util::Stream<Item = I> + Send + 'static,
+    read_limit: usize,
+    write_limit: usize,
+    acceptance: std::time::Duration,
+) -> Result<Receiver<O>, Status>
+where
+    I: Message + Send + 'static,
+    O: Message + Default + Send + 'static,
+{
+    use futures_util::StreamExt;
+    let mut stream = conn.open().await?;
+    stream.write_u16(method as u16).await.map_err(message::io)?;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    // Dropping the call also drops the producer when admission fails or times out.
+    let writing = tokio::spawn(async move {
+        let mut source = std::pin::pin!(source);
+        while let Some(input) = source.next().await {
+            if message::send_message(&mut writer, &input, write_limit)
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let _ = message::finish(&mut writer).await;
+    });
+    let mut guard = Abort(Some(writing));
+    tokio::time::timeout(acceptance, message::accepted(&mut reader))
+        .await
+        .map_err(|_| Status::deadline_exceeded("node admission timed out"))??;
+    let mut output = receive(reader, read_limit);
+    output.writer = guard.0.take();
+    Ok(output)
+}
+struct Abort(Option<JoinHandle<()>>);
+impl Drop for Abort {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}

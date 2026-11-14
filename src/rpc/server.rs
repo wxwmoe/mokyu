@@ -11,7 +11,8 @@ use uuid::Uuid;
 use wire::{
     node_control_server::NodeControl, node_multipart_server::NodeMultipart,
     node_objects_server::NodeObjects, node_reads_server::NodeReads,
-    node_work_server::NodeWork, node_writes_server::NodeWrites,
+    node_storage_server::NodeStorage, node_work_server::NodeWork, node_writes_server::NodeWrites,
+    storage_control_server::StorageControl,
 };
 
 #[derive(Clone)]
@@ -36,19 +37,25 @@ pub(crate) async fn native(
     use super::transport::{channel, message};
     use tokio::io::AsyncReadExt;
     let prepare = async {
+        let permit = app
+            .control_admission
+            .enter()
+            .ok_or_else(|| Status::unavailable("control is preparing to go offline"))?;
         let node = app
             .node_sessions
             .transport_identity(claims, &app.secrets.credential_key)
             .await
             .map_err(|_| Status::permission_denied("node identity is inactive"))?;
-        if !matches!(node.role.as_str(), "data" | "worker" | "node") {
+        if !matches!(node.role.as_str(), "data" | "worker" | "node" | "storage")
+            || (node.role == "storage" && !method.admits_storage())
+        {
             return Err(Status::permission_denied(
                 "role cannot use this control method",
             ));
         }
-        Ok(node)
+        Ok((permit, node))
     };
-    let node = match tokio::time::timeout(Duration::from_secs(5), prepare)
+    let (_permit, node) = match tokio::time::timeout(Duration::from_secs(5), prepare)
         .await
         .unwrap_or_else(|_| Err(Status::deadline_exceeded("control admission timed out")))
     {
@@ -82,7 +89,7 @@ pub(crate) async fn native(
     }
     let handle = async {
         let flags = stream.read_u8().await.map_err(message::io)?;
-        if flags != 0 {
+        if flags > 1 || flags == 1 && method != wire::NodeMethod::NodeStorageAdvanceWindow {
             return Err(Status::invalid_argument("invalid control options"));
         }
         macro_rules! invoke {
@@ -91,6 +98,7 @@ pub(crate) async fn native(
                     super::transport::control::input(&mut stream, method.input_limit()).await?,
                 );
                 request.extensions_mut().insert(node);
+                request.extensions_mut().insert(Coalesce(flags == 1));
                 let reply = service.$name(request).await?.into_inner();
                 message::send_message(&mut stream, &reply, MESSAGE_LIMIT)
                     .await
@@ -110,6 +118,537 @@ pub(crate) async fn native(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Coalesce(bool);
+
+#[tonic::async_trait]
+impl StorageControl for Service {
+    async fn sample(
+        &self,
+        request: Request<wire::StorageSample>,
+    ) -> Result<Response<wire::StorageSampleReply>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run.clone())?;
+        let sample = serde_json::from_slice(&input.sample_json)
+            .map_err(|_| Status::invalid_argument("invalid storage sample"))?;
+        let announce = bounded(self.app.storage_clusters.sample_capacity(
+            &node,
+            &self.app.secrets.credential_key,
+            run,
+            sample,
+        ))
+        .await?;
+        let report_accepted = if input.report_json.is_empty() {
+            false
+        } else {
+            let (_, report, interval) = super::session::report(wire::NodeReportRequest {
+                run: input.run,
+                report_json: input.report_json,
+                sample_interval_seconds: 0,
+            })?;
+            bounded(self.app.node_sessions.report_session(
+                &node,
+                &self.app.secrets.credential_key,
+                run,
+                &report,
+                interval,
+            ))
+            .await?
+        };
+        Ok(Response::new(wire::StorageSampleReply {
+            announce,
+            report_accepted,
+        }))
+    }
+
+    async fn announce(
+        &self,
+        request: Request<wire::StorageAnnouncement>,
+    ) -> Result<Response<wire::StorageRegistration>, Status> {
+        let node = identity(&request)?;
+        if node.role != "storage" {
+            return Err(Status::permission_denied("storage identity is required"));
+        }
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let announcement: model::storage_cluster::Announcement =
+            serde_json::from_slice(&input.announcement_json)
+                .map_err(|_| Status::invalid_argument("invalid storage announcement"))?;
+        announcement
+            .validate()
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let registration = bounded(self.app.storage_clusters.announce_at(
+            &node,
+            &self.app.secrets.credential_key,
+            run,
+            announcement,
+            (input.sampled_us != 0).then_some(input.sampled_us),
+        ))
+        .await?;
+        Ok(Response::new(wire::StorageRegistration {
+            supports_samples: true,
+            registration_json: serde_json::to_vec(&registration)
+                .map_err(|_| Status::internal("encode storage registration"))?,
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl NodeStorage for Service {
+    async fn report_read_damage(
+        &self,
+        request: Request<wire::NativeMaintenanceRequest>,
+    ) -> Result<Response<wire::StorageResult>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let report = serde_json::from_slice(&input.input_json)
+            .map_err(|_| Status::invalid_argument("invalid storage read failure"))?;
+        bounded(
+            self.app
+                .node_sessions
+                .sync_node(&node, &self.app.secrets.credential_key, run),
+        )
+        .await?;
+        bounded(self.app.native_storage.read_damage(&report)).await?;
+        Ok(Response::new(wire::StorageResult {
+            result_json: vec![],
+        }))
+    }
+
+    async fn replicate(
+        &self,
+        request: Request<wire::NativeMaintenanceRequest>,
+    ) -> Result<Response<wire::StorageResult>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let input = serde_json::from_slice(&input.input_json)
+            .map_err(|_| Status::invalid_argument("invalid native replication request"))?;
+        let result = bounded(self.app.native_storage.node_replicate(&node, run, input)).await?;
+        Ok(Response::new(wire::StorageResult {
+            result_json: serde_json::to_vec(&result)
+                .map_err(|_| Status::internal("encode native replication result"))?,
+        }))
+    }
+
+    async fn maintain(
+        &self,
+        request: Request<wire::NativeMaintenanceRequest>,
+    ) -> Result<Response<wire::StorageResult>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let input = serde_json::from_slice(&input.input_json)
+            .map_err(|_| Status::invalid_argument("invalid native maintenance request"))?;
+        let result = bounded(async {
+            let result = self
+                .app
+                .native_storage
+                .node_maintenance(&node, run, &input)
+                .await?;
+            if let crate::model::storage_native::access::MaintenanceAction::Collect { payload } =
+                input.action
+            {
+                let backend = self.app.storage.store_backend(input.storage)?;
+                let native = backend
+                    .native
+                    .as_ref()
+                    .context("cleanup backend is not native")?;
+                anyhow::ensure!(
+                    native.reclaim_blocks(payload).await?,
+                    crate::model::Error::OperationAborted
+                );
+            }
+            Ok(result)
+        })
+        .await?;
+        Ok(Response::new(wire::StorageResult {
+            result_json: serde_json::to_vec(&result)
+                .map_err(|_| Status::internal("encode native maintenance result"))?,
+        }))
+    }
+
+    async fn prepare_upload(
+        &self,
+        request: Request<wire::NativeUploadRequest>,
+    ) -> Result<Response<wire::NativePrepared>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let upload = serde_json::from_slice(&input.input_json)
+            .map_err(|_| Status::invalid_argument("invalid native upload request"))?;
+        let (intent, expires) = bounded(self.app.native_storage.node_upload(
+            &node,
+            run,
+            &upload,
+            input.region.as_deref(),
+        ))
+        .await?;
+        let window_json = if input.first_window {
+            let first = bounded(self.app.native_storage.write_window_until(
+                intent.operation,
+                0,
+                1,
+                expires,
+            ))
+            .await?;
+            serde_json::to_vec(&first)
+                .map_err(|_| Status::internal("encode native write window"))?
+        } else {
+            Vec::new()
+        };
+        Ok(Response::new(wire::NativePrepared {
+            window_json,
+            result_json: serde_json::to_vec(&intent)
+                .map_err(|_| Status::internal("encode native write intent"))?,
+        }))
+    }
+
+    async fn write_window(
+        &self,
+        request: Request<wire::NativeWriteWindow>,
+    ) -> Result<Response<wire::StorageResult>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let operation = super::uuid(&input.operation_id)?;
+        let upload = serde_json::from_slice(&input.input_json)
+            .map_err(|_| Status::invalid_argument("invalid native upload request"))?;
+        let plan = bounded(self.app.native_storage.node_write_window(
+            &node,
+            run,
+            &upload,
+            operation,
+            input.sequence,
+            1,
+            0,
+        ))
+        .await?;
+        Ok(Response::new(wire::StorageResult {
+            result_json: serde_json::to_vec(&plan)
+                .map_err(|_| Status::internal("encode native write window"))?,
+        }))
+    }
+
+    async fn advance_window(
+        &self,
+        request: Request<wire::NativeAdvance>,
+    ) -> Result<Response<wire::NativeAdvanced>, Status> {
+        let node = identity(&request)?;
+        let wide = request.extensions().get::<Coalesce>().is_some_and(|c| c.0);
+        let input = request.into_inner();
+        let next = input
+            .next
+            .ok_or_else(|| Status::invalid_argument("missing next window"))?;
+        let run = super::read::run(next.run)?;
+        let operation = super::uuid(&next.operation_id)?;
+        let upload = serde_json::from_slice(&next.input_json)
+            .map_err(|_| Status::invalid_argument("invalid native upload request"))?;
+        let completed: Vec<model::storage_transfer::Completion> =
+            serde_json::from_slice(&input.receipts_json)
+                .map_err(|_| Status::invalid_argument("invalid native receipts"))?;
+        let previous = next
+            .sequence
+            .checked_sub(1)
+            .ok_or_else(|| Status::invalid_argument("invalid next sequence"))?;
+        if completed.is_empty()
+            || !completed
+                .iter()
+                .any(|c| c.receipt.receipt.header.sequence == previous)
+            || completed
+                .iter()
+                .any(|c| c.receipt.receipt.header.sequence > previous)
+        {
+            return Err(Status::invalid_argument(
+                "receipts do not precede the next window",
+            ));
+        }
+        bounded(
+            self.app
+                .native_storage
+                .node_accept(&node, run, &upload, operation, &completed),
+        )
+        .await?;
+        #[cfg(feature = "fault-injection")]
+        crate::faults::point("native-window-accepted").await;
+        let next = bounded(self.app.native_storage.node_write_window(
+            &node,
+            run,
+            &upload,
+            operation,
+            next.sequence,
+            if wide { input.desired } else { 1 },
+            input.sequence_ms,
+        ))
+        .await;
+        // The previous transaction is durable even when allocation must be retried.
+        let window_json = match next {
+            Ok(plan) => {
+                serde_json::to_vec(&plan).map_err(|_| Status::internal("encode next window"))?
+            }
+            Err(_) => Vec::new(),
+        };
+        Ok(Response::new(wire::NativeAdvanced {
+            accepted_through: previous,
+            window_json,
+        }))
+    }
+
+    async fn accept_upload(
+        &self,
+        request: Request<wire::NativeUploadResult>,
+    ) -> Result<Response<wire::StorageResult>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let operation = super::uuid(&input.operation_id)?;
+        let upload = serde_json::from_slice(&input.input_json)
+            .map_err(|_| Status::invalid_argument("invalid native upload request"))?;
+        let completed: Vec<_> = serde_json::from_slice(&input.receipts_json)
+            .map_err(|_| Status::invalid_argument("invalid native upload receipts"))?;
+        bounded(
+            self.app
+                .native_storage
+                .node_accept(&node, run, &upload, operation, &completed),
+        )
+        .await?;
+        Ok(Response::new(wire::StorageResult {
+            result_json: Vec::new(),
+        }))
+    }
+
+    async fn renew_upload(
+        &self,
+        request: Request<wire::NativeReadRenewal>,
+    ) -> Result<Response<wire::StorageRequest>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let access = serde_json::from_slice(&input.access_json)
+            .map_err(|_| Status::invalid_argument("invalid native upload access"))?;
+        let grant = serde_json::from_slice(&input.grant_json)
+            .map_err(|_| Status::invalid_argument("invalid storage authority"))?;
+        let grant = bounded(
+            self.app
+                .native_storage
+                .renew_write(&node, run, &access, &grant),
+        )
+        .await?;
+        Ok(Response::new(wire::StorageRequest {
+            grant_json: serde_json::to_vec(&grant)
+                .map_err(|_| Status::internal("encode storage authority"))?,
+        }))
+    }
+
+    async fn read(
+        &self,
+        request: Request<wire::NativeReadRequest>,
+    ) -> Result<Response<wire::NativeReadReply>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let mut request: crate::model::storage_native::access::ReadRequest =
+            serde_json::from_slice(&input.request_json)
+                .map_err(|_| Status::invalid_argument("invalid native read request"))?;
+        request.first = input
+            .first_window_json
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|_| Status::invalid_argument("invalid first read window"))?;
+        let plan = bounded(self.app.native_storage.node_read(&node, run, &request)).await?;
+        Ok(Response::new(wire::NativeReadReply {
+            plan_json: serde_json::to_vec(&plan)
+                .map_err(|_| Status::internal("encode native read plan"))?,
+        }))
+    }
+
+    async fn renew_read(
+        &self,
+        request: Request<wire::NativeReadRenewal>,
+    ) -> Result<Response<wire::StorageRequest>, Status> {
+        let node = identity(&request)?;
+        let input = request.into_inner();
+        let run = super::read::run(input.run)?;
+        let access = serde_json::from_slice(&input.access_json)
+            .map_err(|_| Status::invalid_argument("invalid native read access"))?;
+        let grant = serde_json::from_slice(&input.grant_json)
+            .map_err(|_| Status::invalid_argument("invalid storage authority"))?;
+        let grant = bounded(
+            self.app
+                .native_storage
+                .renew_read(&node, run, &access, &grant),
+        )
+        .await?;
+        Ok(Response::new(wire::StorageRequest {
+            grant_json: serde_json::to_vec(&grant)
+                .map_err(|_| Status::internal("encode storage authority"))?,
+        }))
+    }
+}
+
+pub(super) fn failure(error: anyhow::Error) -> Status {
+    use model::Error;
+    tracing::debug!(?error, "node operation failed");
+    let mut status = match model::error(&error) {
+        Some(Error::NodeAuthentication) => {
+            Status::unauthenticated("invalid node identity or credential")
+        }
+        Some(Error::NodeInactive) => Status::permission_denied("node or deployment is inactive"),
+        Some(Error::NodeConflict) => Status::aborted("node is owned by another boot or session"),
+        Some(Error::NodeExpired) => Status::failed_precondition("node run is expired or retired"),
+        Some(Error::SourceUnavailable) => {
+            Status::failed_precondition("read source or payload revision is unavailable")
+        }
+        Some(Error::NodeSourcePending) => {
+            let mut status = Status::failed_precondition("node read source is not shared yet");
+            status
+                .metadata_mut()
+                .insert("mokyu-retryable", "source-pending".parse().unwrap());
+            status
+        }
+        Some(Error::NodeLimit) => {
+            Status::resource_exhausted("node boot history is full; rotate its credential")
+        }
+        Some(Error::NodeReadLimit) => {
+            Status::resource_exhausted("node read exceeds its resource or message budget")
+        }
+        Some(Error::NodeWriteLimit) => Status::resource_exhausted("node write capacity is full"),
+        Some(Error::NodeWorkLimit) => {
+            Status::resource_exhausted("node work exceeds its resource or message budget")
+        }
+        Some(reason @ (Error::NodeWriteBusy | Error::ChunkBusy | Error::StorageCopiesPending)) => {
+            let mut status = Status::resource_exhausted(reason.to_string());
+            status
+                .metadata_mut()
+                .insert("mokyu-retryable", "write-capacity".parse().unwrap());
+            status
+        }
+        Some(Error::NodeOperationExpired) => {
+            Status::failed_precondition("node operation is outside its admission window")
+        }
+        Some(Error::NodeOperationConflict) => {
+            Status::already_exists("node operation parameters changed")
+        }
+        Some(Error::NodeOperationMissing) => Status::not_found("node operation was not found"),
+        Some(Error::StorageObjectMissing) => {
+            let mut status = Status::not_found("native storage object was not found");
+            status
+                .metadata_mut()
+                .insert("mokyu-storage", "object-missing".parse().unwrap());
+            status
+        }
+        Some(Error::RedundancyBacklog) => {
+            Status::resource_exhausted("redundancy pending key limit reached")
+        }
+        Some(Error::QuotaExceeded) => Status::resource_exhausted("storage quota exceeded"),
+        Some(Error::OperationAborted) => Status::aborted("operation was aborted"),
+        Some(Error::NodeReadBusy) => {
+            let mut status = Status::resource_exhausted("node read capacity is busy");
+            status
+                .metadata_mut()
+                .insert("mokyu-retryable", "read-capacity".parse().unwrap());
+            status
+        }
+        _ if error.is::<crate::model::node_tail::Pending>() => {
+            let mut status = Status::failed_precondition("multipart tail is not shared yet");
+            status
+                .metadata_mut()
+                .insert("mokyu-retryable", "multipart-tail".parse().unwrap());
+            status
+        }
+        _ if error.downcast_ref::<s3s::S3Error>().is_some() => {
+            let code = error.downcast_ref::<s3s::S3Error>().unwrap().code();
+            match code {
+                s3s::S3ErrorCode::AccessDenied => Status::permission_denied("access denied"),
+                s3s::S3ErrorCode::NoSuchBucket => Status::not_found("bucket was not found"),
+                s3s::S3ErrorCode::NoSuchKey => Status::not_found("object was not found"),
+                s3s::S3ErrorCode::NoSuchUpload => Status::not_found("upload was not found"),
+                s3s::S3ErrorCode::NotImplemented => {
+                    Status::unimplemented("operation is unsupported")
+                }
+                s3s::S3ErrorCode::ServiceUnavailable => {
+                    Status::unavailable("storage is temporarily unavailable")
+                }
+                s3s::S3ErrorCode::SlowDown => Status::resource_exhausted("write admission is busy"),
+                s3s::S3ErrorCode::InvalidBucketState => {
+                    Status::failed_precondition("bucket cannot accept writes")
+                }
+                s3s::S3ErrorCode::OperationAborted => Status::aborted("operation was aborted"),
+                s3s::S3ErrorCode::PreconditionFailed => {
+                    Status::failed_precondition("write condition failed")
+                }
+                s3s::S3ErrorCode::IncompleteBody => {
+                    Status::failed_precondition("write body is incomplete")
+                }
+                s3s::S3ErrorCode::InvalidArgument
+                | s3s::S3ErrorCode::InvalidRequest
+                | s3s::S3ErrorCode::EntityTooLarge
+                | s3s::S3ErrorCode::EntityTooSmall
+                | s3s::S3ErrorCode::InvalidPart
+                | s3s::S3ErrorCode::InvalidPartOrder
+                | s3s::S3ErrorCode::BadDigest => Status::invalid_argument("invalid node request"),
+                _ => Status::unavailable("control operation is unavailable"),
+            }
+        }
+        _ if error
+            .downcast_ref::<sqlx::Error>()
+            .and_then(sqlx::Error::as_database_error)
+            .and_then(|error| error.code())
+            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014")) =>
+        {
+            Status::resource_exhausted("control database is busy")
+        }
+        _ => {
+            let database_code = error
+                .downcast_ref::<sqlx::Error>()
+                .and_then(sqlx::Error::as_database_error)
+                .and_then(|error| error.code());
+            let column = match error.downcast_ref::<sqlx::Error>() {
+                Some(sqlx::Error::ColumnDecode { index, .. }) => Some(index.as_str()),
+                _ => None,
+            };
+            tracing::warn!(?database_code, column, "node RPC database operation failed");
+            Status::unavailable("control operation is unavailable")
+        }
+    };
+    let business = match model::error(&error) {
+        Some(Error::RedundancyBacklog) => Some("SlowDown"),
+        Some(Error::QuotaExceeded) => Some("QuotaExceeded"),
+        Some(Error::OperationAborted) => Some("OperationAborted"),
+        _ => error
+            .downcast_ref::<s3s::S3Error>()
+            .and_then(|error| match error.code() {
+                s3s::S3ErrorCode::AccessDenied => Some("AccessDenied"),
+                s3s::S3ErrorCode::NoSuchBucket => Some("NoSuchBucket"),
+                s3s::S3ErrorCode::NoSuchKey => Some("NoSuchKey"),
+                s3s::S3ErrorCode::InvalidBucketState => Some("InvalidBucketState"),
+                s3s::S3ErrorCode::OperationAborted => Some("OperationAborted"),
+                s3s::S3ErrorCode::PreconditionFailed => Some("PreconditionFailed"),
+                s3s::S3ErrorCode::IncompleteBody => Some("IncompleteBody"),
+                s3s::S3ErrorCode::NoSuchUpload => Some("NoSuchUpload"),
+                s3s::S3ErrorCode::NotImplemented => Some("NotImplemented"),
+                s3s::S3ErrorCode::ServiceUnavailable => Some("ServiceUnavailable"),
+                s3s::S3ErrorCode::SlowDown => Some("SlowDown"),
+                s3s::S3ErrorCode::InvalidArgument => Some("InvalidArgument"),
+                s3s::S3ErrorCode::InvalidRequest => Some("InvalidRequest"),
+                s3s::S3ErrorCode::EntityTooLarge => Some("EntityTooLarge"),
+                s3s::S3ErrorCode::EntityTooSmall => Some("EntityTooSmall"),
+                s3s::S3ErrorCode::InvalidPart => Some("InvalidPart"),
+                s3s::S3ErrorCode::InvalidPartOrder => Some("InvalidPartOrder"),
+                s3s::S3ErrorCode::BadDigest => Some("BadDigest"),
+                _ => None,
+            }),
+    };
+    if let Some(code) = business {
+        status
+            .metadata_mut()
+            .insert("mokyu-s3-code", code.parse().unwrap());
+    }
+    status
+}
 
 #[tonic::async_trait]
 impl NodeObjects for Service {
@@ -672,6 +1211,8 @@ fn state(snapshot: &session::Snapshot) -> wire::NodeState {
     wire::NodeState {
         deployment_mode: snapshot.mode.clone(),
         mode_revision: snapshot.mode_revision as u64,
+        handoff_revision: snapshot.handoff_revision as u64,
+        storage_closed: snapshot.storage_closed,
         maintenance: snapshot.maintenance,
         native_pending: snapshot.native_pending,
         work_pending: snapshot.work_pending,
@@ -692,6 +1233,45 @@ fn state(snapshot: &session::Snapshot) -> wire::NodeState {
 
 #[tonic::async_trait]
 impl NodeControl for Service {
+    async fn resolve_peer(
+        &self,
+        request: Request<wire::PeerQuery>,
+    ) -> Result<Response<wire::PeerReply>, Status> {
+        let caller = identity(&request)?;
+        let input = request.into_inner();
+        let id = Uuid::parse_str(&input.node_id)
+            .map_err(|_| Status::invalid_argument("invalid peer identity"))?;
+        if !input.certificate_json.is_empty() {
+            let certificate: crate::cluster::certificate::Certificate =
+                serde_json::from_slice(&input.certificate_json)
+                    .map_err(|_| Status::invalid_argument("invalid peer certificate"))?;
+            if certificate.claims.node_id != id
+                || certificate.claims.deployment_id != caller.deployment_id
+            {
+                return Err(Status::permission_denied("peer identity mismatch"));
+            }
+            self.app
+                .node_sessions
+                .transport_identity(&certificate.claims, &self.app.secrets.credential_key)
+                .await
+                .map_err(|_| Status::permission_denied("peer identity is inactive"))?;
+            return Ok(Response::new(wire::PeerReply {
+                endpoint_json: vec![],
+            }));
+        }
+        let endpoint = self
+            .app
+            .node_sessions
+            .node_endpoint(id)
+            .await
+            .map_err(|_| Status::unavailable("peer directory unavailable"))?
+            .ok_or_else(|| Status::not_found("peer has no current endpoint"))?;
+        Ok(Response::new(wire::PeerReply {
+            endpoint_json: serde_json::to_vec(&endpoint)
+                .map_err(|_| Status::internal("invalid node directory record"))?,
+        }))
+    }
+
     async fn probe(
         &self,
         request: Request<wire::LatencyProbe>,
@@ -909,6 +1489,10 @@ impl Service {
         if hello.protocol != PROTOCOL {
             return Err(Status::unimplemented("unsupported node protocol"));
         }
+        if let Some(region) = &hello.region {
+            crate::config::storage::label(region, "region")
+                .map_err(|_| Status::invalid_argument("invalid node region"))?;
+        }
         if hello.previous_epoch > i64::MAX as u64 {
             return Err(Status::invalid_argument("invalid node epoch"));
         }
@@ -957,23 +1541,27 @@ impl Service {
             .ok_or_else(|| Status::unavailable("control identity is unavailable"))?
             .node_id
             .to_string();
+        let mut handoff = app.control_admission.subscribe();
         let stream = async_stream::try_stream! {
+            let probe_ticket = || super::latency::probe_token(&app.secrets.credential_key.material, &node, chrono::Utc::now().timestamp().div_euclid(60)).as_bytes().to_vec();
             let run = snapshot.run;
             let epoch = snapshot.epoch;
             yield wire::SessionReply { message: Some(wire::session_reply::Message::Welcome(wire::Welcome {
                 run: Some(wire::Run { boot_id: run.boot.to_string(), fence: run.fence.to_string() }),
-                epoch: epoch as u64, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)), control_id, region: app.config.instance.region.clone(),
+                epoch: epoch as u64, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)), control_id, region: app.config.instance.region.clone(), probe_ticket:probe_ticket(), control_time_us:chrono::Utc::now().timestamp_micros(),
             })) };
-            let mut sent_hints = crate::cluster::notifications::Hints::default();
-            let mut pending = false;
-            let mut next_notice = tokio::time::Instant::now();
-            let mut deadline = next_notice + Duration::from_secs(30);
+            let mut hints = crate::cluster::notifications::Hints::default();
+            let mut schedule = super::notifications::HintSchedule::default();
+            let mut policy = super::latency::Policy::initial(hello.region.as_deref(), app.config.instance.region.as_deref());
+            let mut deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let mut outstanding = std::collections::HashMap::new();
             let mut last_ping = 0;
             loop {
+                let due = schedule.deadline(&hints, policy, tokio::time::Instant::now());
                 let receipt_deadline = outstanding.values().copied().min().unwrap_or(deadline);
                 let next = tokio::select! {
                     biased;
+                    _ = async { let _ = handoff.wait_for(|closed| *closed).await; } => Err(Status::unavailable("control is preparing to go offline")),
                     _ = tokio::time::sleep_until(deadline) => Err(Status::deadline_exceeded("node heartbeat timed out")),
                     _ = tokio::time::sleep_until(receipt_deadline), if !outstanding.is_empty() => Err(Status::deadline_exceeded("node notification receipt timed out")),
                     next = incoming.message() => next,
@@ -997,19 +1585,17 @@ impl Service {
                         yield wire::SessionReply { message: Some(wire::session_reply::Message::Notice(wire::Notice { reset: true, ..Default::default() })) };
                         continue;
                     }
-                    _ = tokio::time::sleep_until(next_notice), if pending => {
-                        pending = false;
-                        next_notice = tokio::time::Instant::now() + Duration::from_secs(1);
-                        let hints = notifications.hints.borrow_and_update().clone();
-                        let settings = hints.settings.iter().filter(|(section, revision)| sent_hints.settings.get(*section) != Some(*revision)).filter_map(|(name, revision)| Some(wire::Revision { section:super::section(name)? as i32, revision:*revision as u64 })).collect();
-                        let notice = wire::Notice { state_changed:hints.state != sent_hints.state, work_available:hints.work != sent_hints.work, settings, ..Default::default() };
-                        sent_hints = hints;
+                    _ = tokio::time::sleep_until(due.unwrap_or(deadline)), if due.is_some() => {
+                        let notice = schedule.take(&hints, policy, tokio::time::Instant::now());
+                        if notice.work_available {
+                            app.notifications.work_notice();
+                            tracing::trace!(target:"mokyu::rpc::timing", node=%node.node_id, ?policy, "work notice sent");
+                        }
                         yield wire::SessionReply { message: Some(wire::session_reply::Message::Notice(notice)) };
                         continue;
                     }
                     _ = notifications.hints.changed() => {
-                        notifications.hints.borrow_and_update();
-                        pending = true;
+                        hints = notifications.hints.borrow_and_update().clone();
                         continue;
                     }
                 }?;
@@ -1049,12 +1635,13 @@ impl Service {
                 if !pulse.renew_run {
                     if pulse.draining { Err(Status::invalid_argument("draining requires run renewal"))?; }
                     let (remaining,grants) = bounded(app.node_sessions.maintain_session(&node,&app.secrets.credential_key,run,epoch,pulse.sequence as i64,resources)).await?;
-                    yield wire::SessionReply { message:Some(wire::session_reply::Message::Pulse(wire::PulseReply { sequence:pulse.sequence, valid_for_ms:remaining as u64, state:None, grants:grants.into_iter().map(super::read::grant_result).collect() })) };
+                    yield wire::SessionReply { message:Some(wire::session_reply::Message::Pulse(wire::PulseReply { sequence:pulse.sequence, valid_for_ms:remaining as u64, state:None, probe_ticket:probe_ticket(), grants:grants.into_iter().map(super::read::grant_result).collect() })) };
                     continue;
                 }
                 let snapshot = bounded(app.node_sessions.pulse_session(&node, &app.secrets.credential_key, run, epoch, pulse.sequence as i64, pulse.draining, resources)).await?;
+                policy = super::latency::Policy::from_code(pulse.latency_policy);
                 yield wire::SessionReply { message: Some(wire::session_reply::Message::Pulse(wire::PulseReply {
-                    sequence: pulse.sequence, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)),
+                    sequence: pulse.sequence, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)), probe_ticket:probe_ticket(),
                     grants: snapshot.grants.into_iter().map(super::read::grant_result).collect(),
                 })) };
             }
@@ -1182,11 +1769,23 @@ impl NodeMultipart for Service {
     ) -> Result<Response<wire::WriteReply>, Status> {
         let node = data_identity(&request)?;
         let input = super::multipart::begin_complete(request.into_inner())?;
-        let reply = bounded(self.app.node_writes.begin_write(
-            &node,
-            &self.app.secrets.credential_key,
-            input,
-        ))
+        let reply = bounded(async {
+            let result = self
+                .app
+                .node_writes
+                .begin_write(&node, &self.app.secrets.credential_key, input)
+                .await;
+            if let Err(error) = &result
+                && let Some(pending) = error.downcast_ref::<crate::model::node_tail::Pending>()
+            {
+                for &owner in &pending.0 {
+                    self.app
+                        .notifications
+                        .hint(&crate::model::notification::Signal::OwnerReady(owner));
+                }
+            }
+            result
+        })
         .await?;
         #[cfg(feature = "fault-injection")]
         crate::faults::point("node-completion-started").await;
@@ -1283,10 +1882,31 @@ mod tests {
                 tonic::Code::NotFound,
                 "NoSuchKey",
             ),
+            (
+                s3s::s3_error!(NotImplemented).into(),
+                tonic::Code::Unimplemented,
+                "NotImplemented",
+            ),
         ] {
             let status = failure(error);
             assert_eq!(status.code(), code);
             assert_eq!(status.metadata().get("mokyu-s3-code").unwrap(), business);
+            let wrapped = object_store::Error::Generic {
+                store: "Mokyu",
+                source: Box::new(status.clone()),
+            };
+            assert_eq!(
+                crate::node::delivery::error(wrapped.into()).code().as_str(),
+                business
+            );
+            let wrapped = object_store::Error::Generic {
+                store: "Mokyu",
+                source: Box::new(status),
+            };
+            assert_eq!(
+                crate::app::internal(wrapped.into()).code().as_str(),
+                business
+            );
         }
         let status = failure(model::Error::NodeWriteLimit.into());
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
@@ -1477,13 +2097,25 @@ impl NodeWork for Service {
         request: Request<wire::WorkRequest>,
     ) -> Result<Response<wire::WorkReply>, Status> {
         let node = identity(&request)?;
-        let input = super::work::exchange(request.into_inner())?;
+        let mut input = super::work::exchange(request.into_inner())?;
+        // Remote collection shares the local readers' and writers' publication boundary.
+        let _coord = if input.class == 0 && input.max_items > 0 {
+            Some(self.app.coord.lock().await)
+        } else {
+            None
+        };
+        let claiming = input.max_items > 0;
+        input.protected = self.app.active.lock().unwrap().keys().copied().collect();
         let value = bounded(self.app.node_work.exchange_work(
             &node,
             &self.app.secrets.credential_key,
             input,
         ))
         .await?;
+        if claiming && value.plan.is_none() {
+            self.app.notifications.empty_claim();
+        }
+        tracing::trace!(target:"mokyu::rpc::timing", node=%node.node_id, operation=%value.operation, assigned=value.plan.is_some(), "work exchange completed");
         if value.wake_shared {
             self.app.work_queued();
         }
@@ -1491,144 +2123,4 @@ impl NodeWork for Service {
         crate::faults::point("node-work-exchanged").await;
         Ok(Response::new(super::work::reply(value)?))
     }
-}
-
-pub(super) fn failure(error: anyhow::Error) -> Status {
-    use model::Error;
-    let mut status = match model::error(&error) {
-        Some(Error::NodeAuthentication) => {
-            Status::unauthenticated("invalid node identity or credential")
-        }
-        Some(Error::NodeInactive) => Status::permission_denied("node or deployment is inactive"),
-        Some(Error::NodeConflict) => Status::aborted("node is owned by another boot or session"),
-        Some(Error::NodeExpired) => Status::failed_precondition("node run is expired or retired"),
-        Some(Error::SourceUnavailable) => {
-            Status::failed_precondition("read source or payload revision is unavailable")
-        }
-        Some(Error::NodeSourcePending) => {
-            let mut status = Status::failed_precondition("node read source is not shared yet");
-            status
-                .metadata_mut()
-                .insert("mokyu-retryable", "source-pending".parse().unwrap());
-            status
-        }
-        Some(Error::NodeLimit) => {
-            Status::resource_exhausted("node boot history is full; rotate its credential")
-        }
-        Some(Error::NodeReadLimit) => {
-            Status::resource_exhausted("node read exceeds its resource or message budget")
-        }
-        Some(Error::NodeWriteLimit) => Status::resource_exhausted("node write capacity is full"),
-        Some(Error::NodeWorkLimit) => {
-            Status::resource_exhausted("node work exceeds its resource or message budget")
-        }
-        Some(Error::NodeWriteBusy | Error::ChunkBusy) => {
-            let mut status = Status::resource_exhausted("node write capacity is busy");
-            status
-                .metadata_mut()
-                .insert("mokyu-retryable", "write-capacity".parse().unwrap());
-            status
-        }
-        Some(Error::NodeOperationExpired) => {
-            Status::failed_precondition("node operation is outside its admission window")
-        }
-        Some(Error::NodeOperationConflict) => {
-            Status::already_exists("node operation parameters changed")
-        }
-        Some(Error::NodeOperationMissing) => Status::not_found("node operation was not found"),
-        Some(Error::RedundancyBacklog) => {
-            Status::resource_exhausted("redundancy pending key limit reached")
-        }
-        Some(Error::QuotaExceeded) => Status::resource_exhausted("storage quota exceeded"),
-        Some(Error::OperationAborted) => Status::aborted("operation was aborted"),
-        Some(Error::NodeReadBusy) => {
-            let mut status = Status::resource_exhausted("node read capacity is busy");
-            status
-                .metadata_mut()
-                .insert("mokyu-retryable", "read-capacity".parse().unwrap());
-            status
-        }
-        _ if error.downcast_ref::<s3s::S3Error>().is_some() => {
-            let code = error.downcast_ref::<s3s::S3Error>().unwrap().code();
-            match code {
-                s3s::S3ErrorCode::AccessDenied => Status::permission_denied("access denied"),
-                s3s::S3ErrorCode::NoSuchBucket => Status::not_found("bucket was not found"),
-                s3s::S3ErrorCode::NoSuchKey => Status::not_found("object was not found"),
-                s3s::S3ErrorCode::NoSuchUpload => Status::not_found("upload was not found"),
-                s3s::S3ErrorCode::SlowDown => {
-                    Status::resource_exhausted("multipart admission is busy")
-                }
-                s3s::S3ErrorCode::InvalidBucketState => {
-                    Status::failed_precondition("bucket cannot accept writes")
-                }
-                s3s::S3ErrorCode::OperationAborted => Status::aborted("operation was aborted"),
-                s3s::S3ErrorCode::PreconditionFailed => {
-                    Status::failed_precondition("write condition failed")
-                }
-                s3s::S3ErrorCode::IncompleteBody => {
-                    Status::failed_precondition("write body is incomplete")
-                }
-                s3s::S3ErrorCode::InvalidArgument
-                | s3s::S3ErrorCode::InvalidRequest
-                | s3s::S3ErrorCode::EntityTooLarge
-                | s3s::S3ErrorCode::EntityTooSmall
-                | s3s::S3ErrorCode::InvalidPart
-                | s3s::S3ErrorCode::InvalidPartOrder
-                | s3s::S3ErrorCode::BadDigest => Status::invalid_argument("invalid node request"),
-                _ => Status::unavailable("control operation is unavailable"),
-            }
-        }
-        _ if error
-            .downcast_ref::<sqlx::Error>()
-            .and_then(sqlx::Error::as_database_error)
-            .and_then(|error| error.code())
-            .is_some_and(|code| matches!(code.as_ref(), "55P03" | "57014")) =>
-        {
-            Status::resource_exhausted("control database is busy")
-        }
-        _ => {
-            let database_code = error
-                .downcast_ref::<sqlx::Error>()
-                .and_then(sqlx::Error::as_database_error)
-                .and_then(|error| error.code());
-            let column = match error.downcast_ref::<sqlx::Error>() {
-                Some(sqlx::Error::ColumnDecode { index, .. }) => Some(index.as_str()),
-                _ => None,
-            };
-            tracing::warn!(?database_code, column, "node RPC database operation failed");
-            Status::unavailable("control operation is unavailable")
-        }
-    };
-    let business = match model::error(&error) {
-        Some(Error::RedundancyBacklog) => Some("SlowDown"),
-        Some(Error::QuotaExceeded) => Some("QuotaExceeded"),
-        Some(Error::OperationAborted) => Some("OperationAborted"),
-        _ => error
-            .downcast_ref::<s3s::S3Error>()
-            .and_then(|error| match error.code() {
-                s3s::S3ErrorCode::AccessDenied => Some("AccessDenied"),
-                s3s::S3ErrorCode::NoSuchBucket => Some("NoSuchBucket"),
-                s3s::S3ErrorCode::NoSuchKey => Some("NoSuchKey"),
-                s3s::S3ErrorCode::InvalidBucketState => Some("InvalidBucketState"),
-                s3s::S3ErrorCode::OperationAborted => Some("OperationAborted"),
-                s3s::S3ErrorCode::PreconditionFailed => Some("PreconditionFailed"),
-                s3s::S3ErrorCode::IncompleteBody => Some("IncompleteBody"),
-                s3s::S3ErrorCode::NoSuchUpload => Some("NoSuchUpload"),
-                s3s::S3ErrorCode::SlowDown => Some("SlowDown"),
-                s3s::S3ErrorCode::InvalidArgument => Some("InvalidArgument"),
-                s3s::S3ErrorCode::InvalidRequest => Some("InvalidRequest"),
-                s3s::S3ErrorCode::EntityTooLarge => Some("EntityTooLarge"),
-                s3s::S3ErrorCode::EntityTooSmall => Some("EntityTooSmall"),
-                s3s::S3ErrorCode::InvalidPart => Some("InvalidPart"),
-                s3s::S3ErrorCode::InvalidPartOrder => Some("InvalidPartOrder"),
-                s3s::S3ErrorCode::BadDigest => Some("BadDigest"),
-                _ => None,
-            }),
-    };
-    if let Some(code) = business {
-        status
-            .metadata_mut()
-            .insert("mokyu-s3-code", code.parse().unwrap());
-    }
-    status
 }

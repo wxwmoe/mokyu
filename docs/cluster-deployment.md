@@ -4,6 +4,8 @@ Mokyu 可部署一个主容器，或在 PostgreSQL 上部署多个平等的 cont
 
 ## 单主控群集
 
+没有桶、对象或 local/S3 后端的空部署，可以保持维护状态进入群集模式，先完成 [storage 登记与群集配置](storage-clusters.md)。启用原生后端并通过写入和读回检查后即可退出维护。跨节点 Multipart 默认把暂存数据写到桶的后端。
+
 `single_control` 的英文名称是 **Single Control Cluster**。一个主容器运行 `mokyu`，负责管理、S3、公共读和元数据。PostgreSQL、MySQL、MariaDB 或 SQLite 均可作为元数据库。主容器以独占运行权访问它，远端 data、worker 和 node 使用`control_url` 发现控制面，通过节点端口通信，使用 S3 或 Mokyu 存储群集。
 
 | 已接入的远端角色 | 接受数据流量 | 处理共享后台任务 |
@@ -18,7 +20,7 @@ Mokyu 可部署一个主容器，或在 PostgreSQL 上部署多个平等的 cont
 
 ### 切入与回切
 
-1. 将本地正式存储上的对象迁到共享 S3。移除所有 local 后端定义，包括已停用的定义。将 `uploads.staging_storage_id` 指向启用并可用的 S3 后端，排空活动读写、分片和未完成任务。
+1. 将本地正式存储上的对象迁到可用的共享后端。移除所有 local 后端定义，包括已停用的定义。排空活动读写、分片和未完成任务。新上传默认使用桶后端暂存尾块，需要单独暂存时才设置 `uploads.staging_storage_id`。
 2. 在主容器通过本机 CLI 执行 `mokyu cli maintenance enable` 和 `mokyu cli cluster mode single_control`。随后重启同一个 `mokyu` 主容器，保留数据库、持久目录和部署密钥。用 `mokyu cli status` 核对模式和修订，再执行 `mokyu cli maintenance disable`。
 3. 通过本机 CLI 执行 `mokyu cli cluster create worker-1 worker`，将输出仅保存到该节点的 `node.json`。配置 `instance.control_url` 后启动 `mokyu worker`。data 与 node 使用对应角色。Web 服务页可查看主容器职责、远端登记数、就绪能力和最近报告。`cluster status`、`cluster nodes` 提供相同部署的命令行视图。
 4. 退役节点时先转移流量并排空唯一文件、写入及受保护读取，停止节点，执行 `mokyu cli cluster release worker-1 --confirm`。离线时若仍有唯一副本，恢复原身份和目录以完成排空。回切时先释放全部远端，开启维护，执行 `mokyu cli cluster mode single`，重启主容器，退出维护并读回已有对象。
@@ -28,8 +30,9 @@ PostgreSQL 还支持多控制节点的 `cluster`。两种群集之间切换时�
 ## 拓扑与配置
 
 ```text
-节点发现    data / worker / node -> control.example.com -> control:9002
-运行 RPC    data / worker / node -> control:9003（node_url）
+节点发现    data / worker / node / storage -> control.example.com -> control:9002
+运行 RPC    data / worker / node / storage -> control:9003（node_url）
+节点传输    data / node <-> data / node / storage:9003（node_url）
 后端读写    获准的数据节点 -> 桶配置的 S3 后端
 元数据      control-a / control-b -> PostgreSQL
 
@@ -45,9 +48,9 @@ Management -> control.example.com -> control:9002
 | `mokyu worker` | control_url、本机预算和数据目录、预创建 node.json | 执行来源已在共享后端就绪的后台工作；本机 status |
 | `mokyu node` | control_url、本机预算和数据目录、预创建 node.json | node (data + worker)：同时提供 data 与 worker 的能力，共用一份身份、会话、目录与资源预算；本机 status |
 
-每个进程使用独立配置和持久 data 目录。control 使用 [`config.example.toml`](../config.example.toml)，data/worker/node 使用 [`config.node.example.toml`](../config.node.example.toml)。节点禁止配置 database、replica_database、deployment_key 和数据库连接预算；名称由预创建身份确定。数据库只需允许 control 访问。后端 S3 应允许相应节点直接访问。
+每个进程使用独立配置和持久 data 目录。control 使用 [`config.example.toml`](../config.example.toml)，data/worker/node 使用 [`config.node.example.toml`](../config.node.example.toml)，storage 使用 [`config.storage.example.toml`](../config.storage.example.toml)。节点禁止配置 database、replica_database、deployment_key 和数据库连接预算；名称由预创建身份确定。数据库只需允许 control 访问。后端 S3 或原生 storage 应允许相应节点直接访问。
 
-data、node 及各 control 配置可由对端直接拨号的 `instance.node_url` 和本机 `instance.listen_node`。纯 worker 可仅发起出站连接。远端容器的本机状态与 CLI 默认监听 `127.0.0.1:9002`。
+data、node、storage 及各 control 配置可由对端直接拨号的 `instance.node_url` 和本机 `instance.listen_node`。纯 worker 可仅发起出站连接。远端容器的本机状态与 CLI 默认监听 `127.0.0.1:9002`。
 
 control 执行 usage、桶 purge 和历史清理等数据库任务。普通共享任务由 worker 或 node 执行；依赖 data/node 本机文件的上传、转换和处理任务只交给所属节点，断线或租约过期也不会转派。只有所需来源全部在共享后端就绪并确认后，后续工作才能作为共享任务领取；多个 control 通过持久任务租约协调。数据库高可用、主备切换及旧主库隔离由部署环境负责。
 
@@ -76,7 +79,7 @@ Nginx 可为管理、S3、公共读取以及只读宣告终止 TLS。示例使�
 
 ## 安装与启动
 
-1. 准备 PostgreSQL、单容器/control 的配置和固定部署密钥，先按[部署与恢复](deployment-and-recovery.md)完成管理员初始化、共享 S3 staging、普通 S3 storage 和桶配置。群集禁止 local storage；`uploads.staging_storage_id` 须指向启用的 S3 暂存存储。
+1. 准备 PostgreSQL、单容器/control 的配置和固定部署密钥，先按[部署与恢复](deployment-and-recovery.md)完成管理员初始化，配置共享后端（S3 或 Mokyu 存储群集）及存储桶。群集禁止 local 后端，专用 Multipart 暂存可留空。
 2. 在单容器上进入维护模式并排空工作，执行 `mokyu cli cluster mode cluster`，随后停止该进程。使用有唯一名称的配置启动 `mokyu control`；其他 control 使用同一数据库和部署密钥、各自的名称与目录。
 3. 配置 TLS 代理和 control 域名，在 control 上预创建 data/worker/node。命令只在创建或轮换时返回完整凭据，将输出直接保存到对应节点目录，不发布到日志或共享位置：
 
@@ -120,7 +123,7 @@ Nginx 可为管理、S3、公共读取以及只读宣告终止 TLS。示例使�
 
 在主容器或最后一个 control 上运行 `cluster mode MODE`。PostgreSQL 支持 `single`、`single_control` 和 `cluster`。MySQL、MariaDB 和 SQLite 支持前两项。切换前先进入维护并排空工作。
 
-1. 暂停定时维护，完成或中止上传与任务，使用 `cache flush` 排空唯一暂存。进入群集前迁移并移除 local storage、配置共享 S3 staging；回到单容器前释放其他启用节点。
+1. 暂停定时维护，完成或中止上传与任务，使用 `cache flush` 排空唯一暂存。进入群集前迁移并移除 local 存储；如果选择了专用暂存，确认其可用；回到单容器前释放其他启用节点。
 2. 停止其他进程，包括已释放但仍运行的进程；只保留执行切换的单容器/control。执行 `maintenance enable`，等待活动读写、读取租约和后台工作排空。
 3. 执行模式切换。服务在数据库独占运行权下更新部署模式，当前进程进入需要重启的状态；停止它，再按目标模式启动。
 4. 核对状态和配置，执行 `maintenance disable`，恢复维护计划并检查 `status --ready`。
@@ -134,7 +137,7 @@ Nginx 可为管理、S3、公共读取以及只读宣告终止 TLS。示例使�
 
 1. 选择迁移方式：新建 S3 storage 和目标桶，由 Web/CLI 的对象复制或移动任务迁移；或在单容器维护状态下，自行完整搬运原存储命名空间和根 `mokyu.json` 到 S3，再修改原 storage 的类型与连接参数。具体边界见[存储格式](storage-format.md#原始文件)。
 2. 自行搬迁前完成或中止 Multipart、排空待写来源及后台任务，停用公共/S3 入口和后台清理，复制后核对完整性；修改类型后重启单容器。由 Mokyu 跨存储迁移时核对任务结果，再移除原 local 桶和 storage。桶的 storage 绑定不直接更改。
-3. 配置共享 S3 暂存并移除 local storage，再用 `cluster mode single_control` 或 `cluster mode cluster` 切入目标模式。
+3. 迁移并移除 local 存储，确认桶绑定的共享后端可用，再用 `cluster mode single_control` 或 `cluster mode cluster` 切入目标模式。
 
 桶绑定的 `storage_id` 永久不变；同一 storage 的桶共享去重，不跨 storage 去重。跨 storage 的对象迁移由 Mokyu 异步任务负责复制、权限、校验和发布一致性；部署管理员负责目标容量、凭据、网络和供应商策略。
 
@@ -148,13 +151,15 @@ control 主库池至少五个连接，另有池外运行权连接；从库预算
 
 ## 备份与故障边界
 
-备份所用元数据库及其恢复日志、部署密钥、各节点持久目录及 S3 载荷，参见[部署与恢复](deployment-and-recovery.md)。元数据和正文必须属于一致的恢复边界，单独的对象存储副本不能恢复数据库、权限或密钥。
+重启后，未完成的 Multipart 保留原上传 ID。节点本地的分片文件由所属节点读取。control 启动时检查本机和共享暂存，只有确认来源缺失或内容损坏才终止对应上传。共享存储暂时不可达时，待服务恢复后可继续使用原上传 ID。
+
+备份所用元数据库及其恢复日志、部署密钥、各节点持久目录及后端载荷，参见[部署与恢复](deployment-and-recovery.md)。元数据和正文必须属于一致的恢复边界，单独的对象存储副本不能恢复数据库、权限或密钥。
 
 读取在 control 上固定对象版本和精确物理来源，NodeSession 批量续租和释放；丢失释放由 TTL 回收，超时租约不能复活。control 失联后只在已确认运行权及来源保护期限内继续已有工作，不能无限发布或读取。断线恢复重新同步权威配置、资源和任务；连接切换不直接等于业务失败或成功。
 
 对象、权限、桶路由和存储策略的变化随业务事务保存通知及目标会话代次。多 control 通过 PostgreSQL 唤醒，单主控使用本机唤醒。两种模式都从持久记录恢复未确认的投递，并向当前会话发送失效批次。节点先隔离旧授权，再确认应用，并主动刷新仍驻留的元数据；正文不随通知传输。control 退出或确认丢失可重投，旧代次退役不等于已收到通知。通知不能代替公开快照硬期限、来源检查或读取保护。
 
-已初始化节点在一次 OpenRead 中取得首窗口的对象映射、缺失的存储与解密材料、相交的 raw 页摘要及本次获授的读取名额，随后直接访问 S3。`include` 选择所需材料，`cached` 声明仍持有的修订。超出消息预算时，ReadWindow 取得后续窗口；多个区块和 raw 段在现有名额内并发。控制节点切换或重试继续核对读取身份、来源版本和期限。[节点 RPC](node-rpc.md)
+已初始化节点在一次 OpenRead 中取得首窗口的对象映射、缺失的存储与解密材料、相交的 raw 页摘要及本次获授的读取名额，随后直接访问后端存储。`include` 选择所需材料，`cached` 声明仍持有的修订。超出消息预算时，ReadWindow 取得后续窗口；多个区块和 raw 段在现有名额内并发。控制节点切换或重试继续核对读取身份、来源版本和期限。[节点 RPC](node-rpc.md)
 
 ## 节点观测
 
@@ -167,7 +172,9 @@ control 主库池至少五个连接，另有池外运行权连接；从库预算
 
 管理控制台的群集服务状态默认显示概况和节点列表，可按名称、角色、联系或工作状态筛选。默认排除已释放节点，可单独筛选查看；详情按固定 node id 展示最近报告、缓存/队列和当前任务。节点未响应与工作受限分别呈现，没有独立 worker 不被视为故障。部署配置提示使用全体相关节点的报告，不以接入 control 的修订代替群集生效情况。
 
-节点历史按 `metrics.runtime_interval` 记录，保留期沿用 `metrics.runtime_retention`。control 平等竞争短期汇总锁，每轮最多读取 4096 个有联系节点的最近两个采样；超过范围的节点仍计入预期数，并显示部分覆盖。汇总和清理受超时限制，清理每轮最多八批，每批最多一千项；失败保留已有结果，不在页面请求中补算历史。
+节点历史按 `metrics.runtime_interval` 记录，保留期沿用 `metrics.runtime_retention`。运行指标的预期节点包括已启用的 control、data、worker 和 node，每个节点只计一次。漏报或离线的节点仍计入预期数。storage 的在线成员数在存储群集页单独显示。
+
+control 平等竞争短期汇总锁，每轮最多读取 4096 个有联系的上报节点的最近两个采样。超过范围的节点仍计入预期数，并显示部分覆盖。汇总和清理受超时限制，清理每轮最多八批，每批最多一千项。失败时保留已有结果，页面请求直接读取已保存的历史。
 
 请求和后端流量先按相同节点、启动编号与单调时间计算差分，再相加；公共请求统计只计 Web/S3 数据入口，不计 control 管理流量。缓存命中率使用有效窗口的命中数之和除以查询数之和，不平均各节点百分比。不汇总节点 p95/p99。重启后的首样本和缺失基线显示未知；共享待上传和任务只从主库统计一次。各节点缓存及 RSS 为有覆盖说明的副本总和，不等于部署唯一文件量。
 

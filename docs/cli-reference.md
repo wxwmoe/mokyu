@@ -205,19 +205,32 @@ runtime settings 由所有角色共享。保存成功后响应会标记需要重
 
 ## 群集
 
+`cluster create NAME storage` 签发 storage 节点身份。`mokyu storage` 使用专用配置启动，仅提供本机 `cli status [--ready]`；其他管理命令发给 control。
+
+`storage-cluster list/create/update/members/preview/enable/state` 管理原生存储群集。`storage create NAME mokyu --cluster-id UUID --init` 创建停用的群集后端绑定。成员修改和策略更新要求 `--revision`，用法及当前能力边界见[存储群集](storage-clusters.md)。
+
+`storage-cluster repair CLUSTER_UUID FRAGMENT_UUID` 创建或续接指定分片的核验与修复任务，返回 `task_id`。健康片保持原样；确认丢失或损坏后，从有效主副本写入新片，验证完整回执后切换映射。网络或权限错误不会被当作损坏，不从备份来源读取。可通过 `task` 命令查看进度。
+
+`storage-cluster preview UUID --revision REV MEDIA...` 预览启用布局组的容量及阻塞原因；`storage-cluster health UUID` 查看已登记载荷的可读范围及保护欠账；`storage-cluster space` 查看逐组容量；`replace/move` 管理换盘，`sync/scrub/rebuild/cancel-run` 管理同步、巡检和重建，参数和停机条件见[扩容和成员维护](storage-clusters.md#扩容和成员维护)。
+
+`storage-cluster takeover NAME MEDIA_UUID...` 核对所选介质的原群集清单与历史后接管，不要求 storage 提供部署 key。`storage-cluster sources CLUSTER_UUID MEDIA_UUID [--after UUID]` 分页列出介质上可识别的恢复命名空间，返回 `entries` 和 `next`。业务目录恢复仍须核对完整发布证据，通过后端恢复入口解锁和导入，见[存储群集](storage-clusters.md#身份和恢复边界)。
+
 | 命令 | 作用与返回 |
 | --- | --- |
 | `setup token` | 生成一次性 Web 首次管理员 setup token；只输出本次明文，保存哈希和一小时有效期 |
 | `cluster status` | 返回模式和修订、已登记远端数、就绪 data/worker 数、共享任务归属及存储状态 |
 | `cluster mode single/single_control/cluster` | 在维护模式且工作已排空时切换数据库部署模式，随后必须重启；准备步骤见[模式切换](cluster-deployment.md#模式切换和恢复) |
 | `cluster nodes` | 列出节点 id、名称、角色、启用状态和最近 heartbeat |
-| `cluster create NAME data/worker/node` | 在群集模式预创建节点；仅本次返回完整 `node.json`，同名节点拒绝重复创建 |
+| `cluster handoff UUID` | 查看 data、worker 或 node 的下线状态、修订和剩余工作 |
+| `cluster handoff UUID prepare/cancel/resume --revision N` | 用查询所得修订准备下线、取消准备或恢复服务；只有状态为 `offline_ready` 才可安全下线 |
+| `cluster create NAME data/worker/node/storage` | 在群集模式预创建节点；仅本次返回完整 `node.json`，同名节点拒绝重复创建 |
+| `cluster rekey UUID --generation N` | 要求在线节点通过 RPC 轮换长期身份密钥；N 为当前凭据代次 |
 | `cluster rotate NAME --confirm` | 保留节点 UUID，递增凭据代次并返回新 `node.json`；旧凭据与会话立即失效，原任务租约被撤销 |
 | `cluster release NAME --confirm` | 安全释放节点身份并重新调度共享任务，唯一副本和受保护读取须先排空 |
 
 单容器和单主控主容器的 CLI 使用部署密钥认证。多 control 部署在 PostgreSQL 登记各 control，并在各自的数据目录保存身份。data、worker、node 和 storage 由管理员用 `cluster create` 签发身份。远端节点的本机 CLI 提供 `status`，群集管理命令在控制面执行。[节点身份与恢复](cluster-deployment.md#节点身份与恢复)
 
-创建与轮换只支持 data/worker/node，在 control 执行。将返回 JSON 保存为对应节点的 `instance.data_path/node.json`，限制为仅节点用户可读写；不要复制给其他节点。文件包含 `format=1`、`deployment_id`、`node_id`、`role`、`credential_generation` 和 `credential`；凭据不会在后续列表中返回。文件损坏、旧格式、未知字段或超过 4 KiB 时拒绝加载，需恢复正确文件或由管理员轮换凭据。
+把签发的 JSON 保存为目标节点的 `instance.data_path/node.json`，权限设为仅运行用户可读写。文件格式为 `format: 2`，包含部署信任根、本节点的静态私钥、签名身份证明和凭据。部署、节点 UUID、角色和代次在 `certificate.claims` 中。文件上限为 4 KiB。计划内使用 `cluster rekey`，节点自行持久化新材料并接续中断的轮换。远端节点身份丢失或泄露时，用 `cluster rotate` 重发并单独交付新文件。
 
 ## 后台任务
 

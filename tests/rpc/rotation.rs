@@ -23,7 +23,7 @@ async fn node_rpc_survives_connection_rotation() -> Result<()> {
     );
     let controls = Controls::new().await?;
     let context = controls
-        .context(NodeConfig::parse(&config, "data")?, "data")
+        .context(Controls::data_config(&config)?, "data")
         .await?;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());

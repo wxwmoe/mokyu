@@ -100,14 +100,25 @@ pub(in super::super) async fn change_mode(
             )
         );
         ensure!(
-            queries::active_staging()
-                .fetch_optional(&mut **tx)
+            queries::configured_stage()
+                .fetch_one(&mut **tx)
                 .await?
-                .is_some(),
-            ModeConflict("cluster mode requires an enabled S3 uploads.staging_storage_id")
+                .is_none()
+                || queries::active_staging()
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .is_some()
+                || queries::empty_storage_bootstrap()
+                    .fetch_one(&mut **tx)
+                    .await?,
+            ModeConflict("configured staging storage must be enabled or awaiting bootstrap")
         );
     }
     if mode == "single" {
+        ensure!(
+            !queries::has_storage_clusters().fetch_one(&mut **tx).await?,
+            ModeConflict("storage clusters require a clustered deployment")
+        );
         ensure!(
             !queries::node_registry::has_registered_peers()
                 .fetch_one(&mut **tx)

@@ -51,6 +51,18 @@ struct AccessReceipt {
     received: DateTime<Utc>,
 }
 
+impl Lease {
+    pub(super) fn storage_run(&self, control: i64) -> Option<(Run, i64)> {
+        (!self.closed && self.control == control && self.expires > Utc::now()).then_some((
+            Run {
+                boot: self.boot,
+                fence: self.fence,
+            },
+            self.expires.timestamp_micros(),
+        ))
+    }
+}
+
 pub(super) async fn observations(
     b: &Backend,
     state: &NodeState,
@@ -193,7 +205,10 @@ pub(super) async fn require_work(
         q::epoch(backend)?,
         run,
     )?;
-    Ok(!lease.draining)
+    Ok(!lease.draining
+        && !super::queries::node_handoff::gate(state.node_id)
+            .fetch_one(&mut **tx)
+            .await?)
 }
 
 fn valid_name(name: &str) -> Result<()> {
@@ -251,6 +266,9 @@ async fn identity(
 }
 
 async fn snapshot(tx: &mut q::Tx<'_>, lease: &Lease, node: Uuid) -> Result<Snapshot> {
+    let handoff = super::queries::node_handoff::row(node)
+        .fetch_optional(&mut **tx)
+        .await?;
     let (maintenance, mode, mode_revision, work_pending) = q::mode().fetch_one(&mut **tx).await?;
     let work_pending = work_pending
         || (!maintenance
@@ -268,7 +286,23 @@ async fn snapshot(tx: &mut q::Tx<'_>, lease: &Lease, node: Uuid) -> Result<Snaps
         epoch: lease.epoch,
         valid_for_ms: (lease.expires - Utc::now()).num_milliseconds().max(0),
         maintenance,
-        draining: lease.draining,
+        draining: lease.draining || handoff.as_ref().is_some_and(|row| row.state != "serving"),
+        storage_closed: if let Some(h) = &handoff {
+            if matches!(h.state.as_str(), "offline_ready" | "resuming") {
+                true
+            } else if h.state == "preparing"
+                && super::queries::node_handoff::row_storage(node)
+                    .fetch_one(&mut **tx)
+                    .await?
+            {
+                super::node_handoff::storage(tx, node).await?.empty()
+            } else {
+                false
+            }
+        } else {
+            false
+        },
+        handoff_revision: handoff.map_or(0, |row| row.revision),
         settings,
         grants: Vec::new(),
         native_pending: false,
@@ -315,7 +349,6 @@ impl NodeSessions for Backend {
     async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>> {
         q::registered_endpoint(self, id).await
     }
-
     async fn announce_node_endpoint(
         &self,
         state: &NodeState,
@@ -376,6 +409,28 @@ impl NodeSessions for Backend {
         tx.commit().await?;
         Ok(state)
     }
+    async fn control_handoff(
+        &self,
+        state: &NodeState,
+        key: &Key,
+    ) -> Result<Option<crate::model::node::HandoffRow>> {
+        ensure!(state.role == "control", Error::NodeAuthentication);
+        let mut tx = q::begin(self).await?;
+        authenticated(&mut tx, state, key).await?;
+        let row = super::queries::node_handoff::row(state.node_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+    async fn handoff(
+        &self,
+        principal: &Principal,
+        node: Uuid,
+        input: Option<crate::model::node::HandoffInput>,
+    ) -> Result<crate::model::node::Handoff> {
+        super::node_handoff::manage(self, principal, node, input).await
+    }
     async fn register(
         &self,
         name: &str,
@@ -420,7 +475,7 @@ impl NodeSessions for Backend {
             s3s::s3_error!(AccessDenied)
         );
         ensure!(
-            matches!(role, "data" | "worker" | "node"),
+            matches!(role, "data" | "worker" | "node" | "storage"),
             s3s::s3_error!(InvalidArgument)
         );
         valid_name(name)?;
@@ -475,18 +530,14 @@ impl NodeSessions for Backend {
             .await?
             .ok_or(Error::NodeInactive)?;
         ensure!(row.enabled && row.role != "control", Error::NodeInactive);
-        let (chunks, raw, parts, writes, reads) =
-            q::pending_files(row.id).fetch_one(&mut *tx).await?;
         ensure!(
-            chunks + raw + parts + writes + reads == 0,
-            crate::model::node::NodeDrain {
-                chunks,
-                raw,
-                parts,
-                writes,
-                reads
-            }
+            !super::queries::storage_cluster::member_node(row.id)
+                .fetch_one(&mut *tx)
+                .await?,
+            "remove storage membership before releasing its node identity"
         );
+        let pending = super::queries::node_handoff::counts(&mut tx, row.id).await?;
+        ensure!(pending.empty(), pending);
         super::queries::work::drop_node_lanes(row.id)
             .execute(&mut *tx)
             .await?;
@@ -665,6 +716,7 @@ impl NodeSessions for Backend {
             return Ok(false);
         }
         lease.report_sequence = report.sequence;
+        super::node_handoff::observed(&mut tx, state.node_id, report).await?;
 
         let previous = q::report(state.node_id).fetch_one(&mut *tx).await?;
         let value = super::node_inventory::merge(

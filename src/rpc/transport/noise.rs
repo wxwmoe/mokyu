@@ -215,40 +215,163 @@ async fn handshake(
             hello.pooled,
         )
     };
-    let transcript = handshake.get_handshake_hash().to_vec();
-    let noise = Arc::new(handshake.into_stateless_transport_mode()?);
-    let (rx, tx) = socket.into_split();
-    let mut link = Link {
+    let (reader, writer) = complete(socket, handshake, target.is_some()).await?;
+    Ok(Link {
         peer,
         lane,
         connection,
         pooled,
         congestion,
-        reader: Reader {
-            socket: rx,
-            noise: noise.clone(),
-            nonce: 0,
-            encrypted: vec![0; RECORD_LIMIT + TAG],
-        },
-        writer: Writer {
-            socket: tx,
-            noise,
-            nonce: 0,
-            encrypted: vec![0; RECORD_LIMIT + TAG],
-        },
+        reader,
+        writer,
+    })
+}
+
+async fn complete(
+    socket: TcpStream,
+    handshake: snow::HandshakeState,
+    initiated: bool,
+) -> Result<(Reader, Writer)> {
+    let transcript = handshake.get_handshake_hash().to_vec();
+    let noise = Arc::new(handshake.into_stateless_transport_mode()?);
+    let (rx, tx) = socket.into_split();
+    let mut reader = Reader {
+        socket: rx,
+        noise: noise.clone(),
+        nonce: 0,
+        encrypted: vec![0; RECORD_LIMIT + TAG],
     };
-    // An IK first message can be replayed. Admit calls only after the initiator
-    // has demonstrated possession of this connection's transport key.
-    if target.is_some() {
-        link.writer.write(&transcript).await?;
+    let mut writer = Writer {
+        socket: tx,
+        noise,
+        nonce: 0,
+        encrypted: vec![0; RECORD_LIMIT + TAG],
+    };
+    if initiated {
+        writer.write(&transcript).await?;
     } else {
-        let n = link.reader.read(&mut payload).await?;
+        let mut proof = [0u8; 32];
+        let size = reader.read(&mut proof).await?;
         ensure!(
-            payload[..n] == transcript,
+            proof[..size] == transcript,
             "node handshake confirmation mismatch"
         );
     }
-    Ok(link)
+    Ok((reader, writer))
+}
+
+const RECOVERY: &[u8] = b"mokyu/recovery/tcp/v1";
+
+pub(crate) fn fingerprint(public: &[u8; 32]) -> String {
+    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, public);
+    format!("sha256:{}", hex::encode(hash.as_ref()))
+}
+
+pub(crate) fn valid_fingerprint(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+pub(crate) struct Socket {
+    pub reader: Reader,
+    pub writer: Writer,
+    pub congestion: Option<String>,
+}
+
+pub(crate) async fn recovery_connect(
+    mut tcp: TcpStream,
+    expected: &str,
+    token: &str,
+) -> Result<Socket> {
+    ensure!(
+        valid_fingerprint(expected),
+        "invalid recovery key fingerprint"
+    );
+    timeout(HANDSHAKE_TIMEOUT, async {
+        let congestion = super::tcp::prefer_bbr(&tcp);
+        tcp.set_nodelay(true)?;
+        tcp.write_all(RECOVERY).await?;
+        let mut public = [0; 32];
+        tcp.read_exact(&mut public).await?;
+        ensure!(
+            fingerprint(&public) == expected,
+            "recovery key fingerprint mismatch"
+        );
+        let private = crate::cluster::certificate::generate_static()?;
+        let mut handshake = Builder::new(SUITE.parse()?)
+            .prologue(RECOVERY)?
+            .local_private_key(&private)?
+            .remote_public_key(&public)?
+            .build_initiator()?;
+        let mut packet = vec![0; HANDSHAKE_LIMIT];
+        let n = handshake.write_message(&[], &mut packet)?;
+        write_packet(&mut tcp, &packet[..n]).await?;
+        let n = read_packet(&mut tcp, &mut packet).await?;
+        ensure!(
+            handshake.read_message(&packet[..n], &mut [])? == 0,
+            "invalid recovery handshake"
+        );
+        let (mut reader, mut writer) = complete(tcp, handshake, true).await?;
+        writer.write(token.as_bytes()).await?;
+        let mut ack = [0u8; 1];
+        ensure!(
+            reader.read(&mut ack).await? == 1 && ack == [1],
+            "recovery authorization refused"
+        );
+        anyhow::Ok(Socket {
+            reader,
+            writer,
+            congestion,
+        })
+    })
+    .await
+    .context("recovery handshake timed out")?
+}
+
+pub(crate) async fn recovery_accept(
+    mut tcp: TcpStream,
+    private: &[u8; 32],
+    token: &str,
+) -> Result<Socket> {
+    timeout(HANDSHAKE_TIMEOUT, async {
+        let congestion = super::tcp::prefer_bbr(&tcp);
+        tcp.set_nodelay(true)?;
+        let mut prefix = vec![0; RECOVERY.len()];
+        tcp.read_exact(&mut prefix).await?;
+        ensure!(prefix == RECOVERY, "unsupported recovery protocol");
+        tcp.write_all(&crate::cluster::certificate::static_public(private)?)
+            .await?;
+        let mut handshake = Builder::new(SUITE.parse()?)
+            .prologue(RECOVERY)?
+            .local_private_key(private)?
+            .build_responder()?;
+        let mut packet = vec![0; HANDSHAKE_LIMIT];
+        let n = read_packet(&mut tcp, &mut packet).await?;
+        ensure!(
+            handshake.read_message(&packet[..n], &mut [])? == 0,
+            "invalid recovery handshake"
+        );
+        let n = handshake.write_message(&[], &mut packet)?;
+        write_packet(&mut tcp, &packet[..n]).await?;
+        let (mut reader, mut writer) = complete(tcp, handshake, false).await?;
+        let mut credential = zeroize::Zeroizing::new(vec![0u8; 4096]);
+        let n = reader.read(&mut credential).await?;
+        let valid =
+            aws_lc_rs::constant_time::verify_slices_are_equal(&credential[..n], token.as_bytes())
+                .is_ok();
+        writer.write(&[u8::from(valid)]).await?;
+        ensure!(valid, "recovery authorization refused");
+        anyhow::Ok(Socket {
+            reader,
+            writer,
+            congestion,
+        })
+    })
+    .await
+    .context("recovery handshake timed out")?
 }
 
 #[cfg(test)]

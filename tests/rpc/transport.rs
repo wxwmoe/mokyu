@@ -118,6 +118,13 @@ impl Controls {
         Ok(client)
     }
 
+    fn data_config(text: &str) -> Result<crate::config::node::NodeConfig> {
+        crate::config::node::NodeConfig::parse(
+            &format!("{text}\nnode_url='tcp://127.0.0.1:19003'\nlisten_node='127.0.0.1:19003'\n"),
+            "data",
+        )
+    }
+
     async fn context(
         &self,
         mut config: crate::config::node::NodeConfig,
@@ -271,10 +278,10 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     );
     let controls = Controls::new().await?;
     let context = controls
-        .context(NodeConfig::parse(&configuration, "data")?, "data")
+        .context(Controls::data_config(&configuration)?, "data")
         .await?;
     assert!(
-        NodeContext::new(NodeConfig::parse(&configuration, "data")?, "data")
+        NodeContext::new(Controls::data_config(&configuration)?, "data")
             .await
             .is_err()
     );
@@ -391,7 +398,7 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
 
     crate::cluster::identity::write_identity(&directory.join("node.json"), &rotated_file).await?;
     let context = controls
-        .context(NodeConfig::parse(&configuration, "data")?, "data")
+        .context(Controls::data_config(&configuration)?, "data")
         .await?;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());

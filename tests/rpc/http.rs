@@ -445,7 +445,7 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
     };
     let controls = Controls::new().await?;
     let context = controls
-        .context(NodeConfig::parse(&config, "data")?, "data")
+        .context(Controls::data_config(&config)?, "data")
         .await?;
     controls.choose(&[0]);
     let mut states = context.subscribe();
@@ -553,7 +553,7 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
             &peer_directory.display().to_string(),
         );
         let peer = controls
-            .context(NodeConfig::parse(&peer_config, "data")?, "data")
+            .context(Controls::data_config(&peer_config)?, "data")
             .await?;
         let mut peer_states = peer.subscribe();
         let running = peer.clone();

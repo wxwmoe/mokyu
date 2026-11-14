@@ -1,4 +1,4 @@
--- Generated from the complete mysql migration chain through 20261112120000.
+-- Generated from the complete mysql migration chain through 20261114060500.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET @mokyu_schema_foreign_keys=@@foreign_key_checks;
@@ -810,6 +810,8 @@ CREATE TABLE `journal_snapshots` (
   `attempts` bigint NOT NULL DEFAULT '0',
   `retry_after` datetime(6) DEFAULT NULL,
   `error_detail` text COLLATE utf8mb4_bin,
+  `checkpoint_body` longblob,
+  `checkpoint_size` bigint NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   UNIQUE KEY `storage_id` (`storage_id`,`id`),
   KEY `journal_snapshot_queue` (`storage_id`,`state`,`planned_at`),
@@ -987,6 +989,21 @@ CREATE TABLE `mokyu_meta` (
   CONSTRAINT `mokyu_meta_singleton` CHECK ((`id` = 1))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+CREATE TABLE `multipart_carriers` (
+  `location_id` binary(16) NOT NULL,
+  `upload_id` binary(16) DEFAULT NULL,
+  `stream_id` bigint DEFAULT NULL,
+  `storage_id` binary(16) NOT NULL,
+  `created_at` bigint NOT NULL,
+  PRIMARY KEY (`location_id`),
+  UNIQUE KEY `upload_id` (`upload_id`,`stream_id`),
+  KEY `multipart_carriers_storage` (`storage_id`,`created_at`),
+  KEY `multipart_carriers_stream` (`stream_id`),
+  CONSTRAINT `multipart_carriers_ibfk_1` FOREIGN KEY (`upload_id`) REFERENCES `uploads` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `multipart_carriers_ibfk_2` FOREIGN KEY (`stream_id`) REFERENCES `streams` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `multipart_carriers_ibfk_3` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE `multipart_files` (
   `id` binary(16) NOT NULL,
   `upload_id` binary(16) DEFAULT NULL,
@@ -1008,6 +1025,25 @@ CREATE TABLE `multipart_files` (
   CONSTRAINT `multipart_files_ibfk_2` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`),
   CONSTRAINT `multipart_files_source` FOREIGN KEY (`source_id`) REFERENCES `raw_sources` (`id`),
   CONSTRAINT `multipart_files_chk_1` CHECK ((`state` in (_ascii'open',_ascii'sealed',_ascii'deleting')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `multipart_tails` (
+  `fragment_id` bigint NOT NULL,
+  `upload_id` binary(16) NOT NULL,
+  `node_id` binary(16) NOT NULL,
+  `created_at` bigint NOT NULL,
+  `object_key` varchar(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `requested` tinyint(1) NOT NULL DEFAULT '0',
+  `token` binary(16) DEFAULT NULL,
+  `retry_at` bigint NOT NULL DEFAULT '0',
+  `source_error` varchar(32) COLLATE utf8mb4_bin DEFAULT NULL,
+  PRIMARY KEY (`fragment_id`),
+  UNIQUE KEY `object_key` (`object_key`),
+  KEY `multipart_tails_owner` (`node_id`,`requested`,`retry_at`,`created_at`),
+  KEY `multipart_tails_upload` (`upload_id`),
+  CONSTRAINT `multipart_tails_ibfk_1` FOREIGN KEY (`fragment_id`) REFERENCES `fragments` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `multipart_tails_ibfk_2` FOREIGN KEY (`upload_id`) REFERENCES `uploads` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `multipart_tails_ibfk_3` FOREIGN KEY (`node_id`) REFERENCES `nodes` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `native_part_reads` (
@@ -1082,6 +1118,17 @@ CREATE TABLE `node_completions` (
   `summary` json NOT NULL,
   PRIMARY KEY (`upload_id`),
   CONSTRAINT `node_completions_ibfk_1` FOREIGN KEY (`upload_id`) REFERENCES `uploads` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `node_handoffs` (
+  `node_id` binary(16) NOT NULL,
+  `operation` binary(16) NOT NULL,
+  `revision` bigint NOT NULL,
+  `state` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  PRIMARY KEY (`node_id`),
+  CONSTRAINT `node_handoffs_ibfk_1` FOREIGN KEY (`node_id`) REFERENCES `nodes` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `node_handoffs_chk_1` CHECK ((`revision` > 0)),
+  CONSTRAINT `node_handoffs_chk_2` CHECK ((`state` in (_utf8mb4'serving',_utf8mb4'preparing',_utf8mb4'offline_ready',_utf8mb4'resuming')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `node_key_rotations` (
@@ -1333,8 +1380,8 @@ CREATE TABLE `nodes` (
   UNIQUE KEY `name` (`name`),
   UNIQUE KEY `control_slot` (`control_slot`),
   KEY `nodes_data_region` (`data_region`),
-  CONSTRAINT `nodes_chk_1` CHECK ((`role` in (_ascii'control',_ascii'data',_ascii'worker',_ascii'node'))),
-  CONSTRAINT `nodes_chk_2` CHECK ((`credential_generation` > 0))
+  CONSTRAINT `nodes_chk_2` CHECK ((`credential_generation` > 0)),
+  CONSTRAINT `nodes_role` CHECK ((`role` in (_ascii'control',_ascii'data',_ascii'worker',_ascii'node',_ascii'storage')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `nonce_counters` (
@@ -1369,7 +1416,7 @@ CREATE TABLE `notification_consumers` (
   `expires_at` datetime(6) NOT NULL,
   PRIMARY KEY (`node_id`),
   CONSTRAINT `notification_consumers_ibfk_1` FOREIGN KEY (`node_id`) REFERENCES `nodes` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `notification_consumers_chk_1` CHECK ((`role` in (_utf8mb4'control',_utf8mb4'data',_utf8mb4'worker',_utf8mb4'node')))
+  CONSTRAINT `notification_consumers_role` CHECK ((`role` in (_utf8mb4'control',_utf8mb4'data',_utf8mb4'worker',_utf8mb4'node',_utf8mb4'storage')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `objects` (
@@ -1767,7 +1814,6 @@ CREATE TABLE `raw_sources` (
   CONSTRAINT `raw_sources_owner` FOREIGN KEY (`owner_stream`) REFERENCES `streams` (`id`) ON DELETE SET NULL,
   CONSTRAINT `raw_sources_processing_fk` FOREIGN KEY (`processing_task`) REFERENCES `tasks` (`id`) ON DELETE SET NULL,
   CONSTRAINT `raw_sources_storage` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`),
-  CONSTRAINT `raw_sources_chk_1` CHECK ((`medium` in (_ascii'local',_ascii'memory',_ascii'shared_s3'))),
   CONSTRAINT `raw_sources_chk_2` CHECK ((`durability` in (_ascii'durable',_ascii'buffered',_ascii'volatile'))),
   CONSTRAINT `raw_sources_chk_3` CHECK ((`state` in (_ascii'writing',_ascii'ready',_ascii'unavailable',_ascii'deleting'))),
   CONSTRAINT `raw_sources_chk_4` CHECK ((`size` >= 0)),
@@ -1775,7 +1821,8 @@ CREATE TABLE `raw_sources` (
   CONSTRAINT `raw_sources_chk_6` CHECK ((`profile_revision` > 0)),
   CONSTRAINT `raw_sources_chk_7` CHECK (((`state` <> _ascii'ready') or (`digest` is not null))),
   CONSTRAINT `raw_sources_chk_8` CHECK (((`medium` = _ascii'memory') = (`boot_id` is not null))),
-  CONSTRAINT `raw_sources_chk_9` CHECK ((`page_count` >= 0))
+  CONSTRAINT `raw_sources_chk_9` CHECK ((`page_count` >= 0)),
+  CONSTRAINT `raw_sources_medium` CHECK ((`medium` in (_utf8mb4'local',_utf8mb4'memory',_utf8mb4'shared')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `raw_uploads` (
@@ -2010,11 +2057,209 @@ CREATE TABLE `staging_objects` (
   CONSTRAINT `staging_objects_ibfk_1` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+CREATE TABLE `storage_backup_discards` (
+  `media_id` binary(16) NOT NULL,
+  `fragment_id` binary(16) NOT NULL,
+  `receipt` json NOT NULL,
+  `ready_at` bigint NOT NULL,
+  `token` binary(16) DEFAULT NULL,
+  `removed` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`media_id`,`fragment_id`),
+  KEY `storage_backup_discard_due` (`removed`,`ready_at`,`media_id`,`fragment_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_backup_files` (
+  `backup_id` binary(16) NOT NULL,
+  `sequence` bigint NOT NULL,
+  `shard` smallint NOT NULL,
+  `media_id` binary(16) NOT NULL,
+  `receipt` json NOT NULL,
+  `verified_at` bigint DEFAULT NULL,
+  PRIMARY KEY (`backup_id`,`sequence`,`shard`),
+  KEY `storage_backup_recheck` (`backup_id`,`verified_at`,`sequence`,`shard`),
+  KEY `storage_backup_location` (`media_id`,`backup_id`),
+  CONSTRAINT `storage_backup_file_slot` FOREIGN KEY (`backup_id`) REFERENCES `storage_backups` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_backup_moves` (
+  `job_id` binary(16) NOT NULL,
+  `backup_id` binary(16) NOT NULL,
+  `sequence` int NOT NULL,
+  `shard` int NOT NULL,
+  `receipt` json NOT NULL,
+  `copied` tinyint(1) NOT NULL DEFAULT '0',
+  `removed` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`job_id`,`backup_id`,`sequence`,`shard`),
+  KEY `storage_backup_move_slot` (`backup_id`),
+  CONSTRAINT `storage_backup_move_job` FOREIGN KEY (`job_id`) REFERENCES `storage_member_moves` (`id`),
+  CONSTRAINT `storage_backup_move_slot` FOREIGN KEY (`backup_id`) REFERENCES `storage_backups` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_backup_scans` (
+  `cluster_id` binary(16) NOT NULL,
+  `after_id` binary(16) NOT NULL,
+  `verify_since` bigint NOT NULL DEFAULT '0',
+  `through_id` binary(16) NOT NULL DEFAULT '\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0',
+  `last_served` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`cluster_id`),
+  KEY `storage_backup_scan_due` (`last_served`,`cluster_id`),
+  CONSTRAINT `storage_backup_scan_cluster` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_backups` (
+  `id` binary(16) NOT NULL,
+  `operation` binary(16) NOT NULL,
+  `ordinal` smallint NOT NULL,
+  `verify_since` bigint NOT NULL DEFAULT '0',
+  `storage_group` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
+  `created_at` bigint NOT NULL,
+  `verified_at` bigint DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `storage_backup_ordinal` (`operation`,`ordinal`),
+  UNIQUE KEY `storage_backup_domain` (`operation`,`storage_group`),
+  KEY `storage_backup_debt` (`verified_at`,`created_at`,`id`),
+  CONSTRAINT `storage_backup_payload` FOREIGN KEY (`operation`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_backup_bounds` CHECK (((`ordinal` >= 0) and (`ordinal` < 256)))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_cluster_history` (
+  `cluster_id` binary(16) NOT NULL,
+  `revision` bigint NOT NULL,
+  `manifest` json NOT NULL,
+  `digest` char(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  PRIMARY KEY (`cluster_id`,`revision`),
+  CONSTRAINT `storage_cluster_history_ibfk_1` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`),
+  CONSTRAINT `storage_cluster_history_revision` CHECK ((`revision` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_cluster_lock` (
+  `id` int NOT NULL,
+  PRIMARY KEY (`id`),
+  CONSTRAINT `storage_cluster_lock_singleton` CHECK ((`id` = 1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_cluster_runs` (
+  `id` binary(16) NOT NULL,
+  `cluster_id` binary(16) NOT NULL,
+  `media_id` binary(16) DEFAULT NULL,
+  `revision` bigint NOT NULL,
+  `layout` json NOT NULL,
+  `kind` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `state` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `cursor_id` binary(16) NOT NULL,
+  `ceiling` binary(16) NOT NULL,
+  `check_token` binary(16) DEFAULT NULL,
+  `lease_until` bigint NOT NULL DEFAULT '0',
+  `checked` bigint NOT NULL DEFAULT '0',
+  `byte_count` bigint NOT NULL DEFAULT '0',
+  `bytes_per_second` bigint NOT NULL,
+  `last_error` text COLLATE utf8mb4_bin,
+  `backup_group` varchar(128) COLLATE utf8mb4_bin DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `storage_run_due` (`state`,`lease_until`,`id`),
+  KEY `storage_run_cluster` (`cluster_id`,`state`),
+  CONSTRAINT `storage_run_cluster` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`),
+  CONSTRAINT `storage_run_kind` CHECK ((`kind` in (_utf8mb4'rebuild',_utf8mb4'scrub',_utf8mb4'sync'))),
+  CONSTRAINT `storage_run_state` CHECK ((`state` in (_utf8mb4'objects',_utf8mb4'snapshots',_utf8mb4'completed',_utf8mb4'cancelled')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_clusters` (
+  `id` binary(16) NOT NULL,
+  `name` varchar(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  `revision` bigint NOT NULL,
+  `policy` json NOT NULL,
+  `manifest` json NOT NULL,
+  `allocation_group` binary(16) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `name` (`name`),
+  CONSTRAINT `storage_clusters_revision` CHECK ((`revision` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_devices` (
+  `media_id` binary(16) NOT NULL,
+  `node_id` binary(16) NOT NULL,
+  `cluster_id` binary(16) DEFAULT NULL,
+  `observed_at` bigint NOT NULL,
+  `announcement` json NOT NULL,
+  PRIMARY KEY (`media_id`),
+  UNIQUE KEY `node_id` (`node_id`),
+  KEY `cluster_id` (`cluster_id`),
+  CONSTRAINT `storage_devices_ibfk_1` FOREIGN KEY (`node_id`) REFERENCES `nodes` (`id`),
+  CONSTRAINT `storage_devices_ibfk_2` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_fragments` (
+  `id` binary(16) NOT NULL,
+  `operation` binary(16) NOT NULL,
+  `media_id` binary(16) NOT NULL,
+  `sequence` bigint NOT NULL,
+  `copy_index` int NOT NULL,
+  `shard_index` int NOT NULL,
+  `header` blob NOT NULL,
+  `file_bytes` bigint NOT NULL,
+  `required` tinyint(1) NOT NULL,
+  `root` blob,
+  `commitment` blob,
+  `deleted` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `storage_fragment_slot` (`operation`,`sequence`,`copy_index`,`shard_index`),
+  KEY `storage_fragment_media` (`media_id`,`operation`),
+  KEY `storage_fragment_reclaim` (`operation`,`deleted`,`id`),
+  CONSTRAINT `storage_fragment_operation` FOREIGN KEY (`operation`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_fragment_copy` CHECK ((`copy_index` between 0 and 255)),
+  CONSTRAINT `storage_fragment_header` CHECK ((length(`header`) = 320)),
+  CONSTRAINT `storage_fragment_receipt` CHECK ((((`root` is null) and (`commitment` is null)) or ((`root` is not null) and (`commitment` is not null) and (length(`root`) = 32) and (length(`commitment`) = 32)))),
+  CONSTRAINT `storage_fragment_sequence` CHECK ((`sequence` between 0 and 4294967295)),
+  CONSTRAINT `storage_fragment_shard` CHECK ((`shard_index` between 0 and 255)),
+  CONSTRAINT `storage_fragment_size` CHECK ((`file_bytes` >= 432))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE `storage_gates` (
   `storage_id` binary(16) NOT NULL,
   `direction` varchar(12) COLLATE utf8mb4_bin NOT NULL,
   PRIMARY KEY (`storage_id`,`direction`),
   CONSTRAINT `storage_gates_ibfk_1` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_journal_publications` (
+  `id` binary(16) NOT NULL,
+  `namespace_id` binary(16) NOT NULL,
+  `cluster_id` binary(16) NOT NULL,
+  `revision` bigint NOT NULL,
+  `manifest_revision` bigint NOT NULL,
+  `proof` json NOT NULL,
+  `settled` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `storage_journal_publication_revision` (`namespace_id`,`revision`),
+  CONSTRAINT `storage_journal_publications_chk_1` CHECK ((`revision` > 0)),
+  CONSTRAINT `storage_journal_publications_chk_2` CHECK ((`manifest_revision` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_journal_receipts` (
+  `namespace_id` binary(16) NOT NULL,
+  `media_id` binary(16) NOT NULL,
+  `revision` bigint NOT NULL,
+  PRIMARY KEY (`namespace_id`,`media_id`),
+  CONSTRAINT `storage_journal_receipts_chk_1` CHECK ((`revision` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_journal_sources` (
+  `operation` binary(16) NOT NULL,
+  `namespace_id` binary(16) NOT NULL,
+  `path` varchar(1024) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  `revision` bigint NOT NULL DEFAULT '1',
+  `allocated_revision` bigint NOT NULL DEFAULT '0',
+  `cursor_id` binary(16) NOT NULL,
+  `file_id` binary(16) DEFAULT NULL,
+  `published_revision` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`operation`),
+  KEY `storage_journal_source_file` (`file_id`),
+  KEY `storage_journal_pending` (`namespace_id`,`allocated_revision`,`revision`,`operation`),
+  CONSTRAINT `storage_journal_source_file` FOREIGN KEY (`file_id`) REFERENCES `journal_files` (`id`) ON DELETE SET NULL,
+  CONSTRAINT `storage_journal_source_payload` FOREIGN KEY (`operation`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_journal_sources_chk_1` CHECK ((`revision` > 0)),
+  CONSTRAINT `storage_journal_sources_chk_2` CHECK ((`allocated_revision` >= 0)),
+  CONSTRAINT `storage_journal_sources_chk_3` CHECK ((`published_revision` >= 0))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `storage_maintenance` (
@@ -2023,6 +2268,85 @@ CREATE TABLE `storage_maintenance` (
   `last_scheduled_at` datetime(6) NOT NULL,
   PRIMARY KEY (`storage_id`,`policy`),
   CONSTRAINT `storage_maintenance_storage_fk` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_member_moves` (
+  `id` binary(16) NOT NULL,
+  `cluster_id` binary(16) NOT NULL,
+  `group_id` binary(16) NOT NULL,
+  `source_media` binary(16) NOT NULL,
+  `target_media` binary(16) NOT NULL,
+  `state` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `created_at` bigint NOT NULL,
+  `checked_at` bigint NOT NULL DEFAULT '0',
+  `bytes_per_second` bigint NOT NULL,
+  `handoff_operation` binary(16) DEFAULT NULL,
+  `interrupted` tinyint(1) NOT NULL DEFAULT '0',
+  `copy_token` binary(16) DEFAULT NULL,
+  `io_only_until` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`),
+  KEY `storage_move_due` (`state`,`checked_at`,`id`),
+  KEY `storage_move_source` (`cluster_id`,`source_media`,`state`),
+  KEY `storage_move_target` (`cluster_id`,`target_media`,`state`),
+  KEY `storage_move_handoff` (`handoff_operation`,`state`),
+  CONSTRAINT `storage_move_cluster` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`),
+  CONSTRAINT `storage_move_members` CHECK (((`source_media` <> `target_media`) and (`bytes_per_second` > 0))),
+  CONSTRAINT `storage_move_state` CHECK ((`state` in (_utf8mb4'moving',_utf8mb4'paused',_utf8mb4'reverting',_utf8mb4'cleaning',_utf8mb4'undo_cleanup',_utf8mb4'completed',_utf8mb4'cancelled')))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_object_writes` (
+  `operation` binary(16) NOT NULL,
+  `owner` binary(16) NOT NULL,
+  `condition` json NOT NULL,
+  `previous` binary(16) DEFAULT NULL,
+  PRIMARY KEY (`operation`),
+  KEY `storage_object_previous` (`previous`),
+  CONSTRAINT `storage_object_previous` FOREIGN KEY (`previous`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_object_write` FOREIGN KEY (`operation`) REFERENCES `storage_payloads` (`operation`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_objects` (
+  `namespace_id` binary(16) NOT NULL,
+  `payload_id` binary(16) NOT NULL,
+  `path_hash` binary(32) NOT NULL,
+  `path` varbinary(1024) NOT NULL,
+  `revision` bigint NOT NULL DEFAULT '0',
+  `head` binary(16) DEFAULT NULL,
+  `pending` binary(16) DEFAULT NULL,
+  `modified` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`namespace_id`,`payload_id`),
+  UNIQUE KEY `storage_object_path` (`namespace_id`,`path_hash`),
+  KEY `storage_object_head` (`head`),
+  KEY `storage_object_pending` (`pending`),
+  KEY `storage_objects_listing` (`namespace_id`,`path`),
+  CONSTRAINT `storage_object_head` FOREIGN KEY (`head`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_object_pending` FOREIGN KEY (`pending`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_object_revision` CHECK ((`revision` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_payloads` (
+  `operation` binary(16) NOT NULL,
+  `namespace_id` binary(16) NOT NULL,
+  `payload_id` binary(16) NOT NULL,
+  `revision` bigint NOT NULL,
+  `cluster_id` binary(16) NOT NULL,
+  `intent` json NOT NULL,
+  `state` varchar(16) COLLATE utf8mb4_bin NOT NULL DEFAULT 'prepared',
+  `write_until` bigint NOT NULL DEFAULT '0',
+  `protected_until` bigint NOT NULL DEFAULT '0',
+  `collect_after` bigint NOT NULL DEFAULT '0',
+  `collect_cursor` binary(16) DEFAULT NULL,
+  `collect_token` binary(16) DEFAULT NULL,
+  PRIMARY KEY (`operation`),
+  UNIQUE KEY `storage_payload_identity` (`namespace_id`,`payload_id`,`revision`),
+  KEY `storage_payload_collection` (`namespace_id`,`state`,`collect_after`,`operation`),
+  KEY `storage_backup_scan_payload` (`cluster_id`,`state`,`operation`),
+  KEY `storage_backup_scan_window` (`cluster_id`,`operation`),
+  CONSTRAINT `storage_payload_cluster` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`),
+  CONSTRAINT `storage_payload_protection` CHECK ((`protected_until` >= 0)),
+  CONSTRAINT `storage_payload_revision` CHECK ((`revision` > 0)),
+  CONSTRAINT `storage_payload_state` CHECK ((`state` in (_utf8mb4'prepared',_utf8mb4'published',_utf8mb4'retired'))),
+  CONSTRAINT `storage_payloads_chk_1` CHECK ((`collect_after` >= 0))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `storage_permits` (
@@ -2140,6 +2464,130 @@ CREATE TABLE `storage_profiles` (
   CONSTRAINT `storage_write_durability` CHECK ((`write_durability` in (_ascii'durable',_ascii'buffered',_ascii'volatile')))
 ) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;
 
+CREATE TABLE `storage_recovery_catalogs` (
+  `id` binary(16) NOT NULL,
+  `namespace_id` binary(16) NOT NULL,
+  `anchor` json NOT NULL,
+  `publication` json DEFAULT NULL,
+  `indexed_revision` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_recovery_cursors` (
+  `catalog` binary(16) NOT NULL,
+  `media` binary(16) NOT NULL,
+  `scope` varchar(16) COLLATE utf8mb4_bin NOT NULL,
+  `revision` bigint NOT NULL,
+  `cursor_value` json NOT NULL,
+  `batch_hash` binary(32) NOT NULL,
+  PRIMARY KEY (`catalog`,`media`,`scope`),
+  CONSTRAINT `storage_recovery_cursor_catalog` FOREIGN KEY (`catalog`) REFERENCES `storage_recovery_catalogs` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `storage_recovery_cursor_hash` CHECK ((length(`batch_hash`) = 32)),
+  CONSTRAINT `storage_recovery_cursor_revision` CHECK ((`revision` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_recovery_entries` (
+  `catalog` binary(16) NOT NULL,
+  `category` smallint NOT NULL,
+  `owner_id` binary(16) NOT NULL,
+  `id` binary(16) NOT NULL,
+  `position` bigint NOT NULL,
+  `content_hash` binary(32) NOT NULL,
+  `encoded_bytes` int NOT NULL,
+  `content` json NOT NULL,
+  PRIMARY KEY (`catalog`,`category`,`id`,`position`),
+  KEY `storage_recovery_entry_owner` (`catalog`,`category`,`owner_id`,`id`,`position`),
+  CONSTRAINT `storage_recovery_entry_catalog` FOREIGN KEY (`catalog`) REFERENCES `storage_recovery_catalogs` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `storage_recovery_entry_category` CHECK ((`category` between 0 and 6)),
+  CONSTRAINT `storage_recovery_entry_hash` CHECK ((length(`content_hash`) = 32)),
+  CONSTRAINT `storage_recovery_entry_position` CHECK ((`position` >= 0)),
+  CONSTRAINT `storage_recovery_entry_size` CHECK ((`encoded_bytes` between 1 and 8388608))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_recovery_files` (
+  `catalog` binary(16) NOT NULL,
+  `operation` binary(16) NOT NULL,
+  `path_hash` binary(32) NOT NULL,
+  `path` varchar(1024) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  `publication_revision` bigint NOT NULL,
+  `through_sequence` bigint NOT NULL,
+  `retired` tinyint(1) NOT NULL DEFAULT '0',
+  `part` json NOT NULL,
+  `decoded` json DEFAULT NULL,
+  PRIMARY KEY (`catalog`,`operation`),
+  KEY `storage_recovery_file_path` (`catalog`,`path_hash`,`publication_revision`),
+  CONSTRAINT `storage_recovery_file_catalog` FOREIGN KEY (`catalog`) REFERENCES `storage_recovery_catalogs` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `storage_recovery_file_hash` CHECK ((length(`path_hash`) = 32)),
+  CONSTRAINT `storage_recovery_file_revision` CHECK ((`publication_revision` > 0)),
+  CONSTRAINT `storage_recovery_file_sequence` CHECK ((`through_sequence` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_recovery_objects` (
+  `catalog` binary(16) NOT NULL,
+  `path_hash` binary(32) NOT NULL,
+  `path` text COLLATE utf8mb4_bin NOT NULL,
+  `revision` bigint NOT NULL,
+  `published` tinyint(1) NOT NULL,
+  `intent` json NOT NULL,
+  PRIMARY KEY (`catalog`,`path_hash`),
+  CONSTRAINT `storage_recovery_object_catalog` FOREIGN KEY (`catalog`) REFERENCES `storage_recovery_catalogs` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_recovery_shards` (
+  `catalog` binary(16) NOT NULL,
+  `operation` binary(16) NOT NULL,
+  `sequence` bigint NOT NULL,
+  `copy_index` smallint NOT NULL,
+  `shard_index` smallint NOT NULL,
+  `receipt` json NOT NULL,
+  PRIMARY KEY (`catalog`,`operation`,`sequence`,`shard_index`,`copy_index`),
+  CONSTRAINT `storage_recovery_shard_catalog` FOREIGN KEY (`catalog`) REFERENCES `storage_recovery_catalogs` (`id`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_repairs` (
+  `id` binary(16) NOT NULL,
+  `operation` binary(16) NOT NULL,
+  `sequence` bigint NOT NULL,
+  `original_receipt` json NOT NULL,
+  `candidate_id` binary(16) DEFAULT NULL,
+  `candidate` json DEFAULT NULL,
+  `state` varchar(16) COLLATE utf8mb4_bin NOT NULL DEFAULT 'queued',
+  `original_removed` tinyint(1) NOT NULL DEFAULT '0',
+  `candidate_removed` tinyint(1) NOT NULL DEFAULT '0',
+  `protected_until` bigint NOT NULL DEFAULT '0',
+  `collecting` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`id`),
+  KEY `storage_repair_operation` (`operation`,`state`,`id`),
+  CONSTRAINT `storage_repair_payload` FOREIGN KEY (`operation`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_repair_state` CHECK ((`state` in (_utf8mb4'queued',_utf8mb4'healthy',_utf8mb4'writing',_utf8mb4'installed'))),
+  CONSTRAINT `storage_repairs_chk_1` CHECK ((`protected_until` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_reservations` (
+  `operation` binary(16) NOT NULL,
+  `media_id` binary(16) NOT NULL,
+  `cluster_id` binary(16) NOT NULL,
+  `bytes` bigint NOT NULL,
+  `accounting_boot` binary(16) DEFAULT NULL,
+  `accounting_revision` bigint NOT NULL DEFAULT '0',
+  `complete` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`operation`,`media_id`),
+  KEY `storage_reservation_totals` (`cluster_id`,`media_id`),
+  KEY `storage_reservation_settlement` (`media_id`,`complete`,`accounting_boot`,`accounting_revision`),
+  CONSTRAINT `storage_reservation_cluster` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`),
+  CONSTRAINT `storage_reservation_payload` FOREIGN KEY (`operation`) REFERENCES `storage_payloads` (`operation`),
+  CONSTRAINT `storage_reservations_chk_1` CHECK ((`bytes` > 0)),
+  CONSTRAINT `storage_reservations_chk_2` CHECK ((`accounting_revision` >= 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE `storage_run_snapshots` (
+  `run_id` binary(16) NOT NULL,
+  `storage_id` binary(16) NOT NULL,
+  `snapshot_id` binary(16) NOT NULL,
+  PRIMARY KEY (`run_id`,`storage_id`),
+  CONSTRAINT `storage_run_snapshot_job` FOREIGN KEY (`run_id`) REFERENCES `storage_cluster_runs` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE `storages` (
   `id` binary(16) NOT NULL,
   `name` varchar(128) /*!80000 COLLATE utf8mb4_0900_bin */ /*M!100603 COLLATE utf8mb4_nopad_bin */ NOT NULL,
@@ -2156,13 +2604,16 @@ CREATE TABLE `storages` (
   `block_key_id` binary(16) DEFAULT NULL,
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `cluster_id` binary(16) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `name` (`name`),
   KEY `storages_key` (`block_key_id`),
+  KEY `storages_cluster` (`cluster_id`),
+  CONSTRAINT `storages_cluster` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`),
   CONSTRAINT `storages_key` FOREIGN KEY (`block_key_id`) REFERENCES `managed_keys` (`id`),
-  CONSTRAINT `storages_connection` CHECK ((((`type` = _utf8mb4'local') and (`path` is not null) and (`endpoint_url` is null) and (`remote_bucket_name` is null) and (`region` is null) and (`access_key_encrypted` is null) and (`secret_key_encrypted` is null)) or ((`type` = _utf8mb4's3') and (`path` is null) and (`endpoint_url` is not null) and (`remote_bucket_name` is not null) and (`region` is not null) and (`access_key_encrypted` is not null) and (`secret_key_encrypted` is not null)))),
+  CONSTRAINT `storages_connection` CHECK ((((`type` = _utf8mb4'local') and (`cluster_id` is null) and (`path` is not null) and (`endpoint_url` is null) and (`remote_bucket_name` is null) and (`region` is null) and (`access_key_encrypted` is null) and (`secret_key_encrypted` is null)) or ((`type` = _utf8mb4's3') and (`cluster_id` is null) and (`path` is null) and (`endpoint_url` is not null) and (`remote_bucket_name` is not null) and (`region` is not null) and (`access_key_encrypted` is not null) and (`secret_key_encrypted` is not null)) or ((`type` = _utf8mb4'mokyu') and (`cluster_id` is not null) and (`path` is null) and (`endpoint_url` is null) and (`remote_bucket_name` is null) and (`region` is null) and (`access_key_encrypted` is null) and (`secret_key_encrypted` is null) and (`prefix` = _utf8mb4'')))),
   CONSTRAINT `storages_name` CHECK ((length(`name`) between 1 and 128)),
-  CONSTRAINT `storages_type` CHECK ((`type` in (_utf8mb4'local',_utf8mb4's3')))
+  CONSTRAINT `storages_type` CHECK ((`type` in (_ascii'local',_ascii's3',_ascii'mokyu')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 /*!80000 COLLATE=utf8mb4_0900_bin */ /*M!100603 COLLATE=utf8mb4_nopad_bin */;
 
 CREATE TABLE `streams` (
@@ -2552,6 +3003,21 @@ CREATE TABLE `transfer_subscriptions` (
   CONSTRAINT `transfer_subscriptions_ibfk_2` FOREIGN KEY (`bucket_id`) REFERENCES `buckets` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+CREATE TABLE `upload_staging` (
+  `upload_id` binary(16) NOT NULL,
+  `storage_id` binary(16) DEFAULT NULL,
+  `policy_revision` bigint NOT NULL,
+  `tail_upload` varchar(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `tail_wait_seconds` bigint NOT NULL,
+  PRIMARY KEY (`upload_id`),
+  KEY `upload_staging_storage` (`storage_id`),
+  CONSTRAINT `upload_staging_ibfk_1` FOREIGN KEY (`upload_id`) REFERENCES `uploads` (`id`) ON DELETE CASCADE,
+  CONSTRAINT `upload_staging_ibfk_2` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`),
+  CONSTRAINT `upload_staging_chk_1` CHECK ((`policy_revision` > 0)),
+  CONSTRAINT `upload_staging_chk_2` CHECK ((`tail_upload` in (_utf8mb4'immediate',_utf8mb4'on_demand_timeout',_utf8mb4'on_demand'))),
+  CONSTRAINT `upload_staging_chk_3` CHECK ((`tail_wait_seconds` > 0))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE `uploads` (
   `id` binary(16) NOT NULL,
   `bucket_id` binary(16) NOT NULL,
@@ -2660,6 +3126,7 @@ INSERT INTO `notice_membership` (`id`) VALUES ('1');
 INSERT INTO `projects` (`id`, `name`, `description`, `builtin`, `allow_bucket_create`, `created_at`) VALUES (X'00000000000000000000000000000001', 'Default', '', '1', '0', CURRENT_TIMESTAMP(6));
 INSERT INTO `quota_scopes` (`scope`, `scope_id`, `used_bytes`, `reserved_bytes`, `inflight_bytes`, `object_count`, `bucket_count`, `logical_bytes_limit`, `inflight_bytes_limit`, `bucket_count_limit`) VALUES ('project', X'00000000000000000000000000000001', '0', '0', '0', '0', '0', NULL, NULL, NULL);
 INSERT INTO `redundancy_catalog` (`singleton`) VALUES ('1');
+INSERT INTO `storage_cluster_lock` (`id`) VALUES ('1');
 INSERT INTO `usage_summary` (`id`, `requested_at`, `as_of`, `data`) VALUES ('global', CURRENT_TIMESTAMP(6), NULL, NULL);
 
 SET foreign_key_checks=@mokyu_schema_foreign_keys;

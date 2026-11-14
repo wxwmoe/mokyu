@@ -91,6 +91,28 @@ impl Connection {
         global: Arc<Semaphore>,
         physical: Option<OwnedSemaphorePermit>,
     ) -> (Self, mpsc::Receiver<Stream>) {
+        Self::from_socket(
+            super::noise::Socket {
+                reader: link.reader,
+                writer: link.writer,
+                congestion: link.congestion,
+            },
+            initiated,
+            max_streams,
+            global,
+            physical,
+        )
+    }
+
+    pub(crate) fn from_socket(
+        socket: super::noise::Socket,
+        initiated: bool,
+        max_streams: usize,
+        global: Arc<Semaphore>,
+        physical: Option<OwnedSemaphorePermit>,
+    ) -> (Self, mpsc::Receiver<Stream>) {
+        let congestion = socket.congestion;
+        let (mut rx, mut tx) = (socket.reader, socket.writer);
         let max_streams = max_streams.clamp(1, 64);
         let (stop, mut stopping) = watch::channel(false);
         let usage = Arc::new(Usage {
@@ -104,8 +126,6 @@ impl Connection {
         let (send, incoming) = mpsc::channel(max_streams);
         let (socket, pipe) = tokio::io::duplex(RECORD_LIMIT);
         let (mut plain_rx, mut plain_tx) = tokio::io::split(pipe);
-        let congestion = link.congestion;
-        let (mut rx, mut tx) = (link.reader, link.writer);
         let mut config = yamux::Config::default();
         config
             .set_max_num_streams(max_streams)

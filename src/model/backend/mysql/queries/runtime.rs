@@ -54,7 +54,7 @@ pub(in super::super) fn local_storages() -> Scalar<'static, bool> {
 
 pub(in super::super) fn active_staging() -> Scalar<'static, Uuid> {
     sqlx::query_scalar(
-        "SELECT s.id FROM storages s JOIN runtime_settings r ON r.section='uploads' WHERE s.enabled AND s.type='s3' AND s.id=UNHEX(REPLACE(JSON_UNQUOTE(JSON_EXTRACT(r.value,'$.staging_storage_id')),'-','')) LIMIT 1",
+        "SELECT s.id FROM storages s JOIN runtime_settings r ON r.section='uploads' WHERE s.enabled AND s.type IN ('s3','mokyu') AND s.id=UNHEX(REPLACE(JSON_UNQUOTE(JSON_EXTRACT(r.value,'$.staging_storage_id')),'-','')) LIMIT 1",
     )
 }
 
@@ -77,8 +77,11 @@ pub(in super::super) fn configured_stage() -> Scalar<'static, Option<Uuid>> {
 }
 
 pub(in super::super) fn valid_stage(id: Option<Uuid>) -> Scalar<'static, bool> {
-    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM storages WHERE id=? AND type='s3' AND enabled)")
-        .bind(id)
+    sqlx::query_scalar(
+        "SELECT ? IS NULL OR EXISTS(SELECT 1 FROM storages WHERE id=? AND type IN ('s3','mokyu') AND enabled)",
+    )
+    .bind(id)
+    .bind(id)
 }
 
 #[async_trait::async_trait]
@@ -281,4 +284,22 @@ pub(in super::super) fn checkpoint_audit<'q>(
 ) -> Statement<'q> {
     sqlx::query("UPDATE audit_events SET action=?,target=?,project_id=?,bucket_id=?,detail=?,outcome='succeeded',finished_at=CURRENT_TIMESTAMP(6) WHERE id=?")
         .bind(action).bind(target).bind(project).bind(bucket).bind(detail).bind(id)
+}
+
+pub(in super::super) fn empty_storage_bootstrap() -> Scalar<'static, bool> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(SELECT 1 FROM storages WHERE type<>'mokyu') AND NOT EXISTS(SELECT 1 FROM buckets) AND NOT EXISTS(SELECT 1 FROM streams)",
+    )
+}
+
+pub(in super::super) fn has_storage_clusters() -> Scalar<'static, bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM storage_clusters) OR EXISTS(SELECT 1 FROM storages WHERE type='mokyu')",
+    )
+}
+
+pub(in super::super) fn staging_bootstrap_candidate(
+    storage: Option<Uuid>,
+) -> Scalar<'static, bool> {
+    sqlx::query_scalar("SELECT maintenance AND NOT EXISTS(SELECT 1 FROM streams) AND NOT EXISTS(SELECT 1 FROM buckets) AND (? IS NULL OR EXISTS(SELECT 1 FROM storages WHERE id=? AND type='mokyu')) FROM mokyu_meta").bind(storage).bind(storage)
 }

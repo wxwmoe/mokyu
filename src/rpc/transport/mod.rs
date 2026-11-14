@@ -4,6 +4,7 @@ pub(crate) mod control;
 pub(crate) mod message;
 pub(crate) mod noise;
 pub(crate) mod participant;
+pub(crate) mod peers;
 pub(crate) mod pool;
 pub(crate) mod rotation;
 mod stream;

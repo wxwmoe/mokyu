@@ -2,7 +2,7 @@ use super::{
     Backend,
     queries::{
         node_rotation as q,
-        node_rotation::{admin, begin_sample},
+        storage_cluster::{admin, begin_sample},
     },
 };
 use crate::{

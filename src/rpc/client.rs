@@ -138,18 +138,40 @@ impl Client {
         self
     }
 
-
     pub(crate) fn with_node_url(mut self, url: Option<String>) -> Self {
         self.node_url = url;
         self
     }
 
-    fn pool(&self) -> Result<&Arc<super::transport::pool::Pool>, Status> {
+    pub(crate) fn pool(&self) -> Result<&Arc<super::transport::pool::Pool>, Status> {
         self.node_pool
             .get()
             .ok_or_else(|| Status::unavailable("node transport is starting"))
     }
 
+    pub(crate) async fn resolve_peer(
+        &self,
+        id: Uuid,
+        certificate: Option<&crate::cluster::certificate::Certificate>,
+    ) -> Result<Option<Endpoint>, Status> {
+        let input = wire::PeerQuery {
+            node_id: id.to_string(),
+            certificate_json: certificate
+                .map(serde_json::to_vec)
+                .transpose()
+                .map_err(|_| Status::invalid_argument("invalid peer certificate"))?
+                .unwrap_or_default(),
+        };
+        let reply: wire::PeerReply = self
+            .unary(input, wire::NodeMethod::NodeControlResolvePeer)
+            .await?;
+        if certificate.is_some() {
+            return Ok(None);
+        }
+        serde_json::from_slice(&reply.endpoint_json)
+            .map(Some)
+            .map_err(|_| Status::data_loss("invalid peer endpoint"))
+    }
     async fn peers(&self) -> Result<Vec<Arc<Peer>>, Status> {
         let mut current = self.addresses.lock().await;
         let now = Instant::now();
@@ -308,16 +330,94 @@ impl Client {
         self.unary(input, wire::NodeMethod::NodeReadsOpenRead).await
     }
 
+    pub(crate) async fn storage_read(
+        &self,
+        input: wire::NativeReadRequest,
+    ) -> Result<wire::NativeReadReply, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageRead).await
+    }
+
+    pub(crate) async fn storage_maintenance(
+        &self,
+        input: wire::NativeMaintenanceRequest,
+    ) -> Result<wire::StorageResult, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageMaintain)
+            .await
+    }
+
+    pub(crate) async fn storage_replicate(
+        &self,
+        input: wire::NativeMaintenanceRequest,
+    ) -> Result<wire::StorageResult, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageReplicate)
+            .await
+    }
+
+    pub(crate) async fn report_storage_damage(
+        &self,
+        run: wire::Run,
+        report: &crate::model::storage_transfer::ReadDamage,
+    ) -> anyhow::Result<()> {
+        let _: wire::StorageResult = self
+            .unary(
+                wire::NativeMaintenanceRequest {
+                    run: Some(run),
+                    input_json: serde_json::to_vec(report)?,
+                },
+                wire::NodeMethod::NodeStorageReportReadDamage,
+            )
+            .await?;
+        Ok(())
+    }
 
 
+    pub(crate) async fn storage_read_renewal(
+        &self,
+        input: wire::NativeReadRenewal,
+    ) -> Result<wire::StorageRequest, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageRenewRead)
+            .await
+    }
 
+    pub(crate) async fn storage_upload(
+        &self,
+        input: wire::NativeUploadRequest,
+    ) -> Result<wire::NativePrepared, Status> {
+        self.unary(input, wire::NodeMethod::NodeStoragePrepareUpload)
+            .await
+    }
 
+    pub(crate) async fn storage_advance(
+        &self,
+        input: wire::NativeAdvance,
+    ) -> Result<wire::NativeAdvanced, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageAdvanceWindow)
+            .await
+    }
 
+    pub(crate) async fn storage_write_window(
+        &self,
+        input: wire::NativeWriteWindow,
+    ) -> Result<wire::StorageResult, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageWriteWindow)
+            .await
+    }
 
+    pub(crate) async fn storage_accept(
+        &self,
+        input: wire::NativeUploadResult,
+    ) -> Result<wire::StorageResult, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageAcceptUpload)
+            .await
+    }
 
-
-
-
+    pub(crate) async fn storage_upload_renewal(
+        &self,
+        input: wire::NativeReadRenewal,
+    ) -> Result<wire::StorageRequest, Status> {
+        self.unary(input, wire::NodeMethod::NodeStorageRenewUpload)
+            .await
+    }
 
     pub(crate) async fn refresh_reads(
         &self,
@@ -335,7 +435,21 @@ impl Client {
             .await
     }
 
+    pub(crate) async fn sample_storage(
+        &self,
+        input: wire::StorageSample,
+    ) -> Result<wire::StorageSampleReply, Status> {
+        self.unary(input, wire::NodeMethod::StorageControlSample)
+            .await
+    }
 
+    pub(crate) async fn announce_storage(
+        &self,
+        input: wire::StorageAnnouncement,
+    ) -> Result<wire::StorageRegistration, Status> {
+        self.unary(input, wire::NodeMethod::StorageControlAnnounce)
+            .await
+    }
 
     pub(crate) async fn change_objects(
         &self,
@@ -697,7 +811,8 @@ impl Client {
                 let attempt = deadline.min(Instant::now() + ATTEMPT);
                 let result = tokio::time::timeout_at(attempt, async {
                     let conn=self.connection(&peer).await?;
-                    let wide=false;
+                    let wide=method==wire::NodeMethod::NodeStorageAdvanceWindow && peer.route.lock().unwrap().latency.as_ref()
+                        .is_some_and(|l|l.measured(Instant::now()) && l.policy(Instant::now())==Policy::Coalesced);
                     if let Some(id)=trace {tracing::trace!(target:"mokyu::rpc::timing",%id,?method,control=%peer.address,attempts,bytes,"sending unary");}
                     let reply:O=control::call(&conn,method,&input,Some(u8::from(wide))).await?;
                     self.observe_unary(&peer,&conn);

@@ -34,6 +34,12 @@ async fn postgres_node_runtime_bounds_fences_and_aggregation() -> Result<()> {
         .register("combined", "node", "b".into(), &key)
         .await?
         .unwrap();
+    for (name, role) in [("silent-worker", "worker"), ("storage-a", "storage")] {
+        backend
+            .register(name, role, name.into(), &key)
+            .await?
+            .unwrap();
+    }
     let boot = Uuid::new_v4();
     let mut report = NodeReport {
         boot_id: boot,
@@ -80,7 +86,7 @@ async fn postgres_node_runtime_bounds_fences_and_aggregation() -> Result<()> {
             history[0].reported_nodes,
             history[0].rate_nodes
         ),
-        (2, 2, 2)
+        (3, 2, 2)
     );
     assert_eq!(history[0].rates.as_ref().unwrap().requests, 2.0);
     assert_eq!(
@@ -134,6 +140,7 @@ async fn postgres_node_runtime_bounds_fences_and_aggregation() -> Result<()> {
     sqlx::query("UPDATE runtime_samples SET sampled_at=now()-interval '2 minutes' WHERE data->>'scope'='cluster'").execute(&pool).await?;
     backend.aggregate_runtime(60, 86400).await?;
     let history = backend.cluster_runtime(&RuntimeQuery::default()).await?;
+    assert_eq!(history.last().unwrap().expected_nodes, 3);
     assert_eq!(history.last().unwrap().reported_nodes, 1);
     assert_eq!(history.first().unwrap().reported_nodes, 2);
     backend.release("combined").await?;

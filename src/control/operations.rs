@@ -4,8 +4,8 @@ use crate::{
     authorization::{Action, Principal},
     cli::{
         Buckets, Cache, Cleanup, Cluster, Command, ControlSettings, Credentials, Domains, Gc,
-        Integrity, Keys, Maintenance, Packs, Projects, RewriteCommand, Settings, Setup, StorageKey,
-        StorageProfiles, Storages, Tasks, Tiering, Users,
+        Integrity, Keys, Maintenance, Packs, Projects, RewriteCommand, Settings, Setup,
+        StorageClusters, StorageKey, StorageProfiles, Storages, Tasks, Tiering, Users,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -193,6 +193,234 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
             }
             Ok(status)
         }
+        Command::StorageCluster(command) => {
+            use crate::model::storage_cluster as c;
+            app.authorization.admin(principal).await?.finish().await?;
+            let clusters = &app.storage_clusters;
+            Ok(match command {
+                StorageClusters::List => serde_json::to_value(clusters.overview().await?)?,
+                StorageClusters::Rebuild {
+                    id,
+                    revision,
+                    backup_group,
+                    bytes_per_second,
+                } => serde_json::to_value(
+                    clusters
+                        .start_run(
+                            principal,
+                            id,
+                            c::RunInput {
+                                revision,
+                                kind: "rebuild".into(),
+                                backup_group,
+                                media_id: None,
+                                bytes_per_second,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::Scrub {
+                    id,
+                    revision,
+                    bytes_per_second,
+                } => serde_json::to_value(
+                    clusters
+                        .start_run(
+                            principal,
+                            id,
+                            c::RunInput {
+                                revision,
+                                kind: "scrub".into(),
+                                backup_group: None,
+                                media_id: None,
+                                bytes_per_second,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::Sync {
+                    id,
+                    media,
+                    revision,
+                    bytes_per_second,
+                } => serde_json::to_value(
+                    clusters
+                        .start_run(
+                            principal,
+                            id,
+                            c::RunInput {
+                                revision,
+                                kind: "sync".into(),
+                                backup_group: None,
+                                media_id: Some(media),
+                                bytes_per_second,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::CancelRun { id, job, revision } => {
+                    serde_json::to_value(clusters.cancel_run(principal, id, job, revision).await?)?
+                }
+                StorageClusters::Replace {
+                    id,
+                    source,
+                    target,
+                    revision,
+                    bytes_per_second,
+                } => serde_json::to_value(
+                    clusters
+                        .start_move(
+                            principal,
+                            id,
+                            c::MoveInput {
+                                source,
+                                target,
+                                revision,
+                                bytes_per_second,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::Move {
+                    id,
+                    job,
+                    action,
+                    revision,
+                } => serde_json::to_value(
+                    clusters
+                        .move_state(principal, id, job, revision, &action)
+                        .await?,
+                )?,
+                StorageClusters::Health { id } => {
+                    serde_json::to_value(clusters.health(principal, id).await?)?
+                }
+                StorageClusters::Space { id } => {
+                    serde_json::to_value(clusters.space(principal, id).await?)?
+                }
+                StorageClusters::Backups { id, after } => {
+                    serde_json::to_value(clusters.backup_points(principal, id, after).await?)?
+                }
+                StorageClusters::VerifyBackups { id, revision } => {
+                    clusters.verify_backups(principal, id, revision).await?;
+                    serde_json::Value::Null
+                }
+                StorageClusters::Repair { id, fragment } => serde_json::json!({"task_id":
+                    app.native_storage.request_repair(principal, id, fragment).await?}),
+                StorageClusters::Sources { id, media, after } => serde_json::to_value(
+                    super::recovery::native::list(
+                        app,
+                        principal,
+                        id,
+                        super::recovery::native::Query { media, after },
+                    )
+                    .await?,
+                )?,
+                StorageClusters::Takeover { name, media } => serde_json::to_value(
+                    crate::storage::native::recovery::takeover(
+                        clusters.as_ref(),
+                        principal,
+                        &app.secrets.credential_key,
+                        c::Takeover {
+                            name,
+                            media_ids: media,
+                        },
+                        app.storage.native_control.routes(),
+                    )
+                    .await?,
+                )?,
+                StorageClusters::Create { name, policy } => serde_json::to_value(
+                    clusters
+                        .create(
+                            principal,
+                            &app.secrets.credential_key,
+                            c::Create {
+                                name,
+                                policy: policy
+                                    .map(|s| serde_json::from_str(&s))
+                                    .transpose()?
+                                    .unwrap_or_default(),
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::Update {
+                    id,
+                    revision,
+                    name,
+                    policy,
+                } => serde_json::to_value(
+                    clusters
+                        .update(
+                            principal,
+                            id,
+                            c::Update {
+                                revision,
+                                name,
+                                policy: serde_json::from_str(&policy)?,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::Members {
+                    id,
+                    revision,
+                    media,
+                } => serde_json::to_value(
+                    clusters
+                        .add_members(
+                            principal,
+                            id,
+                            c::Members {
+                                revision,
+                                media_ids: media,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::Preview {
+                    id,
+                    revision,
+                    media,
+                } => serde_json::to_value(
+                    clusters
+                        .preview_groups(
+                            principal,
+                            id,
+                            c::Members {
+                                revision,
+                                media_ids: media,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::Enable {
+                    id,
+                    revision,
+                    media,
+                } => serde_json::to_value(
+                    clusters
+                        .enable_groups(
+                            principal,
+                            id,
+                            c::Members {
+                                revision,
+                                media_ids: media,
+                            },
+                        )
+                        .await?,
+                )?,
+                StorageClusters::State {
+                    id,
+                    media,
+                    revision,
+                    state,
+                } => serde_json::to_value(
+                    clusters
+                        .member_state(principal, id, media, c::MemberState { revision, state })
+                        .await?,
+                )?,
+            })
+        }
         Command::Cluster(command) => match command {
             Cluster::Rekey { node, generation } => Ok(serde_json::to_value(
                 app.node_sessions
@@ -223,6 +451,22 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
             Cluster::Status => Ok(serde_json::to_value(
                 crate::control::cluster::overview(app).await?,
             )?),
+            Cluster::Handoff {
+                node,
+                action,
+                revision,
+            } => {
+                let input = match (action, revision) {
+                    (Some(action), Some(revision)) => {
+                        Some(crate::model::node::HandoffInput { action, revision })
+                    }
+                    (None, None) => None,
+                    _ => anyhow::bail!("handoff changes require an action and --revision"),
+                };
+                Ok(serde_json::to_value(
+                    super::cluster::handoff(app, principal, node, input).await?,
+                )?)
+            }
             Cluster::Mode { mode } => {
                 app.change_mode(principal, &mode).await?;
                 Ok(json!({"mode":mode}))
@@ -287,6 +531,8 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                         Recoveries::Probe {
                             document,
                             deployment_key,
+                            namespace,
+                            backup_group,
                             ..
                         } => serde_json::to_value(
                             recovery::probe(
@@ -297,6 +543,8 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                                         document.context("missing storage connection")?,
                                     )?,
                                     deployment_key,
+                                    namespace,
+                                    backup_group,
                                 },
                             )
                             .await?,
@@ -485,6 +733,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                 Storages::Create {
                     name,
                     r#type,
+                    cluster_id,
                     initialize,
                     key,
                     path,
@@ -512,6 +761,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                         profile: None,
                         name,
                         storage_type: r#type,
+                        cluster_id,
                         path: path.map(|value| value.to_string_lossy().into_owned()),
                         endpoint,
                         bucket,
@@ -532,6 +782,8 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                             super::recovery::Probe {
                                 storage: input.clone(),
                                 deployment_key: None,
+                                namespace: None,
+                                backup_group: None,
                             },
                         )
                         .await?;
@@ -831,6 +1083,9 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
             }
             if !enabled {
                 app.ensure_mode()?;
+                if app.shared_storage_only() && app.role == "single" {
+                    app.storage.shared_staging_ready().await?;
+                }
                 let pending = app.maintenance_store.destructive_sweep().await?;
                 ensure!(
                     !pending,
@@ -838,7 +1093,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                 );
             }
             if !enabled && app.storage.enabled() {
-                app.storage.check_identity().await?;
+                app.storage.check_identity(false).await?;
             }
             app.maintenance_store.mode(enabled).await?;
             app.maintenance

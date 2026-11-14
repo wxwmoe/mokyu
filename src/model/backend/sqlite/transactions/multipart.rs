@@ -59,6 +59,7 @@ pub(in super::super) async fn create_multipart_in(
     queries::insert_multipart(id, &input)
         .execute(&mut **tx)
         .await?;
+    super::super::upload_staging::pin(tx, id, input.bucket).await?;
     if let Some(web) = input.web {
         queries::insert_web_upload(id, &web, expected)
             .execute(&mut **tx)
@@ -333,13 +334,12 @@ pub(in super::super) async fn abort_multipart_in(
         }
         return Err(s3s::s3_error!(NoSuchUpload).into());
     };
-    if expired && parent.state != "active" {
-        return Ok(false);
+    if !matches!(parent.state.as_str(), "active" | "completing") {
+        if expired {
+            return Ok(false);
+        }
+        return Err(s3s::s3_error!(NoSuchUpload).into());
     }
-    ensure!(
-        matches!(parent.state.as_str(), "active" | "completing"),
-        s3s::s3_error!(NoSuchUpload)
-    );
     if queries::abort_multipart(upload, expired)
         .execute(&mut **tx)
         .await?

@@ -31,6 +31,7 @@ ssl_mode = "prefer"
 deployment_key = "REPLACE_WITH_MOKYU_TOOL_KEYGEN_OUTPUT"
 # Control must set a unique name; the single container defaults to `single`.
 #name = "control-1"
+#region = "dc-1" # Instance topology; independent of S3 bucket regions.
 
 # Listeners
 listen_control = "0.0.0.0:9002"
@@ -39,6 +40,7 @@ listen_s3 = "0.0.0.0:9000"
 
 # Local directories
 data_path = "/data"
+#data_limit = "100GiB" # Total disk allocation below data_path, including local storage.
 min_free_space = "1GiB"
 
 # Upload and cache limits

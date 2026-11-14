@@ -9,6 +9,16 @@ use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct TransferAccess {
+    pub bucket_id: Uuid,
+    pub bucket_name: String,
+    pub object_key: String,
+    pub user_id: Option<Uuid>,
+    pub expected_size: Option<i64>,
+    pub part_size: Option<i64>,
+}
+
 pub struct Upload {
     pub id: Uuid,
     pub bucket_id: Uuid,
@@ -21,6 +31,14 @@ pub struct Upload {
     pub manifest_hash: Option<String>,
     pub result: Option<Value>,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct Staging {
+    pub storage_id: Option<Uuid>,
+    pub policy_revision: i64,
+    pub tail_upload: String,
+    pub tail_wait_seconds: i64,
 }
 
 #[derive(Serialize, Deserialize, sqlx::FromRow)]
@@ -186,6 +204,20 @@ pub(crate) struct Completion<'a> {
 
 #[async_trait]
 pub(crate) trait MultipartStore: Send + Sync {
+    async fn claim_tail(&self, node: Uuid, token: Uuid)
+    -> Result<Option<super::node_native::Work>>;
+    async fn finish_tail(
+        &self,
+        work: &super::node_native::Work,
+        token: Uuid,
+        result: &super::node_native::ResultValue,
+    ) -> Result<()>;
+    async fn request_tails(
+        &self,
+        upload: Uuid,
+        local: Option<Uuid>,
+        numbers: &[i32],
+    ) -> Result<Vec<Uuid>>;
     async fn file(&self, upload: Uuid, node: Option<Uuid>) -> Result<Uuid>;
     async fn seal_files(&self, upload: Uuid) -> Result<()>;
     async fn local_ranges(&self, stream: Id, after: i64) -> Result<Vec<LocalPartRange>>;
@@ -196,6 +228,7 @@ pub(crate) trait MultipartStore: Send + Sync {
         &self,
         storage: Option<Uuid>,
         node: Option<Uuid>,
+        include_unowned: bool,
         limit: i64,
     ) -> Result<Vec<MultipartFile>>;
     async fn clear_reclaim(&self, id: Uuid) -> Result<()>;
@@ -203,12 +236,14 @@ pub(crate) trait MultipartStore: Send + Sync {
         &self,
         storage: Option<Uuid>,
         node: Option<Uuid>,
+        include_unowned: bool,
         limit: i64,
     ) -> Result<Vec<MultipartFile>>;
     async fn claim_file(&self, id: Uuid) -> Result<bool>;
     async fn remove_file(&self, id: Uuid) -> Result<()>;
     async fn upload(&self, id: Uuid, bucket: Uuid, key: &str, access: &str) -> Result<Upload>;
     async fn create(&self, input: MultipartCreate<'_>) -> Result<(Uuid, bool)>;
+    async fn staging(&self, upload: Uuid) -> Result<Staging>;
     async fn begin_part(
         &self,
         authority: &Permit,
@@ -226,6 +261,7 @@ pub(crate) trait MultipartStore: Send + Sync {
     ) -> Result<()>;
     async fn active(&self, upload: Uuid) -> Result<bool>;
     async fn part(&self, upload: Uuid, number: i32) -> Result<Option<StoredStream>>;
+    async fn selected_streams(&self, upload: Uuid, numbers: &[i32]) -> Result<Vec<StoredStream>>;
     async fn tail(&self, stream: Id) -> Result<Option<Extent>>;
     async fn pair(&self, upload: Uuid, number: i32) -> Result<Option<(Value, Vec<StoredStream>)>>;
     async fn consume_seed(&self, input: SeedConsumption<'_>) -> Result<()>;
@@ -252,6 +288,12 @@ pub(crate) trait MultipartStore: Send + Sync {
         id: Option<Uuid>,
     ) -> Result<Vec<Upload>>;
     async fn touch(&self, upload: Uuid) -> Result<()>;
+    async fn transfer_access(
+        &self,
+        principal: &Principal,
+        user: Uuid,
+        id: Uuid,
+    ) -> Result<Option<TransferAccess>>;
     async fn transfers(
         &self,
         principal: &Principal,
@@ -285,6 +327,8 @@ pub(crate) struct RemoteUpload {
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct RemotePart {
+    #[sqlx(default)]
+    pub file: Option<Uuid>,
     #[sqlx(flatten)]
     pub upload: RemoteUpload,
     #[sqlx(flatten)]
