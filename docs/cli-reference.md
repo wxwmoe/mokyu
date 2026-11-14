@@ -27,6 +27,11 @@
 | `bucket create NAME [--project UUID]` | 创建空逻辑桶，默认内置项目，返回桶信息 |
 | `bucket delete NAME` | 删除空桶，返回 deleted UUID；仍有对象、上传或待清理版本时拒绝 |
 | `bucket cors NAME FILE` | 用 JSON 文件替换 CORS，返回实际规则；`[]` 关闭 |
+| `bucket versioning NAME [enabled\|suspended]` | 查看、启用或暂停对象版本；默认关闭 |
+| `bucket versions NAME [--prefix PREFIX] [--key-marker KEY] [--version-marker ID] [--limit N]` | 按键及提交顺序列出历史和删除标记 |
+| `bucket preview-retention NAME [--days 30] [--keep 3]` | 只读统计已过期且超出每键保留份数的历史正文，返回逻辑大小、时间恢复保留量和其他引用保留量 |
+| `bucket restore-version NAME KEY VERSION_ID` | 将指定正文发布为新的当前版本 |
+| `bucket delete-version NAME KEY VERSION_ID` | 永久删除指定版本或删除标记 |
 | `bucket journal NAME [--enabled true\|false --revision N]` | 查看或修改桶的元数据日志开关，修改使用桶设置修订号。首次开启会扫描已存在的对象 |
 | `bucket mirroring NAME show` / `set FILE` | 读取或保存 `{revision,config}`；`FILE` 支持 `-` 标准输入，最多 64 KiB |
 | `bucket mirroring NAME preview KEY [--file FILE]` | 只计算源路径；省略文件时使用已保存规则 |
@@ -339,3 +344,19 @@ docker exec mokyu mokyu cli task resume TASK_UUID
 | `integrity recheck --storage UUID --source chunk\|pack\|raw ID [--confirm FINGERPRINT]` | 预览已隔离来源；确认后异步完整回源复检，成功才解除 |
 
 ID 是独立 encoding ID、pack ID 或 raw source ID。CLI 与面板使用同一授权、来源代次和任务边界；无强制解除选项。隔离/复检允许维护模式，排空时拒绝。任务入队不代表成功，使用 `task show UUID` 核对状态与结果；普通巡检不会自动隔离，故障计数也不会触发改库。
+
+### 时间点恢复
+
+管理员可以为单个桶设置恢复窗口。默认是 `0` 秒；启用时建立基线，启用前的时间不能恢复。窗口独立于 S3 版本控制，永久删除的版本仍可能在窗口内恢复。
+
+```sh
+mokyu cli bucket recovery-window media --seconds 86400
+mokyu cli bucket recovery-window media
+mokyu cli bucket time-preview media 2026-11-14T09:00:00Z prefix --key photos/ --target-prefix restored/
+mokyu cli bucket time-restore PLAN_ID --digest PREVIEW_DIGEST
+mokyu cli bucket time-restore PLAN_ID
+```
+
+
+计划先处理尝试次数最少的对象。单个对象恢复失败后最多再试两次，其间其他对象可以继续。执行结束后可在 `counts.failed` 查看失败数，在对应条目的 `failure_code` 查看原因。目标配额不足为 `quota`，缺少源数据为 `source_missing`，其他执行错误为 `operation`。处理原因后可为受影响的键重新生成预览。
+时间使用带时区的 RFC 3339。范围可选 `object`、`prefix` 或 `bucket`。可以用 `--target` 指向另一个已创建的桶；`--target-prefix` 原样加在完整对象键前，另存会跳过已存在的目标。只有显式指定 `--in-place` 才能替换或删除原位置的文件。执行须由创建预览的身份提交预览摘要，预览在 15 分钟后过期。结果按键显示，下一页传 `--after` 和返回的游标。任务会在服务重启后继续，执行期间撤销管理员授权会停止任务。 灾备导入会在 `gaps` 列出最后一个可证实的时间点与接管之间的缺口，缺口内不能恢复。最低盘数只够读取时，可用 `--target` 另存到健康后端的桶。

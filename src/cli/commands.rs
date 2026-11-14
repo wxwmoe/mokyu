@@ -173,6 +173,65 @@ pub enum Integrity {
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Buckets {
     List,
+    RecoveryWindow {
+        name: String,
+        #[arg(long)]
+        seconds: Option<i64>,
+    },
+    TimePreview {
+        name: String,
+        at: chrono::DateTime<chrono::Utc>,
+        #[arg(value_enum)]
+        scope: crate::model::time_recovery::Scope,
+        #[arg(long, default_value = "")]
+        key: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, default_value = "")]
+        target_prefix: String,
+        #[arg(long)]
+        in_place: bool,
+    },
+    TimeRestore {
+        id: Uuid,
+        #[arg(long, conflicts_with = "after")]
+        digest: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+    },
+    Versioning {
+        name: String,
+        #[arg(value_enum)]
+        mode: Option<crate::model::history::Versioning>,
+    },
+    Versions {
+        name: String,
+        #[arg(long, default_value = "")]
+        prefix: String,
+        #[arg(long)]
+        key_marker: Option<String>,
+        #[arg(long)]
+        version_marker: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: i32,
+    },
+    PreviewRetention {
+        name: String,
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        #[arg(long, default_value_t = 3)]
+        keep: u32,
+    },
+    RestoreVersion {
+        name: String,
+        key: String,
+        version_id: String,
+    },
+    DeleteVersion {
+        name: String,
+        key: String,
+        version_id: String,
+    },
     Mirroring {
         name: String,
         #[command(subcommand)]
@@ -762,7 +821,13 @@ impl Command {
             Self::Init { .. }
             | Self::Status { .. }
             | Self::Audit { .. }
-            | Self::Bucket(Buckets::List | Buckets::Journal { enabled: None, .. })
+            | Self::Bucket(
+                Buckets::List
+                | Buckets::Versioning { mode: None, .. }
+                | Buckets::Versions { .. }
+                | Buckets::PreviewRetention { .. }
+                | Buckets::Journal { enabled: None, .. },
+            )
             | Self::Bucket(Buckets::Mirroring {
                 command:
                     Mirroring::Show

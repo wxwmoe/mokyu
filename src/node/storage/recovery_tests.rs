@@ -212,6 +212,8 @@ pub(crate) async fn contract(catalog: &dyn RecoveryCatalog) -> Result<()> {
                 },
                 key: Some("object".into()),
                 attributes: (!deleted).then(|| Attributes {
+                    origin: None,
+                    history: None,
                     size: 0,
                     etag: format!("revision-{sequence}"),
                     metadata: serde_json::json!({}),

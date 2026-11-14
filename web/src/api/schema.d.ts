@@ -784,6 +784,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/buckets/{bucket}/time-restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["preview_time_restore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/time-window": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["recovery_window"];
+        put: operations["set_recovery_window"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/buckets/{bucket}/transfer": {
         parameters: {
             query?: never;
@@ -826,6 +858,86 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["create_web_upload"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/versioning": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["bucket_versioning"];
+        put: operations["set_bucket_versioning"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/versions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_versions"];
+        put?: never;
+        post?: never;
+        delete: operations["delete_version"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/versions/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["version_content"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/versions/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["restore_version"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/buckets/{bucket}/versions/retention-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["preview_version_retention"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2544,6 +2656,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/time-restores/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["time_restore_plan"];
+        put?: never;
+        post: operations["execute_time_restore"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/uploads": {
         parameters: {
             query?: never;
@@ -2709,7 +2837,7 @@ export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
         /** @enum {string} */
-        Action: "bucket.list" | "object.read" | "object.write" | "object.delete" | "object.acl" | "bucket.settings" | "storage.inspect";
+        Action: "bucket.list" | "object.read" | "object.write" | "object.delete" | "object.versions.list" | "object.versions.read" | "object.versions.delete" | "object.versions.restore" | "object.acl" | "bucket.settings" | "storage.inspect";
         /** @enum {string} */
         Anchor: "center" | "north" | "south" | "east" | "west" | "northwest" | "northeast" | "southwest" | "southeast";
         ApiInfo: {
@@ -2791,6 +2919,19 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
+        };
+        BucketRecoveryWindow: {
+            /** Format: int64 */
+            earliest_us?: number | null;
+            gaps: components["schemas"]["RecoveryGap"][];
+            /** Format: int64 */
+            latest_us: number;
+            /** Format: int64 */
+            retained_bytes: number;
+            /** Format: int64 */
+            seconds: number;
+            /** Format: int64 */
+            watermark: number;
         };
         BucketSettings: {
             bucket: components["schemas"]["BucketView"];
@@ -3929,6 +4070,16 @@ export interface components {
             /** Format: date-time */
             touched_at: string;
         };
+        ObjectHistoryEntry: {
+            etag?: string | null;
+            key: string;
+            latest: boolean;
+            /** Format: int64 */
+            modified_us: number;
+            /** Format: int64 */
+            size?: number | null;
+            version_id: string;
+        };
         ObjectMetadata: {
             cache_control?: string | null;
             content_disposition?: string | null;
@@ -3939,6 +4090,10 @@ export interface components {
             user?: {
                 [key: string]: string;
             };
+        };
+        ObjectVersionSelection: {
+            key: string;
+            version_id: string;
         };
         Operation: {
             /** @enum {string} */
@@ -4165,6 +4320,16 @@ export interface components {
         RecoverInput: {
             confirm?: boolean;
         };
+        RecoveryGap: {
+            /** Format: int64 */
+            after_us: number;
+            /** Format: int64 */
+            before_us: number;
+        };
+        RecoveryWindowChange: {
+            /** Format: int64 */
+            seconds: number;
+        };
         /** @enum {string} */
         RedundancyAction: "pause" | "resume" | "retry" | "reconcile" | "remove";
         RedundancyCommand: {
@@ -4325,6 +4490,19 @@ export interface components {
         ResetPassword: {
             must_change_password?: boolean;
             password: string;
+        };
+        Restored: {
+            version_id?: string | null;
+        };
+        RetentionPreview: {
+            /** Format: int64 */
+            logical_bytes: number;
+            /** Format: int64 */
+            shared_bytes: number;
+            /** Format: int64 */
+            time_protected_bytes: number;
+            /** Format: int64 */
+            versions: number;
         };
         RewriteRequest: {
             action: string;
@@ -5197,6 +5375,45 @@ export interface components {
             /** Format: int64 */
             revision: number;
         };
+        TimeRestoreConfirmation: {
+            digest: string;
+        };
+        TimeRestoreItem: {
+            failure_code?: string | null;
+            key: string;
+            state: string;
+            target: string;
+        };
+        TimeRestorePlan: {
+            counts: {
+                [key: string]: number;
+            };
+            digest: string;
+            /** Format: int64 */
+            expires_us: number;
+            /** Format: uuid */
+            id: string;
+            items: components["schemas"]["TimeRestoreItem"][];
+            next?: string | null;
+            phase: string;
+            request: components["schemas"]["TimeRestoreRequest"];
+            /** Format: uuid */
+            source_bucket: string;
+            /** Format: int64 */
+            watermark: number;
+        };
+        TimeRestoreRequest: {
+            /** Format: date-time */
+            at: string;
+            in_place?: boolean;
+            key?: string;
+            scope: components["schemas"]["TimeRestoreScope"];
+            /** Format: uuid */
+            target_bucket: string;
+            target_prefix?: string;
+        };
+        /** @enum {string} */
+        TimeRestoreScope: "object" | "prefix" | "bucket";
         Toggle: {
             enabled: boolean;
         };
@@ -5334,6 +5551,14 @@ export interface components {
             /** Format: int64 */
             revision: number;
         };
+        VersionPage: {
+            next_key?: string | null;
+            next_version?: string | null;
+            prefixes: string[];
+            rows: components["schemas"]["ObjectHistoryEntry"][];
+        };
+        /** @enum {string} */
+        Versioning: "off" | "enabled" | "suspended";
         Website: {
             error_document: string;
             index_document: string;
@@ -6885,6 +7110,77 @@ export interface operations {
             };
         };
     };
+    preview_time_restore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TimeRestoreRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TimeRestorePlan"];
+                };
+            };
+        };
+    };
+    recovery_window: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketRecoveryWindow"];
+                };
+            };
+        };
+    };
+    set_recovery_window: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecoveryWindowChange"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BucketRecoveryWindow"];
+                };
+            };
+        };
+    };
     bucket_transfer: {
         parameters: {
             query?: never;
@@ -6956,6 +7252,180 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Transfer"];
+                };
+            };
+        };
+    };
+    bucket_versioning: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Versioning"];
+                };
+            };
+        };
+    };
+    set_bucket_versioning: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Versioning"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Versioning"];
+                };
+            };
+        };
+    };
+    list_versions: {
+        parameters: {
+            query?: {
+                prefix?: string;
+                delimiter?: string | null;
+                key_marker?: string | null;
+                version_marker?: string | null;
+                max_keys?: number | null;
+            };
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionPage"];
+                };
+            };
+        };
+    };
+    delete_version: {
+        parameters: {
+            query: {
+                key: string;
+                version_id: string;
+            };
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    version_content: {
+        parameters: {
+            query: {
+                key: string;
+                version_id: string;
+            };
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            206: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    restore_version: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ObjectVersionSelection"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Restored"];
+                };
+            };
+        };
+    };
+    preview_version_retention: {
+        parameters: {
+            query?: {
+                days?: number;
+                keep?: number;
+            };
+            header?: never;
+            path: {
+                bucket: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionPreview"];
                 };
             };
         };
@@ -10107,6 +10577,54 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    time_restore_plan: {
+        parameters: {
+            query?: {
+                after?: string | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TimeRestorePlan"];
+                };
+            };
+        };
+    };
+    execute_time_restore: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TimeRestoreConfirmation"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TimeRestorePlan"];
                 };
             };
         };

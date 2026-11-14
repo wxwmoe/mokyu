@@ -29,6 +29,19 @@ pub(in super::super) async fn purge_batch(
         tx.commit().await?;
         return Ok(false);
     }
+    if super::super::time_recovery::purge_history(&mut tx, bucket, batch).await? {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    if queries::purge_versions(bucket, batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0
+    {
+        tx.commit().await?;
+        return Ok(false);
+    }
     queries::purge_upload_history(bucket, active, batch)
         .execute(&mut *tx)
         .await?;

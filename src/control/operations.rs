@@ -1157,6 +1157,131 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
             let buckets: Vec<Bucket> = app.buckets.all().await?;
             Ok(serde_json::to_value(buckets)?)
         }
+        Command::Bucket(Buckets::RecoveryWindow { name, seconds }) => {
+            if seconds.is_some() {
+                app.writable()?;
+            }
+            let b = app.bucket(&name, false).await?;
+            Ok(serde_json::to_value(
+                app.objects.time_window(principal, b.id, seconds).await?,
+            )?)
+        }
+        Command::Bucket(Buckets::TimePreview {
+            name,
+            at,
+            scope,
+            key,
+            target,
+            target_prefix,
+            in_place,
+        }) => {
+            app.writable()?;
+            let b = app.bucket(&name, false).await?;
+            let target_bucket = match target {
+                Some(n) => app.bucket(&n, false).await?.id,
+                None => b.id,
+            };
+            Ok(serde_json::to_value(
+                app.objects
+                    .time_preview(
+                        principal,
+                        b.id,
+                        &crate::model::time_recovery::Request {
+                            at,
+                            scope,
+                            key,
+                            target_bucket,
+                            target_prefix,
+                            in_place,
+                        },
+                    )
+                    .await?,
+            )?)
+        }
+        Command::Bucket(Buckets::TimeRestore { id, digest, after }) => {
+            if digest.is_some() {
+                app.writable()?;
+            }
+            let v = app
+                .objects
+                .time_plan(principal, id, digest.as_deref(), after.as_deref())
+                .await?;
+            if digest.is_some() {
+                app.wake_maintenance.notify_waiters();
+            }
+            Ok(serde_json::to_value(v)?)
+        }
+        Command::Bucket(Buckets::Versioning { name, mode }) => {
+            let b = app.bucket(&name, mode.is_some()).await?;
+            Ok(serde_json::to_value(
+                app.objects.versioning(principal, b.id, mode).await?,
+            )?)
+        }
+        Command::Bucket(Buckets::Versions {
+            name,
+            prefix,
+            key_marker,
+            version_marker,
+            limit,
+        }) => {
+            let b = app.bucket(&name, false).await?;
+            let p = crate::authorization::Permit::for_action(
+                principal.clone(),
+                b.id,
+                Action::ListVersions,
+            );
+            Ok(serde_json::to_value(
+                app.objects
+                    .versions(
+                        &p,
+                        b.id,
+                        &crate::model::history::Selection {
+                            prefix,
+                            key_marker,
+                            version_marker,
+                            max_keys: Some(limit),
+                            delimiter: None,
+                        },
+                    )
+                    .await?,
+            )?)
+        }
+        Command::Bucket(Buckets::PreviewRetention { name, days, keep }) => {
+            let bucket = app.bucket(&name, false).await?;
+            Ok(serde_json::to_value(
+                app.objects
+                    .retention_preview(
+                        principal,
+                        bucket.id,
+                        crate::model::history::RetentionFilter { days, keep },
+                    )
+                    .await?,
+            )?)
+        }
+        Command::Bucket(Buckets::RestoreVersion {
+            name,
+            key,
+            version_id,
+        }) => {
+            let b = app.bucket(&name, true).await?;
+            Ok(json!({"version_id":app.restore_version(principal,b.id,&key,&version_id).await?}))
+        }
+        Command::Bucket(Buckets::DeleteVersion {
+            name,
+            key,
+            version_id,
+        }) => {
+            let b = app.bucket(&name, true).await?;
+            let p = crate::authorization::Permit::for_action(
+                principal.clone(),
+                b.id,
+                Action::DeleteVersion,
+            );
+            Ok(serde_json::to_value(
+                app.history_delete(&p, b.id, &key, Some(&version_id), None)
+                    .await?,
+            )?)
+        }
         Command::Bucket(Buckets::Mirroring { name, command }) => {
             use crate::cli::Mirroring;
             let bucket = app.bucket(&name, true).await?.id;

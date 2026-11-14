@@ -88,6 +88,12 @@ class Fixture:
         assert (reply.returncode == 0) == succeeds, reply.stderr
         return json.loads(reply.stdout) if succeeds else None
 
+    def grant(self, *actions):
+        route = '/api/v1/s3-credentials/' + self.credentials['access_key'] + '/grants'
+        response = self.session.put(self.web + route, headers=self.headers,
+                                    json=[dict(bucket_id=self.bucket_id, actions=actions)], timeout=30)
+        response.raise_for_status()
+
     def api(self, path, value=None, expected=200, headers=None):
         response = self.session.request('GET' if value is None else 'POST', self.web + path,
                                         headers=self.headers if headers is None else headers, json=value, timeout=150)

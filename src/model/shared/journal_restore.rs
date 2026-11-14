@@ -365,6 +365,54 @@ impl RecoveryStore for Backend {
             .as_ref()
             .context("missing recovered object")?;
         let key = change.key.as_deref().context("missing recovered key")?;
+        use crate::model::{
+            history::{Subject, subject},
+            journal::record::History,
+        };
+        let mut stage_meta = obj.metadata.clone();
+        let (logical, history_id, order, when, marker, count) =
+            match (subject(key)?, obj.history.as_ref()) {
+                (Subject::Current(logical), None) => (logical, None, None, None, false, 1),
+                (
+                    Subject::History(logical, id),
+                    Some(History::Version {
+                        order,
+                        time,
+                        marker,
+                    }),
+                ) => (
+                    logical,
+                    Some(id),
+                    Some(*order),
+                    Some(*time),
+                    *marker == 1,
+                    0,
+                ),
+                (
+                    Subject::Window,
+                    Some(History::Window {
+                        seconds,
+                        floor,
+                        gaps,
+                    }),
+                ) => {
+                    stage_meta = serde_json::to_value(gaps)?;
+                    ("", Some("window"), Some(*seconds), Some(*floor), true, 0)
+                }
+                (Subject::Point(logical, _), Some(History::Point { tick, time, marker })) => (
+                    logical,
+                    Some("point"),
+                    Some(*tick),
+                    Some(*time),
+                    *marker == 1,
+                    0,
+                ),
+                (Subject::Mode, Some(History::State { mode })) => {
+                    ("", Some("mode"), Some(i64::from(*mode)), None, true, 0)
+                }
+                _ => anyhow::bail!("invalid recovery version"),
+            };
+        let identity = blake3::hash(key.as_bytes()).to_hex();
         let mime = obj
             .metadata
             .get("content_type")
@@ -376,14 +424,21 @@ impl RecoveryStore for Backend {
             job,
             change.bucket,
             key,
+            identity.as_str(),
+            logical,
+            history_id,
+            order,
+            when,
+            marker,
             obj.size,
             &obj.etag,
-            &obj.metadata,
+            &stage_meta,
             &obj.checksums,
             &obj.payload,
             obj.modified_us,
             mime,
-            q::category(key, mime),
+            q::category(logical, mime),
+            obj.origin,
         )
         .execute(&mut *tx)
         .await?;
@@ -401,7 +456,7 @@ impl RecoveryStore for Backend {
             .execute(&mut *tx)
             .await?;
         }
-        q::advance(key, obj.size, job, change.bucket)
+        q::advance(key, obj.size * count, count, job, change.bucket)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -435,6 +490,56 @@ impl RecoveryStore for Backend {
                 == u64::try_from(objects)?,
             "recovered object count mismatch"
         );
+        let mode = q::restore_mode(job, source).fetch_one(&mut *tx).await?;
+        if mode != 0 {
+            q::version_rows(bucket, bucket, job, source)
+                .execute(&mut *tx)
+                .await?;
+            q::version_clock(bucket, bucket).execute(&mut *tx).await?;
+            q::missing_heads(bucket).execute(&mut *tx).await?;
+            q::retire_heads(bucket).execute(&mut *tx).await?;
+            q::version_heads(bucket).execute(&mut *tx).await?;
+            q::ready_heads(bucket, bucket).execute(&mut *tx).await?;
+            q::charge_history(&mut tx, bucket).await?;
+            super::queries::history::set_mode(
+                bucket,
+                crate::model::history::Versioning::from_code(mode)?.code(),
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some((seconds, first, prior_gaps)) = q::time_window_record(job, source)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            super::queries::time_recovery::start(bucket, seconds, first, first)
+                .execute(&mut *tx)
+                .await?;
+            q::time_rows(bucket, bucket, job, source)
+                .execute(&mut *tx)
+                .await?;
+            q::time_clock(bucket).execute(&mut *tx).await?;
+            use super::queries::time_recovery as clock;
+            let (_, _, last, _) = clock::window(bucket).fetch_one(&mut *tx).await?;
+            let now = clock::now().fetch_one(&mut *tx).await?.max(last);
+            let mut gaps: Vec<crate::model::time_recovery::Gap> =
+                serde_json::from_str(&prior_gaps)?;
+            let since = gaps.last().map_or(last, |g| last.max(g.before_us));
+            if now > since {
+                gaps.push(crate::model::time_recovery::Gap {
+                    after_us: since,
+                    before_us: now,
+                });
+            }
+            gaps.retain(|g| g.before_us > first.max(now.saturating_sub(seconds * 1_000_000)));
+            clock::store_gaps(&serde_json::to_string(&gaps)?, now, bucket)
+                .execute(&mut *tx)
+                .await?;
+            q::retained_time_points(bucket).execute(&mut *tx).await?;
+        }
+        q::stream_names(job, source, bucket)
+            .execute(&mut *tx)
+            .await?;
         if source == bucket {
             q::seed_recovered(target, job, source)
                 .execute(&mut *tx)

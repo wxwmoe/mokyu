@@ -11,6 +11,7 @@ pub(crate) mod credential;
 mod error;
 pub(crate) mod external;
 pub(crate) mod external_test;
+pub(crate) mod history;
 mod id;
 pub(crate) mod image_styles;
 pub(crate) mod integrity;
@@ -63,6 +64,7 @@ pub(crate) mod storage_transfer;
 mod stream;
 pub(crate) mod task;
 pub(crate) mod tiering;
+pub(crate) mod time_recovery;
 pub(crate) mod transfer;
 
 use backend::postgres;
