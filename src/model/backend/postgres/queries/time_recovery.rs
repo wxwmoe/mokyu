@@ -126,9 +126,14 @@ pub(in super::super) fn insert_plan<'a>(
     sqlx::query(r#"INSERT INTO time_restore_plans(id,source_bucket,target_bucket,request_json,owner_json,digest,cut_seq,at_us,expires_us,phase) VALUES($1,$2,$3,$4,$5,'',$6,$7,$8,'preview')"#).bind(id).bind(b).bind(target).bind(request).bind(owner).bind(cut).bind(t).bind(expires)
 }
 
-pub(in super::super) fn digest<'a>(v: &'a str, id: Uuid) -> Statement<'a> {
-    sqlx::query(r#"UPDATE time_restore_plans SET digest=$1 WHERE id=$2"#)
+pub(in super::super) fn extend_preview(now: i64, id: Uuid) -> Statement<'static> {
+    sqlx::query("UPDATE time_restore_plans SET expires_us=GREATEST(expires_us+1,$1) WHERE id=$2 AND phase='preview' AND digest='' AND expires_us>=$3").bind(now+900_000_000).bind(id).bind(now)
+}
+
+pub(in super::super) fn digest<'a>(v: &'a str, expires: i64, id: Uuid) -> Statement<'a> {
+    sqlx::query("UPDATE time_restore_plans SET digest=$1,expires_us=$2 WHERE id=$3")
         .bind(v)
+        .bind(expires)
         .bind(id)
 }
 
@@ -196,12 +201,17 @@ pub(in super::super) fn target<'a>(b: Uuid, k: &'a str) -> Scalar<'a, Option<Id>
 
 pub(in super::super) fn scan<'a>(
     cut: i64,
+    through: i64,
     b: Uuid,
     after: &'a str,
     prefix: &'a str,
-    prefix2: &'a str,
-) -> Rows<'a, (String, Option<Id>)> {
-    sqlx::query_as(r#"SELECT p.object_key,(SELECT v.stream_id FROM object_time_points v WHERE v.bucket_id=p.bucket_id AND v.object_key=p.object_key AND v.seq<=$1 ORDER BY v.seq DESC LIMIT 1) FROM object_time_points p WHERE p.bucket_id=$2 AND p.object_key>$3 AND left(p.object_key,length($4))=$5 GROUP BY p.bucket_id,p.object_key ORDER BY p.object_key LIMIT 128"#).bind(cut).bind(b).bind(after).bind(prefix).bind(prefix2)
+    end: Option<&'a str>,
+) -> Rows<'a, (String, Option<Id>, bool)> {
+    sqlx::query_as(r#"SELECT p.object_key,
+ (SELECT v.stream_id FROM object_time_points v WHERE v.bucket_id=p.bucket_id AND v.object_key=p.object_key AND v.seq<=$1 ORDER BY v.seq DESC LIMIT 1),
+ EXISTS(SELECT 1 FROM object_time_points z WHERE z.bucket_id=p.bucket_id AND z.object_key=p.object_key AND z.seq>$2)
+ FROM object_time_points p WHERE p.bucket_id=$3 AND p.object_key>$4 AND p.object_key>=$5 AND ($6::text IS NULL OR p.object_key<$6) AND p.seq<=$2
+ GROUP BY p.bucket_id,p.object_key ORDER BY p.object_key LIMIT 128"#).bind(cut).bind(through).bind(b).bind(after).bind(prefix).bind(end)
 }
 
 pub(in super::super) async fn admin_check(tx: &mut Tx<'_>, p: &Principal) -> Result<()> {

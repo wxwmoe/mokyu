@@ -49,8 +49,12 @@ fn completion(operation: Uuid, items: &[work::Rewrite]) -> work::Completion {
                     compressed: false,
                     digest: None,
                 },
-                work::Rewrite::Pack { target, .. } => work::Outcome::Encoded {
-                    size: target.payload_size().unwrap() as i64 + 16,
+                work::Rewrite::Pack { replacements, .. } => work::Outcome::Encoded {
+                    size: crate::content::pack::frame::HEADER.len() as i64
+                        + replacements
+                            .iter()
+                            .map(|m| i64::from(m.position.encoding.stored_size))
+                            .sum::<i64>(),
                     compressed: false,
                     digest: Some(vec![8; 32]),
                 },
@@ -365,6 +369,8 @@ pub(super) async fn check(
             let work::Rewrite::Pack {
                 source,
                 target,
+                members,
+                replacements,
                 current,
                 cursor: first,
                 ..
@@ -375,10 +381,22 @@ pub(super) async fn check(
             assert_eq!(source.id, old_packs[index]);
             assert_eq!(*first, cursor);
             assert_eq!(current.len(), 2);
-            assert_eq!(
-                target.nonce.as_ref().unwrap()[0] >> 3,
-                crate::content::nonce::PACK
-            );
+            assert_eq!(target.algorithm, "none");
+            assert!(target.block_key_id.is_none() && target.nonce.is_none());
+            assert_eq!(members.len(), 2);
+            assert_eq!(replacements.len(), members.len());
+            for (before, after) in members.iter().zip(replacements) {
+                assert_eq!(after.uuid, before.uuid);
+                assert_eq!(after.hash, before.hash);
+                let encoding = &after.position.encoding;
+                assert_ne!(encoding.location_id, before.position.encoding.location_id);
+                assert_eq!(encoding.algorithm, "aes-256-gcm");
+                assert_eq!(encoding.block_key_id, Some(block));
+                assert_eq!(encoding.stored_size, after.raw_size + 16);
+                let nonce = encoding.nonce.as_ref().unwrap();
+                assert_eq!(nonce[0] >> 3, crate::content::nonce::CHUNK);
+                assert!(nonces.insert(nonce.clone()));
+            }
         } else {
             assert!(
                 matches!(&selected[0], work::Rewrite::Chunk { source, .. } if source.id == cursor)

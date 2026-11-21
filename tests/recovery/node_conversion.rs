@@ -1,6 +1,8 @@
 use super::*;
 use crate::model::cluster::NodeWrites;
-use crate::model::{Id, node_chunk as chunk, node_write as write, raw::Conversion};
+use crate::model::{
+    Id, node_chunk as chunk, node_pack as packing, node_write as write, raw::Conversion,
+};
 
 pub(super) async fn check(
     backend: &Backend,
@@ -142,14 +144,25 @@ async fn check_case(
     let ready = backend.activate_chunks(&node, key, input, vec![]).await?;
     assert_eq!(ready.packing.is_some(), packed);
     use base64::Engine;
-    let outcome = packed.then(|| crate::model::node_pack::Encoded {
-        chunks: vec![0, 0],
-        packs: vec![(
-            0,
-            264,
-            base64::engine::general_purpose::STANDARD.encode([9; 32]),
-        )],
-    });
+    let outcome = if let Some(batch) = &ready.packing {
+        assert_eq!(batch.packs.len(), 1);
+        let pack = batch.pack(storage, 0)?;
+        let size = crate::content::pack::frame::HEADER.len() as i64 + pack.raw_size;
+        Some(packing::Encoded {
+            chunks: batch
+                .chunks
+                .iter()
+                .map(|c| packing::encoded(i64::from(c.size), false))
+                .collect::<Result<_>>()?,
+            packs: vec![(
+                0,
+                packing::encoded(size, false)?,
+                base64::engine::general_purpose::STANDARD.encode([9; 32]),
+            )],
+        })
+    } else {
+        None
+    };
     let completion = |packed| chunk::Commit {
         packed,
         run,
@@ -165,7 +178,7 @@ async fn check_case(
         },
     };
     if let Some(mut invalid) = outcome.clone() {
-        invalid.chunks[0] = 1;
+        invalid.chunks[0] = 0;
         assert!(
             backend
                 .commit_chunks(&node, key, completion(Some(invalid)))

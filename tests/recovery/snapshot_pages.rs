@@ -20,7 +20,7 @@ async fn select_and_verify_a_gibibyte_checkpoint() {
     let journal = marker::Journal::create(id, &deployment).unwrap();
     let key = journal.unlock(id, &deployment).unwrap();
     let format = Format {
-        storage: Uuid::from_u128(77),
+        storage: id,
         encrypted: true,
         journal: journal.journal_id,
         epoch: journal.writer_epoch,
@@ -32,7 +32,8 @@ async fn select_and_verify_a_gibibyte_checkpoint() {
     let mut total = 0u64;
     let start = Instant::now();
     let per_bucket = 21_000usize;
-    while total < 1024 * 1024 * 1024 {
+    let suffix = "x".repeat(885);
+    while total < 1024 * 1024 * 1024 || buckets.len() * per_bucket < 700_000 {
         let bucket = Uuid::new_v4();
         let mut rows = Vec::with_capacity(per_bucket);
         let mut rng = blake3::Hasher::new();
@@ -43,7 +44,7 @@ async fn select_and_verify_a_gibibyte_checkpoint() {
             rng.fill(&mut metadata);
             rows.push(Row::Object {
                 bucket,
-                key: format!("asset-{n:06}"),
+                key: format!("asset-{n:08}/{suffix}"),
                 generation: 1,
                 seq: n as i64 + 1,
                 attributes: Attributes {
@@ -127,7 +128,7 @@ async fn select_and_verify_a_gibibyte_checkpoint() {
             id,
             r#type: "local".into(),
             cluster_id: None,
-            path: None,
+            path: Some(dir.path().to_str().unwrap().to_owned()),
             endpoint_url: None,
             remote_bucket_name: None,
             region: None,
@@ -140,6 +141,13 @@ async fn select_and_verify_a_gibibyte_checkpoint() {
         material: key.material,
     };
     let read = Instant::now();
+    {
+        let (preview, _) = source.view(&store).await.unwrap();
+        assert_eq!(preview.buckets.len(), buckets.len());
+        for b in &buckets {
+            assert_eq!(preview.buckets[&b.id].objects, per_bucket.to_string());
+        }
+    }
     for b in &buckets {
         let (catalog, _) = source
             .read_selected(&store, None, Some(&BTreeSet::from([b.id])))

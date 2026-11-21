@@ -57,41 +57,47 @@ pub(in super::super) fn unpack_storage(pack: Id) -> Rows<'static, (Uuid, String,
     sqlx::query_as("SELECT s.id,s.type,sp.revision FROM storages s JOIN storage_profiles sp ON sp.storage_id=s.id JOIN packs p ON p.storage_id=s.id WHERE p.id=$1").bind(pack)
 }
 
-pub(in super::super) async fn reserve_member_encoding(
+pub(in super::super) async fn reserve_member_encodings(
     db: &mut sqlx::PgConnection,
-    c: &Chunk,
+    chunks: &[Chunk],
     task: Uuid,
-) -> Result<Id> {
-    crate::content::pack::frame::Encoding::capture(c)?;
-    let previous: Option<(Id, String, Option<Uuid>, Option<i32>, bool, String, Option<Uuid>, Option<Vec<u8>>)> = sqlx::query_as("SELECT encoding_id,state,owner_task,standalone_size,standalone_compressed,encryption_algorithm,block_key_id,nonce FROM chunk_encodings WHERE encoding_id=$1 AND chunk_id=$2 AND storage_id=$3 AND quarantined_at IS NULL FOR UPDATE")
-        .bind(c.location_id).bind(c.id).bind(c.storage_id).fetch_optional(&mut *db).await?;
-    let counter = crate::content::nonce::id(c.nonce.as_deref());
-    let id = if let Some((id, state, owner, size, compressed, algorithm, key, nonce)) = previous {
-        ensure!(
-            algorithm == c.algorithm
-                && key == c.block_key_id
-                && nonce.as_ref().is_none_or(|n| Some(n) == c.nonce.as_ref())
-                && size.is_none_or(|n| Some(n) == c.stored_size && compressed == c.compressed),
-            "member encoding identity changed"
+) -> Result<()> {
+    for chunk in chunks {
+        crate::content::pack::frame::Encoding::capture(chunk)?;
+    }
+    for batch in chunks.chunks(512) {
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            "INSERT INTO chunk_encodings AS e (encoding_id,chunk_id,storage_id,owner_task,standalone_size,standalone_compressed,encryption_algorithm,block_key_id,nonce,nonce_id,state,created_at,unreferenced_at) ",
         );
+        query.push_values(batch, |mut row, chunk| {
+            row.push_bind(chunk.location_id)
+                .push_bind(chunk.id)
+                .push_bind(chunk.storage_id)
+                .push_bind(task)
+                .push_bind(chunk.stored_size)
+                .push_bind(chunk.compressed)
+                .push_bind(&chunk.algorithm)
+                .push_bind(chunk.block_key_id)
+                .push_bind(&chunk.nonce)
+                .push_bind(crate::content::nonce::id(chunk.nonce.as_deref()))
+                .push("'uploading'")
+                .push("clock_timestamp()")
+                .push("clock_timestamp()");
+        });
+        query.push(" ON CONFLICT (encoding_id) DO UPDATE SET state='uploading',owner_task=EXCLUDED.owner_task,
+            standalone_size=EXCLUDED.standalone_size,standalone_compressed=EXCLUDED.standalone_compressed,
+            nonce=EXCLUDED.nonce,nonce_id=EXCLUDED.nonce_id,deleted_at=NULL,stored_at=NULL,unreferenced_at=EXCLUDED.unreferenced_at
+            WHERE e.chunk_id=EXCLUDED.chunk_id AND e.storage_id=EXCLUDED.storage_id AND e.quarantined_at IS NULL
+            AND (e.state IN ('retired','deleted') OR (e.state='uploading' AND e.owner_task=EXCLUDED.owner_task))
+            AND e.encryption_algorithm=EXCLUDED.encryption_algorithm AND e.block_key_id IS NOT DISTINCT FROM EXCLUDED.block_key_id
+            AND (e.nonce IS NULL OR e.nonce=EXCLUDED.nonce)
+            AND (e.standalone_size IS NULL OR (e.standalone_size=EXCLUDED.standalone_size AND e.standalone_compressed=EXCLUDED.standalone_compressed))");
         ensure!(
-            matches!(state.as_str(), "retired" | "deleted")
-                || state == "uploading" && owner == Some(task),
-            "member encoding is in use"
+            query.build().execute(&mut *db).await?.rows_affected() == batch.len() as u64,
+            "pack member encoding changed or is unavailable"
         );
-        sqlx::query("UPDATE chunk_encodings SET state='uploading',owner_task=$1,standalone_size=$2,standalone_compressed=$3,encryption_algorithm=$4,block_key_id=$5,nonce=$6,nonce_id=$7,deleted_at=NULL,stored_at=NULL,unreferenced_at=clock_timestamp() WHERE encoding_id=$8").bind(task).bind(c.stored_size).bind(c.compressed).bind(&c.algorithm)
-            .bind(c.block_key_id).bind(&c.nonce).bind(counter).bind(id).execute(&mut *db).await?;
-        id
-    } else {
-        let _inserted = sqlx::query("INSERT INTO chunk_encodings(encoding_id,chunk_id,storage_id,owner_task,standalone_size,standalone_compressed,encryption_algorithm,block_key_id,nonce,nonce_id,state,unreferenced_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'uploading',clock_timestamp())")
-            .bind(c.location_id).bind(c.id).bind(c.storage_id).bind(task).bind(c.stored_size)
-            .bind(c.compressed).bind(&c.algorithm).bind(c.block_key_id).bind(&c.nonce).bind(counter)
-            .execute(&mut *db).await?;
-        let id = c.location_id.into();
-        id
-    };
-
-    Ok(id)
+    }
+    Ok(())
 }
 
 pub(in super::super) async fn write_pack_index(

@@ -4,8 +4,8 @@ use crate::{
     content::codec,
     model::Id,
     storage::journal::{
-        replay::Summary,
         source::{Cut, Source},
+        view::Summary,
     },
 };
 use anyhow::{Result, ensure};
@@ -197,12 +197,11 @@ pub(crate) trait RecoveryStore: Send + Sync {
         sequence: i64,
         in_place: bool,
     ) -> Result<(Uuid, bool, Option<String>)>;
-    async fn recovery_item(
+    async fn recovery_items(
         &self,
         job: Uuid,
         token: Uuid,
-        change: &Change,
-        locations: &[Location],
+        items: &[(Change, Vec<Location>)],
     ) -> Result<()>;
     async fn recovery_publish(
         &self,
@@ -212,6 +211,7 @@ pub(crate) trait RecoveryStore: Send + Sync {
         project: Uuid,
         target: Uuid,
     ) -> Result<()>;
+    async fn recovery_clean_items(&self, job: Uuid, token: Uuid, source: Uuid) -> Result<()>;
     async fn recovery_orphan(
         &self,
         job: Uuid,
@@ -227,4 +227,21 @@ pub(crate) trait RecoveryStore: Send + Sync {
         target: Uuid,
         descriptor: &crate::storage::marker::Journal,
     ) -> Result<()>;
+}
+
+#[async_trait::async_trait]
+pub(crate) trait RecoveryPreparation: Sync {
+    async fn prepare_bucket(
+        &self,
+        _job: Uuid,
+        _token: Uuid,
+        _source: Uuid,
+        _project: Uuid,
+        _target: Uuid,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    async fn discard_prepared(&self, _job: Option<Uuid>) -> Result<()> {
+        Ok(())
+    }
 }

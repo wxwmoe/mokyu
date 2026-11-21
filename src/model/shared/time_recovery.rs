@@ -72,6 +72,37 @@ async fn record_window(tx: &mut q::Tx<'_>, b: Uuid, closed: bool) -> Result<()> 
     Ok(())
 }
 
+async fn preview_window(tx: &mut q::Tx<'_>, b: Uuid, req: &Request) -> Result<(i64, i64)> {
+    let mut buckets = vec![b, req.target_bucket];
+    buckets.sort_unstable();
+    buckets.dedup();
+    for x in buckets {
+        active_bucket(tx, x).await?;
+    }
+    let (sec, first, last, seq) = q::lock_window(b)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| s3s::s3_error!(InvalidRequest, "recovery window is disabled"))?;
+    let now = q::now().fetch_one(&mut **tx).await?.max(last);
+    let at = req.at.timestamp_micros();
+    ensure!(
+        (floor(first, sec, now)..=now).contains(&at),
+        s3s::s3_error!(InvalidArgument, "time is outside recovery window")
+    );
+    let gaps: Vec<Gap> = serde_json::from_str(&q::gaps(b).fetch_one(&mut **tx).await?)?;
+    ensure!(
+        !gaps.iter().any(|g| g.contains(at)),
+        s3s::s3_error!(
+            InvalidArgument,
+            "the selected time is in an unverified backup interval"
+        )
+    );
+    if at > last {
+        q::seal_read(at, b).execute(&mut **tx).await?;
+    }
+    Ok((now, seq))
+}
+
 pub(super) async fn purge_history(tx: &mut q::Tx<'_>, b: Uuid, batch: i64) -> Result<bool> {
     if let Some((plan, source)) = q::related_plan(b).fetch_optional(&mut **tx).await? {
         q::expire(plan).execute(&mut **tx).await?;
@@ -168,30 +199,8 @@ impl TimeRecovery for Backend {
         req.validate(b)?;
         let mut tx = auth::admin(self, p).await?;
         self.fence_control(&mut tx).await?;
-        let mut buckets = vec![b, req.target_bucket];
-        buckets.sort_unstable();
-        buckets.dedup();
-        for x in buckets {
-            active_bucket(&mut tx, x).await?;
-        }
-        let (sec, first, last, _) = q::lock_window(b)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| s3s::s3_error!(InvalidRequest, "recovery window is disabled"))?;
-        let now = q::now().fetch_one(&mut *tx).await?.max(last);
+        let (now, through) = preview_window(&mut tx, b, req).await?;
         let at = req.at.timestamp_micros();
-        ensure!(
-            (floor(first, sec, now)..=now).contains(&at),
-            s3s::s3_error!(InvalidArgument, "time is outside recovery window")
-        );
-        let gaps: Vec<Gap> = serde_json::from_str(&q::gaps(b).fetch_one(&mut *tx).await?)?;
-        ensure!(
-            !gaps.iter().any(|g| g.contains(at)),
-            s3s::s3_error!(
-                InvalidArgument,
-                "the selected time is in an unverified backup interval"
-            )
-        );
         let cut = q::cut(b, at).fetch_one(&mut *tx).await?;
         let id = Uuid::new_v4();
         let spec = serde_json::to_string(req)?;
@@ -214,14 +223,13 @@ impl TimeRecovery for Backend {
         hash.update(&cut.to_be_bytes());
         hash.update(spec.as_bytes());
         let mut after = String::new();
+        let end = crate::app::listing::successor(&req.key);
         loop {
-            let page = q::scan(cut, b, &after, &req.key, &req.key)
+            let page = q::scan(cut, through, b, &after, &req.key, end.as_deref())
                 .fetch_all(&mut *tx)
                 .await?;
-            if page.is_empty() {
-                break;
-            }
-            for (key, source) in page {
+            let last_page = page.len() < 128 || matches!(req.scope, Scope::Object);
+            for (key, source, changed) in page {
                 after.clone_from(&key);
                 if matches!(req.scope, Scope::Object) && key != req.key {
                     break;
@@ -231,19 +239,15 @@ impl TimeRecovery for Backend {
                     .fetch_optional(&mut *tx)
                     .await?
                     .flatten();
-                let unavailable = if let Some(id) = source {
-                    q::missing(id).fetch_one(&mut *tx).await?
-                } else {
-                    false
-                };
                 let state = match (source, expected) {
-                    _ if unavailable => "missing",
+                    _ if req.in_place && changed => "conflict",
                     (None, None) => continue,
                     (None, Some(_)) if req.in_place => "remove",
                     (None, _) => continue,
+                    (Some(old), Some(cur)) if !req.in_place || old == cur => "skip",
+                    (Some(id), _) if q::missing(id).fetch_one(&mut *tx).await? => "missing",
                     (Some(_), None) => "add",
-                    (Some(old), Some(cur)) if req.in_place && old != cur => "replace",
-                    _ => "skip",
+                    (Some(_), Some(_)) => "replace",
                 };
                 let image = serde_json::to_vec(&(&key, &target, source, expected, state))?;
                 hash.update(&(image.len() as u64).to_be_bytes());
@@ -252,16 +256,31 @@ impl TimeRecovery for Backend {
                     .execute(&mut *tx)
                     .await?;
             }
-            if matches!(req.scope, Scope::Object) {
-                break;
+            if last_page {
+                let expires = q::now().fetch_one(&mut *tx).await? + 900_000_000;
+                q::digest(&hash.finalize().to_hex(), expires, id)
+                    .execute(&mut *tx)
+                    .await?;
+                let v = view(&mut tx, id, None).await?;
+                tx.commit().await?;
+                return Ok(v);
             }
+            tx.commit().await?;
+            #[cfg(feature = "fault-injection")]
+            crate::faults::point("time-preview-between-pages").await;
+            tx = auth::admin(self, p).await?;
+            self.fence_control(&mut tx).await?;
+            let now = q::now().fetch_one(&mut *tx).await?;
+            ensure!(
+                q::extend_preview(now, id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                    == 1,
+                s3s::s3_error!(PreconditionFailed)
+            );
+            preview_window(&mut tx, b, req).await?;
         }
-        q::digest(&hash.finalize().to_hex(), id)
-            .execute(&mut *tx)
-            .await?;
-        let v = view(&mut tx, id, None).await?;
-        tx.commit().await?;
-        Ok(v)
     }
     async fn time_plan(
         &self,
@@ -277,6 +296,7 @@ impl TimeRecovery for Backend {
             owner == serde_json::to_string(p)?,
             s3s::s3_error!(AccessDenied)
         );
+        ensure!(!stored.is_empty(), s3s::s3_error!(PreconditionFailed));
         if let Some(d) = digest {
             ensure!(
                 d == stored && matches!(phase.as_str(), "preview" | "running" | "done"),
@@ -406,8 +426,20 @@ impl TimeRecovery for Backend {
     async fn time_expire(&self) -> Result<()> {
         let mut tx = h::begin(self, true).await?;
         for (id, b) in q::expired().fetch_all(&mut *tx).await? {
-            q::expire(id).execute(&mut *tx).await?;
-            q::release_plan(id).execute(&mut *tx).await?;
+            let Some((_, _, _, _, digest, _, expires, phase)) =
+                q::plan(id).fetch_optional(&mut *tx).await?
+            else {
+                continue;
+            };
+            if phase != "preview" || expires >= q::now().fetch_one(&mut *tx).await? {
+                continue;
+            }
+            if digest.is_empty() {
+                q::delete_plan(id).execute(&mut *tx).await?;
+            } else {
+                q::expire(id).execute(&mut *tx).await?;
+                q::release_plan(id).execute(&mut *tx).await?;
+            }
             q::free_retained(b).execute(&mut *tx).await?;
         }
         if let Some(b) = q::due_window().fetch_optional(&mut *tx).await?

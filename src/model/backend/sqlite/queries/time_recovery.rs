@@ -129,9 +129,14 @@ pub(in super::super) fn insert_plan<'a>(
     sqlx::query(r#"INSERT INTO time_restore_plans(id,source_bucket,target_bucket,request_json,owner_json,digest,cut_seq,at_us,expires_us,phase) VALUES(?,?,?,?,?,'',?,?,?,'preview')"#).bind(id).bind(b).bind(target).bind(request).bind(owner).bind(cut).bind(t).bind(expires)
 }
 
-pub(in super::super) fn digest<'a>(v: &'a str, id: Uuid) -> Statement<'a> {
-    sqlx::query(r#"UPDATE time_restore_plans SET digest=? WHERE id=?"#)
+pub(in super::super) fn extend_preview(now: i64, id: Uuid) -> Statement<'static> {
+    sqlx::query("UPDATE time_restore_plans SET expires_us=MAX(expires_us+1,?) WHERE id=? AND phase='preview' AND digest='' AND expires_us>=?").bind(now+900_000_000).bind(id).bind(now)
+}
+
+pub(in super::super) fn digest<'a>(v: &'a str, expires: i64, id: Uuid) -> Statement<'a> {
+    sqlx::query("UPDATE time_restore_plans SET digest=?,expires_us=? WHERE id=?")
         .bind(v)
+        .bind(expires)
         .bind(id)
 }
 
@@ -198,17 +203,22 @@ pub(in super::super) fn target<'a>(b: Uuid, k: &'a str) -> Scalar<'a, Option<Id>
 }
 
 pub(in super::super) fn quota_ok(b: Uuid, b2: Uuid) -> Scalar<'static, bool> {
-    sqlx::query_scalar(r#"SELECT NOT EXISTS(SELECT 1 FROM quota_scopes WHERE ((scope='bucket' AND scope_id=?) OR (scope='project' AND scope_id=(SELECT project_id FROM buckets WHERE id=?))) AND logical_bytes_limit IS NOT NULL AND used_bytes+reserved_bytes>logical_bytes_limit)"#).bind(b).bind(b2)
+    sqlx::query_scalar(r#"SELECT NOT EXISTS(SELECT 1 FROM quota_scopes WHERE ((scope='bucket' AND scope_id=?) OR (scope='project' AND scope_id=(SELECT project_id FROM published_buckets WHERE id=?))) AND logical_bytes_limit IS NOT NULL AND used_bytes+reserved_bytes>logical_bytes_limit)"#).bind(b).bind(b2)
 }
 
 pub(in super::super) fn scan<'a>(
     cut: i64,
+    through: i64,
     b: Uuid,
     after: &'a str,
     prefix: &'a str,
-    prefix2: &'a str,
-) -> Rows<'a, (String, Option<Id>)> {
-    sqlx::query_as(r#"SELECT CAST(p.object_key AS TEXT),(SELECT v.stream_id FROM object_time_points v WHERE v.bucket_id=p.bucket_id AND v.object_key=p.object_key AND v.seq<=? ORDER BY v.seq DESC LIMIT 1) FROM object_time_points p WHERE p.bucket_id=? AND p.object_key>? AND substr(p.object_key,1,length(?))=? GROUP BY p.bucket_id,p.object_key ORDER BY p.object_key LIMIT 128"#).bind(cut).bind(b).bind(after.as_bytes()).bind(prefix.as_bytes()).bind(prefix2.as_bytes())
+    end: Option<&'a str>,
+) -> Rows<'a, (String, Option<Id>, bool)> {
+    sqlx::query_as(r#"SELECT CAST(p.object_key AS TEXT),
+ (SELECT v.stream_id FROM object_time_points v WHERE v.bucket_id=p.bucket_id AND v.object_key=p.object_key AND v.seq<=? ORDER BY v.seq DESC LIMIT 1),
+ EXISTS(SELECT 1 FROM object_time_points z WHERE z.bucket_id=p.bucket_id AND z.object_key=p.object_key AND z.seq>?)
+ FROM object_time_points p WHERE p.bucket_id=? AND p.object_key>? AND p.object_key>=? AND (? IS NULL OR p.object_key<?) AND p.seq<=?
+ GROUP BY p.bucket_id,p.object_key ORDER BY p.object_key LIMIT 128"#).bind(cut).bind(through).bind(b).bind(after.as_bytes()).bind(prefix.as_bytes()).bind(end.map(str::as_bytes)).bind(end.map(str::as_bytes)).bind(through)
 }
 
 pub(in super::super) async fn admin_check(tx: &mut Tx<'_>, p: &Principal) -> Result<()> {

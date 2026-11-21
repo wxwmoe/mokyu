@@ -237,9 +237,9 @@ pub(in super::super) async fn restore_member_encoding(
 ) -> Result<Id> {
     let mut tx = pool.begin().await?;
     lock_execution(&mut tx, task).await?;
-    let id = queries::reserve_member_encoding(&mut tx, c, task.id).await?;
+    queries::reserve_member_encodings(&mut tx, std::slice::from_ref(c), task.id).await?;
     tx.commit().await?;
-    Ok(id)
+    Ok(c.location_id.into())
 }
 
 pub(in super::super) async fn insert_pack_members(

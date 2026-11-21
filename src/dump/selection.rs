@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn list_distinguishes_exact_keys_from_prefixes() -> Result<()> {
         let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(crate::storage::journal::catalog::Catalog::SCHEMA)?;
         let bucket = Uuid::new_v4();
         db.execute("INSERT INTO buckets VALUES(?,1,'media',3,0,1)", [bucket])?;
         for (seq, key) in (1_i64..).zip(["photos/a", "photos/sub/b", "photos/sub/c"]) {

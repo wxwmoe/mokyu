@@ -426,7 +426,7 @@ pub(in super::super) fn ready_heads(bucket: Uuid, owner: Uuid) -> Statement<'sta
     sqlx::query("UPDATE streams SET state='ready' WHERE bucket_id=$1 AND id IN (SELECT stream_id FROM objects WHERE bucket_id=$2 AND stream_id IS NOT NULL)").bind(bucket).bind(owner)
 }
 pub(in super::super) fn stream_names(job: Uuid, source: Uuid, bucket: Uuid) -> Statement<'static> {
-    sqlx::query("UPDATE streams SET object_key=(SELECT i.logical_key FROM journal_restore_items i WHERE i.job=$1 AND i.source_bucket=$2 AND i.stage_key=streams.object_key) WHERE bucket_id=$3").bind(job).bind(source).bind(bucket)
+    sqlx::query("UPDATE streams AS s SET object_key=i.logical_key FROM journal_restore_items AS i WHERE i.job=$1 AND i.source_bucket=$2 AND s.bucket_id=$3 AND s.object_key=i.stage_key").bind(job).bind(source).bind(bucket)
 }
 pub(in super::super) fn complete_bucket(job: Uuid, source: Uuid) -> Statement<'static> {
     sqlx::query(
@@ -436,10 +436,8 @@ pub(in super::super) fn complete_bucket(job: Uuid, source: Uuid) -> Statement<'s
     .bind(source)
 }
 
-pub(in super::super) fn remove_items(job: Uuid, source: Uuid) -> Statement<'static> {
-    sqlx::query("DELETE FROM journal_restore_items WHERE job=$1 AND source_bucket=$2")
-        .bind(job)
-        .bind(source)
+pub(in super::super) fn remove_items(job: Uuid, source: Uuid, limit: i64) -> Statement<'static> {
+    sqlx::query("DELETE FROM journal_restore_items WHERE job=$1 AND source_bucket=$2 AND object_key IN (SELECT object_key FROM journal_restore_items WHERE job=$1 AND source_bucket=$2 ORDER BY object_key LIMIT $3)").bind(job).bind(source).bind(limit)
 }
 
 pub(in super::super) fn orphan<'a>(
@@ -492,7 +490,7 @@ pub(in super::super) async fn create_bucket_with_quota(
 }
 
 pub(in super::super) fn packed_encoding(uid: Uuid, chunk: Id, storage: Uuid) -> Statement<'static> {
-    sqlx::query("INSERT INTO chunk_encodings(encoding_id,chunk_id,storage_id,state,encryption_algorithm,encoding_fingerprint) VALUES($1,$2,$3,'deleted','none',decode(repeat('00',32),'hex'))").bind(uid).bind(chunk).bind(storage)
+    sqlx::query("INSERT INTO chunk_encodings(encoding_id,chunk_id,storage_id,standalone_compressed,state,created_at,encryption_algorithm,encoding_fingerprint) VALUES($1,$2,$3,FALSE,'deleted',clock_timestamp(),'none',decode(repeat('00',32),'hex'))").bind(uid).bind(chunk).bind(storage)
 }
 pub(in super::super) fn seed_recovered(
     storage: Uuid,
@@ -540,3 +538,5 @@ pub(in super::super) fn time_clock(b: Uuid) -> Statement<'static> {
 pub(in super::super) fn retained_time_points(b: Uuid) -> Statement<'static> {
     sqlx::query("INSERT INTO time_retained_streams(bucket_id,stream_id,bytes) SELECT DISTINCT t.bucket_id,t.stream_id,s.size FROM object_time_points t JOIN streams s ON s.id=t.stream_id WHERE t.bucket_id=$1 AND NOT EXISTS(SELECT 1 FROM objects o WHERE o.bucket_id=t.bucket_id AND o.stream_id=t.stream_id) AND NOT EXISTS(SELECT 1 FROM object_versions v WHERE v.bucket_id=t.bucket_id AND v.stream_id=t.stream_id)").bind(b)
 }
+
+impl crate::model::journal::restore::RecoveryPreparation for Backend {}

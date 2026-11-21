@@ -21,8 +21,9 @@ pid_file = Path(os.environ['MOKYU_TEST_PID_FILE'])
 fault_dir = Path(os.environ['MOKYU_TEST_FAULT_DIR'])
 
 
-def cli(*args):
-    result = subprocess.run(command + ['cli', *args], capture_output=True, text=True, timeout=25)
+def cli(*args, value=None):
+    result = subprocess.run(command + ['cli', *args], input=json.dumps(value) if value is not None else None,
+                            capture_output=True, text=True, timeout=25)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -73,6 +74,8 @@ def restart():
 
 
 raw = os.urandom(9 * 1024 * 1024 + 17)
+profile = cli('storage', 'profile', 'show', storage)
+cli('storage', 'profile', 'set', storage, '-', value={**profile, 'pack_enabled': False})
 s3.put_object(Bucket=bucket, Key='rewrite-source', Body=raw)
 before = identities()
 preview = cli('storage', 'rewrite', storage, 'preview')
@@ -106,6 +109,8 @@ print('PASS loose rewrite preview, confirmation, pause fence, resume, encoding i
 
 packed_raw = os.urandom(9 * 1024 * 1024 + 29)
 s3.put_object(Bucket=bucket, Key='rewrite-packed-source', Body=packed_raw)
+profile = cli('storage', 'profile', 'show', storage)
+cli('storage', 'profile', 'set', storage, '-', value={**profile, 'pack_enabled': True})
 completed(cli('pack', 'run')['task_id'])
 old = db.execute("SELECT id FROM packs WHERE storage_id=%s AND state='ready' ORDER BY id", (storage_id,)).fetchall()
 assert old
@@ -134,7 +139,16 @@ assert cli('task', 'show', job)['state'] == 'paused'
 cli('maintenance', 'disable')
 cli('task', 'resume', job)
 completed(job)
-assert db.execute("SELECT count(*) FROM packs WHERE storage_id=%s AND state='ready' AND block_key_id=%s", (storage_id, key_id)).fetchone()[0] == len(old)
+replacements = db.execute("""
+    SELECT p.id, p.member_count, count(m.chunk_id),
+           count(m.chunk_id) FILTER (WHERE m.block_key_id=%s AND m.nonce IS NOT NULL)
+    FROM packs p LEFT JOIN pack_members m ON m.pack_id=p.id
+    WHERE p.storage_id=%s AND p.state='ready' AND p.encryption_algorithm='none'
+      AND p.block_key_id IS NULL AND p.nonce IS NULL AND NOT p.pack_compressed
+    GROUP BY p.id
+""", (key_id, storage_id)).fetchall()
+assert len(replacements) == len(old)
+assert all(expected == members == encrypted for _, expected, members, encrypted in replacements)
 assert all(state == 'retired' for (state,) in db.execute('SELECT state FROM packs WHERE id=ANY(%s)', ([row[0] for row in old],)).fetchall())
 assert s3.get_object(Bucket=bucket, Key='rewrite-source')['Body'].read() == raw
 assert s3.get_object(Bucket=bucket, Key='rewrite-packed-source')['Body'].read() == packed_raw

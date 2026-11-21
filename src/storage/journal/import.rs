@@ -1,11 +1,11 @@
-use super::{replay::Catalog, source};
+use super::{source, view::View};
 use crate::{
     app::App,
     content::{codec, pack},
     model::{
         Id,
         journal::{
-            record::{Kind, Material, Reference},
+            record::{Change, Kind, Material, Reference},
             restore::Location,
         },
     },
@@ -49,10 +49,10 @@ impl CarrierDigest {
         }
     }
 }
-fn role(m: &Material) -> &'static str {
-    match m {
-        Material::Raw { .. } => "raw",
-        Material::Fragment { .. } => "fragment",
+fn role(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Raw => "raw",
+        Kind::Fragment => "fragment",
         _ => "chunk",
     }
 }
@@ -96,17 +96,17 @@ pub(crate) struct Import<'a> {
     pub destination: Arc<dyn ObjectStore>,
     pub client: Option<Client>,
     pub keys: BTreeMap<Uuid, codec::Key>,
-    pub locations: BTreeMap<Reference, Id>,
+    pub catalog: &'a View,
 }
 
 impl Import<'_> {
-    async fn save(&mut self, mat: &Material, pack: Option<(Id, i32, i64)>) -> Result<Id> {
+    async fn save(&self, mat: &Material, pack: Option<(Id, i32, i64)>) -> Result<Id> {
         let id = self
             .app
             .journal
             .recovery_material(self.job, self.token, self.target, mat, pack)
             .await?;
-        self.locations.insert(mat.reference(), id);
+        self.catalog.remember(mat.reference(), id)?;
         Ok(id)
     }
 
@@ -159,12 +159,11 @@ impl Import<'_> {
         size: u64,
         expected: &[u8],
         mut pages: Option<&mut crate::storage::raw_manifest::Spool<'_>>,
-        member: Option<std::ops::Range<u64>>,
-    ) -> Result<Vec<u8>> {
+        mut consume: impl FnMut(u64, &[u8]) -> Result<()> + Send,
+    ) -> Result<()> {
         let packed = pages.is_none();
         let mut hasher = CarrierDigest::new(packed);
         let mut header = Vec::new();
-        let mut selected = Vec::new();
         let copy = !(self.same && from == to);
         let existed = if copy {
             match self.destination.head(&Path::from(to)).await {
@@ -290,15 +289,7 @@ impl Import<'_> {
                     let n = bytes.len().min(8 - header.len());
                     header.extend_from_slice(&bytes[..n]);
                 }
-                if let Some(span) = &member {
-                    let start = read - bytes.len() as u64;
-                    let a = start.max(span.start);
-                    let b = read.min(span.end);
-                    if a < b {
-                        selected
-                            .extend_from_slice(&bytes[(a - start) as usize..(b - start) as usize]);
-                    }
-                }
+                consume(read - bytes.len() as u64, &bytes)?;
                 hasher.update(&bytes);
                 if let Some(out) = &mut local {
                     tokio::io::AsyncWriteExt::write_all(out, &bytes).await?;
@@ -379,17 +370,10 @@ impl Import<'_> {
                 .abort_upload(to, upload)
                 .await;
         }
-        result?;
-        ensure!(
-            member
-                .as_ref()
-                .is_none_or(|s| s.end - s.start == selected.len() as u64),
-            "incomplete recovered member"
-        );
-        Ok(selected)
+        result
     }
     async fn raw(
-        &mut self,
+        &self,
         mat: &Material,
         source: &crate::model::raw::RawSource,
         from: &str,
@@ -406,10 +390,14 @@ impl Import<'_> {
             u64::try_from(source.size)?,
             expected,
             Some(&mut pages),
-            None,
+            |_, _| Ok(()),
         )
         .await?;
-        let id = self.save(mat, None).await?;
+        let id = self
+            .app
+            .journal
+            .recovery_material(self.job, self.token, self.target, mat, None)
+            .await?;
         let mut verified = pages.finish().await?;
         while let Some(group) = verified.next().await? {
             self.app.raw.put_pages(id, &group).await?;
@@ -418,28 +406,61 @@ impl Import<'_> {
             .raw
             .seal_pages(id, source.size, expected, None)
             .await?;
+        self.catalog.remember(mat.reference(), id)?;
         Ok(())
     }
 
-    pub async fn location(&mut self, catalog: &Catalog, reference: Reference) -> Result<Location> {
-        let mat = catalog
-            .materials
-            .get(&reference)
-            .context("missing journal material")?;
-        let kind = role(mat);
-        if let Some(id) = self.locations.get(&reference) {
-            return Ok(Location { native: *id, kind });
+    pub async fn resolve(&self, bucket: Uuid, batch: &mut [(Change, Vec<Location>)]) -> Result<()> {
+        let lanes = self.app.budget.storage_read_slots.clamp(1, 4);
+        if lanes > 1 {
+            let mut small = BTreeMap::new();
+            for span in batch.iter().flat_map(|(change, _)| &change.ranges) {
+                let r = span.material;
+                if r.kind == Kind::Raw
+                    && self.catalog.location(r)?.is_none()
+                    && let Material::Raw { source } = self.catalog.material(r)?
+                    && (0..=codec::MAX as i64).contains(&source.size)
+                {
+                    small.entry(source.location_id).or_insert(r);
+                }
+            }
+            let mut pending =
+                futures_util::stream::iter(small.into_values().map(|r| self.location(r, bucket)))
+                    .buffer_unordered(lanes);
+            let mut failure = None;
+            while let Some(result) = pending.next().await {
+                if let Err(error) = result {
+                    failure.get_or_insert(error);
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
         }
+        for (change, locations) in batch {
+            for span in &change.ranges {
+                locations.push(self.location(span.material, bucket).await?);
+            }
+        }
+        Ok(())
+    }
+
+    async fn location(&self, reference: Reference, bucket: Uuid) -> Result<Location> {
+        let kind = role(reference.kind);
+        if let Some(id) = self.catalog.location(reference)? {
+            return Ok(Location { native: id, kind });
+        }
+        let material = self.catalog.material(reference)?;
+        let mat = &material;
+        let pack_material;
         let mut physical = mat;
         if let Material::Member { pack, .. } = mat {
-            physical = catalog
-                .materials
-                .get(&Reference {
-                    kind: Kind::Pack,
-                    id: *pack,
-                    member: None,
-                })
-                .context("missing recovery pack")?;
+            pack_material = self.catalog.material(Reference {
+                kind: Kind::Pack,
+                id: *pack,
+                member: None,
+            })?;
+            physical = &pack_material;
         }
         let from = path(physical, true, self.source_layout)?;
         let to = path(physical, false, self.target_layout)?;
@@ -468,8 +489,8 @@ impl Import<'_> {
                 let size = u64::try_from(pack.stored_size.context("missing pack size")?)?;
                 let member = mat.pack_member()?.map(|(_, entry)| entry);
                 let pack_ref = physical.reference();
-                let (id, body) = if let Some(id) = self.locations.get(&pack_ref).copied() {
-                    let member = member.as_ref().context("missing recovery member")?;
+                if let Some(id) = self.catalog.location(pack_ref)? {
+                    let member = member.context("missing recovery member")?;
                     let span = member
                         .position
                         .range(member.raw_size, size, pack.member_count)?;
@@ -481,25 +502,10 @@ impl Import<'_> {
                         None,
                     )
                     .await?;
-                    (id, Some(body))
-                } else {
-                    let _memory = self.app.storage.pack_buffers(0).await?;
-                    let span = member
-                        .as_ref()
-                        .map(|m| m.position.range(m.raw_size, size, pack.member_count))
-                        .transpose()?;
-                    let expected = pack.digest.as_deref().context("missing pack digest")?;
-                    let body = self
-                        .copy_carrier(&from, &to, size, expected, None, span)
-                        .await?;
-                    let body = member.as_ref().map(|_| body);
-                    (self.save(physical, None).await?, body)
-                };
-                if let Some(member) = member {
                     pack::frame::decode_entry(
                         pack,
                         &member,
-                        body.context("missing recovery bytes")?,
+                        body,
                         &self.keys,
                         &self.app.storage.compression,
                         true,
@@ -508,11 +514,70 @@ impl Import<'_> {
                         mat,
                         Some((
                             id,
-                            i32::try_from(member.position.ordinal)?,
-                            i64::try_from(member.position.offset)?,
+                            member.position.ordinal.try_into()?,
+                            member.position.offset.try_into()?,
                         )),
                     )
                     .await?;
+                } else {
+                    let _memory = self.app.storage.pack_buffers(0).await?;
+                    let mut members = Vec::new();
+                    for material in self.catalog.pack_members(pack_ref, bucket)? {
+                        let (_, entry) = material.pack_member()?.context("missing pack member")?;
+                        let span = entry
+                            .position
+                            .range(entry.raw_size, size, pack.member_count)?;
+                        members.push((material, entry, span));
+                    }
+                    let mut next = 0;
+                    let mut encoded = Vec::new();
+                    self.copy_carrier(
+                        &from,
+                        &to,
+                        size,
+                        pack.digest.as_deref().context("missing pack digest")?,
+                        None,
+                        |offset, bytes| {
+                            let end = offset + bytes.len() as u64;
+                            while let Some((_, entry, span)) = members.get(next) {
+                                if span.start >= end {
+                                    break;
+                                }
+                                let start = span.start.max(offset);
+                                let stop = span.end.min(end);
+                                encoded.extend_from_slice(
+                                    &bytes[(start - offset) as usize..(stop - offset) as usize],
+                                );
+                                if stop < span.end {
+                                    break;
+                                }
+                                pack::frame::decode_entry(
+                                    pack,
+                                    entry,
+                                    std::mem::take(&mut encoded),
+                                    &self.keys,
+                                    &self.app.storage.compression,
+                                    true,
+                                )?;
+                                next += 1;
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                    ensure!(next == members.len(), "incomplete recovered pack members");
+                    let id = self.save(physical, None).await?;
+                    for (material, entry, _) in members {
+                        self.save(
+                            &material,
+                            Some((
+                                id,
+                                entry.position.ordinal.try_into()?,
+                                entry.position.offset.try_into()?,
+                            )),
+                        )
+                        .await?;
+                    }
                 }
             }
             Material::Fragment { size, hash, .. } => {
@@ -535,9 +600,9 @@ impl Import<'_> {
             Material::Member { .. } => unreachable!(),
         }
         Ok(Location {
-            native: *self
-                .locations
-                .get(&reference)
+            native: self
+                .catalog
+                .location(reference)?
                 .context("missing verified pack member")?,
             kind,
         })

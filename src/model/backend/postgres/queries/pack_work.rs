@@ -282,15 +282,17 @@ pub(crate) async fn prepare_outputs(
     batch: &mut crate::model::node_pack::Batch,
 ) -> Result<()> {
     let packed = batch.packed_chunks()?;
+    let mut members = Vec::new();
     for (index, grouped) in packed.iter().enumerate() {
         if !grouped && batch.chunks[index].ready.is_none() && batch.chunks[index].original.is_some()
         {
             let c = batch.chunk(storage, index)?;
-            batch.chunks[index].encoding =
-                Some(super::reserve_member_encoding(db, &c, task).await?);
+            batch.chunks[index].encoding = Some(c.location_id.into());
             batch.chunks[index].location = c.location_id;
+            members.push(c);
         }
     }
+    super::reserve_member_encodings(db, &members, task).await?;
     let chunks: Vec<_> = batch
         .chunks
         .iter()
