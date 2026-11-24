@@ -16,6 +16,7 @@ pub(crate) const MAX_FILE: usize = FILE_HEADER.len() + MAX + 16;
 #[derive(Debug, Clone, Copy)]
 pub enum IntegrityError {
     Length,
+    FileHeader,
     Metadata,
     RawMetadata,
     MissingKey,
@@ -29,6 +30,7 @@ impl IntegrityError {
     pub fn code(self) -> &'static str {
         match self {
             Self::Length => "length_mismatch",
+            Self::FileHeader => "invalid_file_header",
             Self::Metadata => "chunk_metadata",
             Self::RawMetadata => "raw_metadata",
             Self::MissingKey => "missing_key",
@@ -42,6 +44,7 @@ impl IntegrityError {
     pub fn from_code(code: &str) -> Option<Self> {
         [
             Self::Length,
+            Self::FileHeader,
             Self::Metadata,
             Self::RawMetadata,
             Self::MissingKey,
@@ -154,7 +157,7 @@ impl Chunk {
     pub(crate) fn file_body<'a>(&self, file: &'a [u8]) -> Result<&'a [u8]> {
         ensure!(file.len() == self.file_size()?, IntegrityError::Length);
         file.strip_prefix(FILE_HEADER.as_slice())
-            .context(IntegrityError::Metadata)
+            .context(IntegrityError::FileHeader)
     }
 
     pub fn home_storage(&self) -> Option<Uuid> {

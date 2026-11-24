@@ -470,7 +470,7 @@ runtime settings 首次从空数据库启动时由当前配置生成，之后由
 
 metadata 检查对象映射与区块身份，head 增加存储存在性和长度，full 下载并认证、解压、校验 BLAKE3。pending 的本地唯一副本在所有模式下检查。巡检绕过可丢弃缓存、不修复或删除数据；不重算整文件 ETag，不覆盖活动上传或无引用块。在线扫描保存上界，期间变化可被跳过，不是瞬时一致性快照。
 
-异常代码包含 remote_missing、length_mismatch、pending_unavailable、chunk_metadata、missing_key、authentication_failed、decompression_failed、hash_mismatch、object_metadata、mapping_gap、mapping_source、object_length。网络/权限/超时让任务 failed 并保留进度，不记作坏块。completed 仍须查看异常数。
+异常代码包含 remote_missing、length_mismatch、invalid_file_header、pending_unavailable、chunk_metadata、missing_key、authentication_failed、decompression_failed、hash_mismatch、object_metadata、mapping_gap、mapping_source、object_length。网络/权限/超时让任务 failed 并保留进度，不记作坏块。completed 仍须查看异常数。
 
 报告首行为 `{type:"task",task:...}`，随后为 issue，完整末行为 `{type:"end",issues:N}`。中断或清理造成缺失时没有结束行。异常随已完成任务到期；failed/paused 不自动删除。
 

@@ -44,7 +44,7 @@ mod tests {
                 storage_admitted += u16::from(method.admits_storage());
             }
         }
-        assert_eq!(counts, [0, 7, 1, 7, 6, 14, 1, 11, 2, 10, 10, 0, 3, 1]);
+        assert_eq!(counts, [0, 7, 1, 7, 6, 14, 1, 11, 2, 10, 10, 3, 3, 1]);
         assert_eq!(storage_admitted, 8);
         for (path, number, shape) in [
             ("/mokyu.node.v1.NodeControl/Probe", 0x0101, (false, false)),
@@ -54,6 +54,11 @@ mod tests {
                 (true, true),
             ),
             ("/mokyu.node.v1.StorageNode/Write", 0x0a03, (true, false)),
+            (
+                "/mokyu.node.v1.StorageRecovery/Inventory",
+                0x0b02,
+                (false, true),
+            ),
         ] {
             let method = NodeMethod::from_path(path).unwrap();
             assert_eq!(method as i32, number);

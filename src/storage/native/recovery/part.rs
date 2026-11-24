@@ -35,6 +35,9 @@ impl Scanner {
             start < end && end <= intent.total && intent.layout.supported(),
             "invalid recovery read range"
         );
+        if let Some(media) = &self.offline {
+            return media.window(intent, candidates, start, end).await;
+        }
         let view = self.view(None).await?;
         self.online_range(&view, intent, candidates, start, end)
             .await
@@ -237,12 +240,45 @@ impl Scanner {
             file: Some(file),
             space: Some(space),
         };
-        let live_backup = self.backup_group.is_some();
-        let candidates: Vec<_> = receipts
-            .iter()
-            .filter(|_| !live_backup)
-            .map(|receipt| (receipt.clone(), receipt.header.media, false))
-            .collect();
+        let mut candidates = Vec::new();
+        let live_backup = self.offline.is_none() && self.backup_group.is_some();
+        for receipt in receipts.iter().filter(|_| !live_backup) {
+            if self.backup_group.is_none() {
+                let media = receipt.header.media;
+                candidates.push((receipt.clone(), media, false));
+                continue;
+            }
+            let mut after = None;
+            loop {
+                let page = self
+                    .clusters
+                    .catalog_page(catalog, 2, Some(receipt.header.fragment), after)
+                    .await?;
+                for record in page.entries {
+                    if let crate::model::storage_recovery::CatalogEntry::BackupLocation {
+                        media,
+                        fragment,
+                        ..
+                    } = record
+                    {
+                        ensure!(
+                            fragment == receipt.header.fragment
+                                && self
+                                    .anchor
+                                    .members
+                                    .iter()
+                                    .any(|m| m.media_id == media && m.topology.purpose == "backup"),
+                            "untrusted backup recovery location"
+                        );
+                        candidates.push((receipt.clone(), media, true));
+                    }
+                }
+                match page.after {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+        }
         let file = spool.file.as_mut().unwrap();
         let mut digest = blake3::Hasher::new();
         let mut pos = 0;

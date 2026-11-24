@@ -113,6 +113,8 @@ try:
             inspect(prefix + suffix, 'head', ['length_mismatch'])
             inspect(prefix + suffix, 'full', ['length_mismatch'])
             backend.put_object(**remote, Body=bytes([encoded[0] ^ 1]) + encoded[1:])
+            inspect(prefix + suffix, 'full', ['invalid_file_header'])
+            backend.put_object(**remote, Body=encoded[:-1] + bytes([encoded[-1] ^ 1]))
             inspect(prefix + suffix, 'full', ['authentication_failed'])
         finally:
             backend.put_object(**remote, Body=encoded)

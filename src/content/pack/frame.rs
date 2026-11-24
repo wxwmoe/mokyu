@@ -440,7 +440,7 @@ pub(crate) fn recode(
 }
 
 pub(crate) fn validate_file(pack: &Pack, file: &[u8]) -> Result<()> {
-    ensure!(file.starts_with(HEADER), codec::IntegrityError::Metadata);
+    ensure!(file.starts_with(HEADER), codec::IntegrityError::FileHeader);
     ensure!(
         pack.stored_size == Some(i64::try_from(file.len())?),
         codec::IntegrityError::Length

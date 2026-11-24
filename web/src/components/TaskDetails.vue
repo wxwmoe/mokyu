@@ -29,7 +29,7 @@ function sourceScope(issue: { code: string; detail: unknown }) {
   const source = issue.detail as Record<string, any>
   const id = source?.source === 'raw' ? source.location_id : source?.source === 'pack' ? source.pack_id : source?.encoding_id
   const storage = source?.storage_id || detail.value.storage_id
-  return id && storage && ['remote_missing', 'length_mismatch', 'authentication_failed', 'decompression_failed', 'hash_mismatch'].includes(issue.code) ? { storage_id: storage, source: source.source, id: String(id) } : null
+  return id && storage && ['remote_missing', 'length_mismatch', 'invalid_file_header', 'authentication_failed', 'decompression_failed', 'hash_mismatch'].includes(issue.code) ? { storage_id: storage, source: source.source, id: String(id) } : null
 }
 function quarantineIssue(issue: { code: string; detail: unknown }) { const scope = sourceScope(issue); if (scope) { quarantineInput.value = scope; quarantine.value = true } }
 const summary = computed(() => ['mode', 'phase', 'chunks_checked', 'objects_checked', 'issues', 'candidates', 'bytes', 'unrecognized'].filter(key => detail.value[key] != null && !(detail.value.operation === 'mirroring' && key === 'phase')).map(key => ({ key, value: key === 'bytes' && /^\d+$/.test(String(detail.value[key])) ? byteSize(String(detail.value[key])) : String(detail.value[key]) })))

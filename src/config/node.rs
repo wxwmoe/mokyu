@@ -20,7 +20,7 @@ impl NodeConfig {
     }
 
     pub(crate) fn budget(&self, role: &str, runtime: &RuntimeSettings) -> Result<Budget> {
-        if role == "storage" {
+        if matches!(role, "storage" | "storage-recovery") {
             Budget::for_storage(&self.instance)
         } else {
             Budget::runtime(
@@ -35,7 +35,10 @@ impl NodeConfig {
 
     pub(crate) fn parse(text: &str, role: &str) -> Result<Self> {
         ensure!(
-            matches!(role, "data" | "worker" | "node" | "storage"),
+            matches!(
+                role,
+                "data" | "worker" | "node" | "storage" | "storage-recovery"
+            ),
             "node configuration requires data, worker, node or storage role"
         );
         let mut config: Self = toml::from_str(text).map_err(|_| {

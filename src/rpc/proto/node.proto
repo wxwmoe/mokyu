@@ -73,6 +73,9 @@ enum NodeMethod {
   NODE_METHOD_STORAGE_NODE_REMOVE = 2568;
   NODE_METHOD_STORAGE_NODE_PUBLISH = 2569;
   NODE_METHOD_STORAGE_NODE_INVENTORY = 2570;
+  NODE_METHOD_STORAGE_RECOVERY_IDENTIFY = 2817;
+  NODE_METHOD_STORAGE_RECOVERY_INVENTORY = 2818;
+  NODE_METHOD_STORAGE_RECOVERY_READ = 2819;
   NODE_METHOD_NODE_IDENTITY_REGISTER = 3073;
   NODE_METHOD_NODE_IDENTITY_ROTATION = 3074;
   NODE_METHOD_NODE_IDENTITY_CONFIRM = 3075;
@@ -166,6 +169,28 @@ service StorageNode {
   rpc Publish(StorageRequest) returns (StorageResult);
   rpc Inventory(stream StorageInput) returns (stream StorageOutput);
 }
+
+message RecoveryIdentify {}
+service StorageRecovery {
+  rpc Identify(RecoveryIdentify) returns (StorageInspection);
+  rpc Inventory(RecoveryScan) returns (stream StorageResult);
+  rpc Read(RecoveryRead) returns (RecoveryBytes);
+}
+message RecoveryScan {
+  string medium = 1;
+  string namespace = 2;
+  string scope = 3;
+  uint32 prefix = 4;
+  string view = 5;
+}
+message RecoveryRead {
+  string medium = 1;
+  bytes receipt_json = 2;
+  uint64 offset = 3;
+  uint64 length = 4;
+}
+message RecoveryUnit { bytes data = 1; repeated bytes siblings = 2; }
+message RecoveryBytes { repeated RecoveryUnit units = 1; }
 
 message StorageSample {
   Run run = 1;

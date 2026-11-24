@@ -325,7 +325,7 @@ pub(crate) fn members<'a>(
         let mut reader=super::raw::RawFile::immutable(backend,path,size,gets,diagnostics);
         let mut header=[0;8];
         reader.read_exact(&mut header).await?;
-        (&header==frame::HEADER).then_some(()).ok_or(IntegrityError::Metadata)?;
+        (&header==frame::HEADER).then_some(()).ok_or(IntegrityError::FileHeader)?;
         let mut digest=blake3::Hasher::new();
         digest.update(&header);
         let mut offset=header.len() as u64;

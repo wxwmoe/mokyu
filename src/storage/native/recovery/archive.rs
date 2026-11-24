@@ -6,7 +6,7 @@ use crate::{
         store::{failure, metadata},
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::TryStreamExt;
 use object_store::{GetOptions, GetResult, GetResultPayload, path::Path};
 use std::sync::Arc;
@@ -25,6 +25,7 @@ impl Archive {
             scan.backup_group.as_deref() == Some(group)
                 && !catalog.is_nil()
                 && !namespace.is_nil()
+                && scan.offline.is_none()
                 && scan
                     .anchor
                     .members
@@ -32,6 +33,15 @@ impl Archive {
                     .any(|m| m.topology.purpose == "backup" && m.topology.storage_group == group),
             "unknown recovery backup group"
         );
+        Ok(Self {
+            scan,
+            catalog,
+            namespace,
+        })
+    }
+
+    pub fn frozen(scan: Arc<Scanner>, catalog: Uuid, namespace: Uuid) -> Result<Self> {
+        ensure!(scan.offline.is_some(), "offline media required");
         Ok(Self {
             scan,
             catalog,
@@ -54,7 +64,33 @@ impl Archive {
             .clusters
             .catalog_shards(self.catalog, intent.operation, sequence)
             .await?;
-        self.scan.backup_range(intent, &receipts, start, end).await
+        if self.scan.offline.is_none() && self.scan.backup_group.is_some() {
+            return self.scan.backup_range(intent, &receipts, start, end).await;
+        }
+        let mut candidates = Vec::new();
+        for receipt in receipts {
+            intent.accepts(&receipt.header)?;
+            if self.scan.backup_group.is_none() {
+                let media = receipt.header.media;
+                candidates.push((receipt, media, false));
+                continue;
+            }
+            for media in self
+                .scan
+                .offline
+                .as_ref()
+                .context("offline media required")?
+                .sources
+                .keys()
+            {
+                candidates.push((receipt.clone(), *media, true));
+            }
+        }
+        ensure!(
+            !candidates.is_empty(),
+            "no backup location for the recovered stripe"
+        );
+        self.scan.range(intent, &candidates, start, end).await
     }
 
     pub async fn get(

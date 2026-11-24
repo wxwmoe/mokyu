@@ -121,6 +121,8 @@ try:
     related = get(f"/api/v1/tasks/{task['id']}/issues/{get('/api/v1/tasks/' + task['id'] + '/issues')['items'][0]['id']}/objects")
     assert {o['key'] for o in related['items']} == {'a', 'b'}
     backend.put_object(**remote, Body=bytes([encoded[0] ^ 1]) + encoded[1:])
+    codes('full', ['invalid_file_header'])
+    backend.put_object(**remote, Body=encoded[:-1] + bytes([encoded[-1] ^ 1]))
     codes('head', [])
     codes('full', ['authentication_failed'])
     backend.put_object(**remote, Body=encoded[:-1])
@@ -135,12 +137,12 @@ try:
     codes('metadata', ['missing_key'])
     db.execute("UPDATE chunks SET encryption_algorithm='none',block_key_id=NULL,nonce=NULL,standalone_compressed=false,standalone_size=raw_size WHERE id=%s", (chunk,))
     db.execute("UPDATE chunk_encodings SET encryption_algorithm='none',block_key_id=NULL,nonce=NULL,standalone_compressed=false,standalone_size=%s WHERE chunk_id=%s", (len(data), chunk))
-    backend.put_object(**remote, Body=b'!' + data[1:])
+    backend.put_object(**remote, Body=encoded[:8] + b'!' + data[1:])
     codes('full', ['hash_mismatch'])
     broken = b'not a zstd frame'
     db.execute('UPDATE chunks SET standalone_compressed=true,standalone_size=%s WHERE id=%s', (len(broken), chunk))
     db.execute('UPDATE chunk_encodings SET standalone_compressed=true,standalone_size=%s WHERE chunk_id=%s', (len(broken), chunk))
-    backend.put_object(**remote, Body=broken)
+    backend.put_object(**remote, Body=encoded[:8] + broken)
     codes('full', ['decompression_failed'])
 finally:
     db.execute('UPDATE chunks SET standalone_size=%s,encryption_algorithm=%s,block_key_id=%s,nonce=%s,standalone_compressed=%s WHERE id=%s', (stored, algorithm, key_id, nonce, compressed, chunk))

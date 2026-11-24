@@ -1,7 +1,9 @@
 mod files;
 mod forward;
 mod fragments;
+pub(crate) mod frozen;
 mod inventory;
+pub(crate) mod readonly;
 mod recovery;
 pub(crate) mod server;
 mod transfer;

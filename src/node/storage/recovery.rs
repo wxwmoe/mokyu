@@ -411,6 +411,22 @@ mod tests {
             .root
             .join("recovery/heads")
             .join(format!("{}.json", second.publication.namespace.simple()));
+        std::fs::write(&head, b"{")?;
+        use super::super::inventory::{EvidenceKind, EvidenceScan};
+        let page = EvidenceScan::frozen(
+            &files.disk.root,
+            EvidenceKind::History,
+            second.publication.namespace,
+            allowed(),
+        )?
+        .page(0)?;
+        assert!(page.head.is_none() && page.complete);
+        assert_eq!(page.entries.len(), 2);
+        assert!(
+            page.entries
+                .iter()
+                .any(|entry| entry.proof.as_ref() == Some(&second))
+        );
         std::fs::remove_file(head)?;
         assert!(read(&evidence)?.is_some());
         assert!(

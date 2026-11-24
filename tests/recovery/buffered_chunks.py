@@ -334,7 +334,7 @@ def main():
             paths['missing'].unlink()
             paths['truncated'].write_bytes(b'truncated')
             value = paths['corrupt'].read_bytes()
-            paths['corrupt'].write_bytes(bytes([value[0] ^ 1]) + value[1:])
+            paths['corrupt'].write_bytes(value[:-1] + bytes([value[-1] ^ 1]))
             start()
             assert synced(fixture, 'survives')
             for key, code in [('missing', 'remote_missing'), ('truncated', 'length_mismatch'), ('corrupt', 'hash_mismatch')]:

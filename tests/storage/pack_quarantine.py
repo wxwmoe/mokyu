@@ -22,14 +22,14 @@ def main():
     pack = detail['pack']
     members = detail['members']
     assert len(members) >= 2
-    physical = fixture.prefix + carrier_key('packs', pack['location_id'].replace('-', ''), True)
+    physical = fixture.prefix + carrier_key('packs', pack.get('location_id', pack_id), True)
     original = fixture.bytes(physical)
     fixture.bytes(physical, bytes([original[0] ^ 1]) + original[1:])
     scope = dict(storage_id=fixture.store['id'], source='pack', id=pack_id)
     preview = fixture.preview('quarantine', scope)
     fixture.finished(fixture.execute('quarantine', preview))
     listed = fixture.api('/api/v1/maintenance/quarantines?storage_id=' + fixture.store['id'] + '&source=pack')['items']
-    assert len(listed) == 1 and listed[0]['id'] == pack_id
+    assert len(listed) == 1 and listed[0]['id'] == pack_id and listed[0]['code'] == 'invalid_file_header'
     rejected(lambda: fixture.client.copy_object(Bucket=fixture.name, Key='copy', CopySource={'Bucket': fixture.name, 'Key': 'original'}))
     assert fixture.api('/api/v1/packs/' + pack_id)['members'] == members
     fixture.recheck(scope, state='failed')

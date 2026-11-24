@@ -130,6 +130,7 @@ pub(crate) fn quarantine_code(code: &str) -> bool {
         code,
         "remote_missing"
             | "length_mismatch"
+            | "invalid_file_header"
             | "authentication_failed"
             | "decompression_failed"
             | "hash_mismatch"

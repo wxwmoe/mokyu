@@ -1,6 +1,6 @@
 # 用 Docker 导出 Mokyu 对象
 
-`mokyu dump` 可以在原服务和业务数据库离线时，从本地或 S3 后端导出对象。要导出某个桶，后端须保留该桶已发布的元数据恢复点。工具用最近的快照及其后的连续日志重建对象索引。没有快照时，需要从头开始的完整日志。
+`mokyu dump` 可以在原服务和业务数据库离线时，从本地后端、S3 后端或原生存储群集导出对象。要导出某个桶，后端须保留该桶已发布的元数据恢复点。工具用最近的快照及其后的连续日志重建对象索引。没有快照时，需要从头开始的完整日志。
 
 ## 启动工具容器
 
@@ -27,6 +27,27 @@ docker run -d --name mokyu-dump -w /data --no-healthcheck \
 ```sh
 docker exec -it mokyu-dump sh
 ```
+
+## 从原生存储群集读取
+
+将 `MOKYU_DUMP_SOURCE` 指向来源清单，例如 `/restore/sources.toml`。`namespace` 填原生后端的 UUID。原盘或固定快照只读挂载，目录填写容器内路径。下面的两项分别读取已挂载的盘和另一台服务器上的 storage。
+
+```toml
+type = "storage_cluster"
+namespace = "019a4cb1-7432-7000-8000-000000000001"
+sources = [
+  { path = "/mnt/storage-a" },
+  { url = "tcp://storage-b.example:9003", peer_fingerprint = "sha256:REPLACE_WITH_64_LOWERCASE_HEX_DIGITS", credential_file = "/run/secrets/storage-b" },
+]
+```
+
+远端在原机以 `mokyu storage --recovery` 启动，配置 `instance.data_path`、`instance.node_url` 和 `instance.listen_node`。将 `MOKYU_STORAGE_RECOVERY_TOKEN_FILE` 指向介质目录外的凭据文件，凭据可以用 `openssl rand -hex 32` 生成。dump 的 `credential_file` 指向恢复机上的凭据副本。部署 key 只交给 dump。
+
+在恢复容器内运行 `mokyu cli status --ready`，核对介质、群集和 `peer_fingerprint`，通过可信渠道把指纹填入来源清单。临时恢复身份在重启后会生成新指纹。需要跨重启续读时，将 `MOKYU_STORAGE_RECOVERY_KEY_FILE` 指向介质外独立保存的 32 字节随机私钥文件，使用无填充 Base64URL 编码。状态检查读取本机回环入口，再用恢复凭据连接本机节点端口，核对指纹、介质和群集。
+
+使用自定义配置路径启动容器时，给 Docker 健康检查指定同一份配置，例如 `--health-cmd 'mokyu -c /config/recovery.toml cli status --ready'`。
+
+可用 `cluster` 固定群集 UUID，用 `manifest_digest` 固定经过独立核对的布局摘要。选择独立备份时填写 `backup_group`。首次建库会显示选定发布的摘要与水位，`publication_digest` 可指定已知恢复点。多条路径指向同一块盘只计一份。将索引、输出和临时文件放在源盘之外。索引建好后可以离线列举和预览，实际导出时再接入所需介质。
 
 ## 列举与预览
 
@@ -56,6 +77,8 @@ mokyu dump mokyu://media s3://backup
 ```
 
 按前缀导出时，`photos/2026/a.jpg` 写入 `s3://backup/mokyu/2026/a.jpg`。按整桶导出时，它保留原键，写入 `s3://backup/photos/2026/a.jpg`。如果桶中同时有 `photos` 和 `photos/a.jpg`，而目标用文件和目录表示对象，可将 `photos` 单独另存为 `photos.bin`，再导出 `photos/` 前缀。
+
+建库中断时，保留索引旁的 `.scan` 文件。将原盘挂回、换到新路径或改用同盘的恢复 URL 后，更新来源清单并重跑原命令。工具重新核对介质身份和发布链。监听重启或冻结视图改变时会重扫该盘，已验证的记录会去重。某块介质的发布头损坏时，仍可从该盘读取完好的历史记录和分片。自动选点需要至少一个可验证的发布头。固定恢复点缺片时可以补盘，选择较早的恢复点时请另设索引路径。成功发布索引后，工具会清理扫描文件。
 
 ## S3 连接设置
 

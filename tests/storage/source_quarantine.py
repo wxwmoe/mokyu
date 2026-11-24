@@ -163,7 +163,7 @@ class Fixture:
         issues = self.api('/api/v1/tasks/' + task['id'] + '/issues')['items']
         assert issues, task
         issue = issues[0]
-        assert issue['code'] in ('hash_mismatch', 'authentication_failed', 'length_mismatch', 'remote_missing')
+        assert issue['code'] in ('hash_mismatch', 'authentication_failed', 'length_mismatch', 'remote_missing', 'invalid_file_header')
         source = issue['detail']
         return dict(storage_id=self.store['id'], source=source['source'],
                     id=source.get('encoding_id') or source.get('pack_id'))
