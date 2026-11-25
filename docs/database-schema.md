@@ -132,6 +132,8 @@ UUID、时间、整数分别使用各数据库既有原生类型。原始来源�
 
 ## 上传、暂存和配额
 
+物理回收使用独立的 `gc_retry_at`。区块编码、区块包、raw 来源或桶后端的暂存文件删除失败后会记录下次尝试时间。重试沿用原来的引用保护与最短存储期限。数据节点每次填满一批后，把下一次优先检查的文件类型记入 `storages.gc_next_kind`。
+
 | 表 | 关键字段 | 用途 |
 | --- | --- | --- |
 | `uploads`、`parts`、`web_uploads` | 上传状态、`write_token`、清单、`completion_token`、`completion_expires_at`、校验和 | S3 multipart 和 Web 上传；完成租约保护同一清单的执行和发布 |

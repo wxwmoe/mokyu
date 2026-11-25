@@ -27,6 +27,24 @@ pub(crate) trait FragmentDeletion: Send {
     async fn finish(self: Box<Self>) -> Result<()>;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum GcFile<'a> {
+    Encoding(Id),
+    Pack(Id),
+    Raw(Id),
+    Staging(Uuid, &'a str),
+}
+
+impl GcFile<'_> {
+    pub(crate) fn chunk_or_pack(packed: bool, id: Id) -> Self {
+        if packed {
+            Self::Pack(id)
+        } else {
+            Self::Encoding(id)
+        }
+    }
+}
+
 #[async_trait]
 pub(crate) trait MaintenanceStore: Send + Sync {
     async fn preview(
@@ -127,6 +145,7 @@ pub(crate) trait MaintenanceStore: Send + Sync {
         storage: Uuid,
     ) -> Result<Vec<(Id, Uuid, bool)>>;
     async fn physical_age(&self, packed: bool, id: Id, stored: DateTime<Utc>) -> Result<()>;
+    async fn defer_delete(&self, file: GcFile<'_>) -> Result<()>;
     async fn claim_physical(&self, packed: bool, id: Id, grace: f64, minimum: f64) -> Result<bool>;
     async fn delete_physical(&self, packed: bool, id: Id, retention: f64) -> Result<()>;
     async fn gc_status(&self) -> Result<(Vec<(String, i64)>, bool, bool)>;

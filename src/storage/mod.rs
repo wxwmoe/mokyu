@@ -1497,6 +1497,7 @@ impl Storage {
         let rows: Vec<(Uuid, String)> = staging.stale_staging(storage_id).await?;
         for (storage_id, key) in rows {
             if let Err(error) = self.delete_staged(storage_id, &key).await {
+                staging.defer_staging(storage_id, &key).await?;
                 tracing::warn!(%storage_id, %key, error=%error, "orphan staging object cleanup failed");
             }
         }

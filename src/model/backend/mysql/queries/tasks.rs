@@ -52,6 +52,11 @@ impl TaskExecutionStore for Backend {
     async fn claim(&self, input: TaskClaim<'_>) -> Result<Option<Uuid>> {
         transactions::claim_task(self, input).await
     }
+    async fn resolve_claim(&self, id: Uuid, token: Uuid) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT COALESCE(state='running' AND execution_token=?,false) FROM tasks WHERE id=? FOR UPDATE")
+            .bind(token).bind(id).fetch_optional(&self.pool).await?.unwrap_or(false))
+    }
+
     async fn load(&self, id: Uuid) -> Result<TaskRecord> {
         Ok(task_record(id).fetch_one(&self.pool).await?)
     }
@@ -139,10 +144,10 @@ pub(in super::super) fn task_value(row: sqlx::mysql::MySqlRow, detailed: bool) -
 const JOB_SQL: &str = "/*M!100603 SET STATEMENT max_statement_time=5 FOR */ SELECT /*+ MAX_EXECUTION_TIME(5000) */ t.*,b.name AS bucket_name,
     CASE WHEN r.task_id IS NOT NULL THEN json_object(
       'action', JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.operation')),
-      'source', COALESCE(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.source_external'))='true'
+      'source', COALESCE(CASE WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.source_external')) AS BINARY)='true'
         THEN (SELECT name FROM external_buckets WHERE id=unhex(replace(JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.source_bucket')),'-','')))
         ELSE (SELECT name FROM buckets WHERE id=unhex(replace(JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.source_bucket')),'-',''))) END, JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.source_bucket'))),
-      'target', COALESCE(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.target_external'))='true'
+      'target', COALESCE(CASE WHEN CAST(JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.target_external')) AS BINARY)='true'
         THEN (SELECT name FROM external_buckets WHERE id=unhex(replace(JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.target_bucket')),'-','')))
         ELSE (SELECT name FROM buckets WHERE id=unhex(replace(JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.target_bucket')),'-',''))) END, JSON_UNQUOTE(JSON_EXTRACT(r.options,'$.target_bucket')))) END AS replication,
     CASE WHEN c.paused OR (c.policy='gc' AND m.gc_paused) THEN 'PolicyPaused' WHEN m.maintenance AND t.task_type IN ('pack','unpack','purge','gc','upload','storage_migration','rewrite','usage') THEN 'MaintenanceMode' WHEN m.pack_creation_paused AND t.task_type='pack' AND CAST(JSON_UNQUOTE(JSON_EXTRACT(t.detail,'$.policy')) AS BINARY) IN ('pack','repack') THEN 'PackCreationStopped' END AS blocked FROM tasks t

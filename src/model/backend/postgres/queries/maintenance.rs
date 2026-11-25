@@ -441,7 +441,7 @@ pub(in super::super) fn physical_gc_candidates(
             &format!("COALESCE(tl.address,r.{id_column})")
         )
     );
-    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT r.{id_column},COALESCE(tl.address,r.{id_column}),(tl.address IS NULL AND ({unknown})) FROM {table} r LEFT JOIN tier_locations tl ON tl.unit={tier_unit} AND tl.physical_id=r.{id_column} WHERE NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id=r.{id_column}) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id=r.{id_column} AND th.activated_at>floor(extract(epoch from clock_timestamp()))::bigint-$3::bigint) AND {state_guard} AND r.unreferenced_at<now()-$1*interval '1 second' AND ($3::double precision=0 OR r.stored_at IS NULL OR r.stored_at<=now()-$3*interval '1 second') AND COALESCE(tl.storage_id,r.storage_id)=$4 AND {lease_guard} AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_type='integrity' AND t.state='running' AND t.detail->>'operation' IN ('recheck','verify') AND t.detail->>'source_location'=r.{id_column}::text AND ((t.lease_node_id IS NULL AND t.lease_expires_at IS NULL) OR t.lease_expires_at>clock_timestamp())) ORDER BY r.unreferenced_at,r.{id_column} LIMIT $2"))).bind(grace).bind(batch).bind(minimum).bind(storage)
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT r.{id_column},COALESCE(tl.address,r.{id_column}),(tl.address IS NULL AND ({unknown})) FROM {table} r LEFT JOIN tier_locations tl ON tl.unit={tier_unit} AND tl.physical_id=r.{id_column} WHERE NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id=r.{id_column}) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id=r.{id_column} AND th.activated_at>floor(extract(epoch from clock_timestamp()))::bigint-$3::bigint) AND {state_guard} AND r.unreferenced_at<now()-$1*interval '1 second' AND ($3::double precision=0 OR r.stored_at IS NULL OR r.stored_at<=now()-$3*interval '1 second') AND COALESCE(tl.storage_id,r.storage_id)=$4 AND {lease_guard} AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_type='integrity' AND t.state='running' AND t.detail->>'operation' IN ('recheck','verify') AND t.detail->>'source_location'=r.{id_column}::text AND ((t.lease_node_id IS NULL AND t.lease_expires_at IS NULL) OR t.lease_expires_at>clock_timestamp())) AND (r.gc_retry_at IS NULL OR r.gc_retry_at<=clock_timestamp()) ORDER BY COALESCE(r.gc_retry_at,r.unreferenced_at),r.{id_column} LIMIT $2"))).bind(grace).bind(batch).bind(minimum).bind(storage)
 }
 
 pub(in super::super) fn physical_gc_age(
@@ -482,7 +482,7 @@ pub(in super::super) fn claim_physical_gc(
     } else {
         "(state IN ('retired','deleting') OR (state='deleted' AND recovery_pending)) AND owner_stream IS NULL"
     };
-    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} r SET state='deleting' WHERE NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id=r.{id_column}) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id=r.{id_column} AND th.activated_at>floor(extract(epoch from clock_timestamp()))::bigint-$3::bigint) AND {lease_guard} AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_type='integrity' AND t.state='running' AND t.detail->>'operation' IN ('recheck','verify') AND t.detail->>'source_location'=r.{id_column}::text AND ((t.lease_node_id IS NULL AND t.lease_expires_at IS NULL) OR t.lease_expires_at>clock_timestamp())) AND {id_column}=$1 AND {state_guard} AND unreferenced_at<now()-$2*interval '1 second' AND ($3::double precision=0 OR stored_at IS NULL OR stored_at<=now()-$3*interval '1 second')"))).bind(id).bind(grace).bind(minimum)
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} r SET state='deleting' WHERE (gc_retry_at IS NULL OR gc_retry_at<=clock_timestamp()) AND NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id=r.{id_column}) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id=r.{id_column} AND th.activated_at>floor(extract(epoch from clock_timestamp()))::bigint-$3::bigint) AND {lease_guard} AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.task_type='integrity' AND t.state='running' AND t.detail->>'operation' IN ('recheck','verify') AND t.detail->>'source_location'=r.{id_column}::text AND ((t.lease_node_id IS NULL AND t.lease_expires_at IS NULL) OR t.lease_expires_at>clock_timestamp())) AND {id_column}=$1 AND {state_guard} AND unreferenced_at<now()-$2*interval '1 second' AND ($3::double precision=0 OR stored_at IS NULL OR stored_at<=now()-$3*interval '1 second')"))).bind(id).bind(grace).bind(minimum)
 }
 
 pub(in super::super) fn finish_physical_gc(
@@ -491,10 +491,10 @@ pub(in super::super) fn finish_physical_gc(
     retention: f64,
 ) -> Statement<'static> {
     if !packed {
-        return sqlx::query("UPDATE chunk_encodings SET recovery_pending=recovery_pending AND (deleted_at IS NULL OR deleted_at>clock_timestamp()-$2*interval '1 second'),state='deleted',unreferenced_at=clock_timestamp(),deleted_at=COALESCE(deleted_at,clock_timestamp()) WHERE encoding_id=$1 AND state='deleting'").bind(id).bind(retention);
+        return sqlx::query("UPDATE chunk_encodings SET gc_retry_at=NULL,recovery_pending=recovery_pending AND (deleted_at IS NULL OR deleted_at>clock_timestamp()-$2*interval '1 second'),state='deleted',unreferenced_at=clock_timestamp(),deleted_at=COALESCE(deleted_at,clock_timestamp()) WHERE encoding_id=$1 AND state='deleting'").bind(id).bind(retention);
     }
     let (table, id_column, _lease_guard) = physical_table(packed);
-    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET state='deleted',deleted_at=now() WHERE {id_column}=$1 AND state='deleting'"))).bind(id)
+    sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET state='deleted',gc_retry_at=NULL,deleted_at=now() WHERE {id_column}=$1 AND state='deleting'"))).bind(id)
 }
 
 #[async_trait::async_trait]
@@ -727,6 +727,10 @@ impl MaintenanceStore for Backend {
         physical_gc_age(packed, id, stored)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+    async fn defer_delete(&self, file: crate::model::maintenance::GcFile<'_>) -> Result<()> {
+        work::defer_delete(file).execute(&self.pool).await?;
         Ok(())
     }
     async fn claim_physical(&self, packed: bool, id: Id, grace: f64, minimum: f64) -> Result<bool> {

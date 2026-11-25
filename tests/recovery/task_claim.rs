@@ -115,6 +115,8 @@ async fn postgres_task_claim_recovery() -> Result<()> {
     assert_eq!(results.iter().filter(|id| id.is_some()).count(), 1);
     let winner = results.iter().position(|id| id.is_some()).unwrap();
     assert_eq!(results[winner], Some(task));
+    assert!(first.resolve_claim(task, tokens[winner]).await?);
+    assert!(!second.resolve_claim(task, tokens[1 - winner]).await?);
     let record = first.load(task).await?;
     assert_eq!(record.state, "running");
     assert_eq!(record.execution_token, Some(tokens[winner]));
@@ -139,6 +141,7 @@ async fn postgres_task_claim_recovery() -> Result<()> {
     assert_eq!(second.recover_tasks().await?, 1);
     assert_eq!(second.recover_tasks().await?, 0);
     assert_eq!(first.load(task).await?.state, "queued");
+    assert!(!first.resolve_claim(task, tokens[winner]).await?);
     let abandoned: (String, Option<Uuid>, Option<Uuid>) =
         sqlx::query_as("SELECT state,owner_task_id,owner_lease_token FROM streams WHERE id=$1")
             .bind(stream)

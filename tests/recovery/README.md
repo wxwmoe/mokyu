@@ -10,6 +10,10 @@
 
 Run `python -m tests.recovery.single_control_status single_control --counts 2 1 0 1` on an isolated primary with one ready data node and its registered worker offline after handoff. Counts are registered peers, ready data peers, ready worker peers and remote ownership (0 or 1). Supply `MOKYU_TEST_BINARY`, `MOKYU_TEST_CONFIG`, `MOKYU_TEST_WEB` and the tester account's `MOKYU_TEST_PASSWORD`. Check `single` after switching back. Repeat on each supported database.
 
+## Task claim recovery
+
+Start Mokyu with the `fault-injection` feature and an isolated PostgreSQL database. Run `python -m tests.recovery.scheduler_retry` once for each role (`single`, `single_control` and dedicated `control`). Set `MOKYU_TEST_ALLOW_STATE_CHANGES=isolated-only`, `MOKYU_TEST_BINARY` and `MOKYU_TEST_CONFIG`. Point `MOKYU_TEST_DATABASE_FILE` to a file containing the database connection URL and `MOKYU_TEST_FAULT_DIR` to the service's writable fault directory. The test checks readiness while claims time out and counts the committed claims for each executable cleanup task after a lost reply.
+
 ## Bootstrap and native contracts
 
 - Run `python -m tests.recovery.storage_status` alongside a read-only recovery node with its configuration and `MOKYU_STORAGE_RECOVERY_TOKEN_FILE`. Cover direct TLS on IPv4 and IPv6 wildcard addresses and a proxy listener. It checks both status commands and rejects a different credential.

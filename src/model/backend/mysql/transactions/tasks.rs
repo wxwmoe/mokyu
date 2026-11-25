@@ -22,8 +22,7 @@ pub(in super::super) async fn claim_task(
             == 1,
         "task claim changed"
     );
-    tx.commit().await?;
-    Ok(Some(id))
+    crate::model::task::committed_claim(Some(id), tx.commit().await)
 }
 
 pub(in super::super) async fn finish_task(

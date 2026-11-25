@@ -1,4 +1,4 @@
--- Generated from the complete mysql migration chain through 20261121105245.
+-- Generated from the complete mysql migration chain through 20261125214200.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET @mokyu_schema_foreign_keys=@@foreign_key_checks;
@@ -212,6 +212,7 @@ CREATE TABLE `chunk_encodings` (
   `nonce_id` bigint DEFAULT NULL,
   `sync_pending` tinyint(1) NOT NULL DEFAULT '0',
   `boot_id` binary(16) DEFAULT NULL,
+  `gc_retry_at` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`encoding_id`),
   UNIQUE KEY `location_id` (`location_id`),
   UNIQUE KEY `encodings_ready` (`ready_chunk`),
@@ -1635,6 +1636,7 @@ CREATE TABLE `packs` (
   `quarantine_code` varchar(32) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
   `quarantine_revision` bigint NOT NULL DEFAULT '0',
   `nonce_id` bigint DEFAULT NULL,
+  `gc_retry_at` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `location_id` (`location_id`),
   UNIQUE KEY `packs_storage_id` (`storage_id`,`id`),
@@ -1649,7 +1651,7 @@ CREATE TABLE `packs` (
   CONSTRAINT `packs_encryption` CHECK ((((`encryption_algorithm` = _ascii'none') and (`block_key_id` is null)) or ((`encryption_algorithm` <> _ascii'none') and (`block_key_id` is not null)))),
   CONSTRAINT `packs_members` CHECK ((`member_count` between 2 and 4096)),
   CONSTRAINT `packs_nonce` CHECK (((`nonce` is null) or (length(`nonce`) = 12))),
-  CONSTRAINT `packs_nonce_id` CHECK ((((`encryption_algorithm` = _utf8mb4'none') and (`nonce_id` is null) and (`nonce` is null) and (`block_key_id` is null)) or ((`encryption_algorithm` <> _utf8mb4'none') and (`block_key_id` is not null) and (((`nonce` is null) and (`nonce_id` is null) and (`state` <> _utf8mb4'ready')) or ((`nonce` is not null) and (`nonce_id` is not null) and (`nonce_id` > 0)))))),
+  CONSTRAINT `packs_nonce_id` CHECK ((((`encryption_algorithm` = _ascii'none') and (`nonce_id` is null) and (`nonce` is null) and (`block_key_id` is null)) or ((`encryption_algorithm` <> _ascii'none') and (`block_key_id` is not null) and (((`nonce` is null) and (`nonce_id` is null) and (`state` <> _ascii'ready')) or ((`nonce` is not null) and (`nonce_id` is not null) and (`nonce_id` > 0)))))),
   CONSTRAINT `packs_quarantine` CHECK (((`quarantined_at` is null) = (`quarantine_code` is null))),
   CONSTRAINT `packs_quarantine_revision` CHECK ((`quarantine_revision` >= 0)),
   CONSTRAINT `packs_size` CHECK (((`raw_size` > 0) and ((`stored_size` is null) or (`stored_size` > 0)))),
@@ -1870,6 +1872,7 @@ CREATE TABLE `raw_sources` (
   `processing_task` binary(16) DEFAULT NULL,
   `page_count` bigint DEFAULT NULL,
   `page_size` bigint NOT NULL DEFAULT '1048576',
+  `gc_retry_at` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`id`),
   UNIQUE KEY `raw_sources_location` (`location_id`),
   UNIQUE KEY `raw_sources_content` (`storage_id`,`content_hash`,`size`),
@@ -2119,6 +2122,7 @@ CREATE TABLE `staging_objects` (
   `object_key` varchar(256) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   `size` bigint NOT NULL,
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  `gc_retry_at` datetime(6) DEFAULT NULL,
   PRIMARY KEY (`storage_id`,`object_key`),
   KEY `staging_objects_age` (`created_at`),
   CONSTRAINT `staging_objects_ibfk_1` FOREIGN KEY (`storage_id`) REFERENCES `storages` (`id`)
@@ -2672,13 +2676,14 @@ CREATE TABLE `storages` (
   `created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
   `cluster_id` binary(16) DEFAULT NULL,
+  `gc_next_kind` smallint NOT NULL DEFAULT '0',
   PRIMARY KEY (`id`),
   UNIQUE KEY `name` (`name`),
   KEY `storages_key` (`block_key_id`),
   KEY `storages_cluster` (`cluster_id`),
   CONSTRAINT `storages_cluster` FOREIGN KEY (`cluster_id`) REFERENCES `storage_clusters` (`id`),
   CONSTRAINT `storages_key` FOREIGN KEY (`block_key_id`) REFERENCES `managed_keys` (`id`),
-  CONSTRAINT `storages_connection` CHECK ((((`type` = _utf8mb4'local') and (`cluster_id` is null) and (`path` is not null) and (`endpoint_url` is null) and (`remote_bucket_name` is null) and (`region` is null) and (`access_key_encrypted` is null) and (`secret_key_encrypted` is null)) or ((`type` = _utf8mb4's3') and (`cluster_id` is null) and (`path` is null) and (`endpoint_url` is not null) and (`remote_bucket_name` is not null) and (`region` is not null) and (`access_key_encrypted` is not null) and (`secret_key_encrypted` is not null)) or ((`type` = _utf8mb4'mokyu') and (`cluster_id` is not null) and (`path` is null) and (`endpoint_url` is null) and (`remote_bucket_name` is null) and (`region` is null) and (`access_key_encrypted` is null) and (`secret_key_encrypted` is null) and (`prefix` = _utf8mb4'')))),
+  CONSTRAINT `storages_connection` CHECK ((((`type` = _ascii'local') and (`cluster_id` is null) and (`path` is not null) and (`endpoint_url` is null) and (`remote_bucket_name` is null) and (`region` is null) and (`access_key_encrypted` is null) and (`secret_key_encrypted` is null)) or ((`type` = _ascii's3') and (`cluster_id` is null) and (`path` is null) and (`endpoint_url` is not null) and (`remote_bucket_name` is not null) and (`region` is not null) and (`access_key_encrypted` is not null) and (`secret_key_encrypted` is not null)) or ((`type` = _ascii'mokyu') and (`cluster_id` is not null) and (`path` is null) and (`endpoint_url` is null) and (`remote_bucket_name` is null) and (`region` is null) and (`access_key_encrypted` is null) and (`secret_key_encrypted` is null) and (`prefix` = _utf8mb4'')))),
   CONSTRAINT `storages_name` CHECK ((length(`name`) between 1 and 128)),
   CONSTRAINT `storages_type` CHECK ((`type` in (_ascii'local',_ascii's3',_ascii'mokyu')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 /*!80000 COLLATE=utf8mb4_0900_bin */ /*M!100603 COLLATE=utf8mb4_nopad_bin */;

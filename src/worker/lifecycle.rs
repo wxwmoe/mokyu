@@ -1,4 +1,5 @@
 use crate::model::Id;
+use crate::model::maintenance::GcFile;
 use crate::{app::App, config};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -573,6 +574,9 @@ impl App {
                             ) => {}
                         Err(e) => {
                             self.statistics.gc_failures.fetch_add(1, Ordering::Relaxed);
+                            self.maintenance_store
+                                .defer_delete(GcFile::chunk_or_pack(packed, id))
+                                .await?;
                             tracing::warn!(error=%e,packed,%id,"cannot determine remote age; physical deletion deferred");
                             continue;
                         }
@@ -603,6 +607,9 @@ impl App {
                         count += 1;
                     }
                     Err(e) => {
+                        self.maintenance_store
+                            .defer_delete(GcFile::chunk_or_pack(packed, id))
+                            .await?;
                         tracing::warn!(error=%e,packed,%id,"physical deletion will be retried");
                         self.statistics.gc_failures.fetch_add(1, Ordering::Relaxed);
                     }
@@ -648,6 +655,9 @@ impl App {
                 }
                 Err(error) => {
                     self.statistics.gc_failures.fetch_add(1, Ordering::Relaxed);
+                    self.maintenance_store
+                        .defer_delete(GcFile::Raw(source.id))
+                        .await?;
                     tracing::warn!(source=%source.id,%error,"raw deletion will be retried");
                 }
             }

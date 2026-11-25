@@ -728,8 +728,14 @@ impl crate::model::cluster::StagingStore for Backend {
             .await?;
         Ok(())
     }
+    async fn defer_staging(&self, storage: Uuid, key: &str) -> Result<()> {
+        work::defer_delete(crate::model::maintenance::GcFile::Staging(storage, key))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
     async fn stale_staging(&self, storage: Option<Uuid>) -> Result<Vec<(Uuid, String)>> {
-        Ok(sqlx::query_as("SELECT s.storage_id,s.object_key FROM staging_objects s WHERE ($1::uuid IS NULL OR s.storage_id=$1) AND s.created_at < now()-interval '5 minutes' AND NOT EXISTS (SELECT 1 FROM pending_uploads p WHERE p.staging_storage_id=s.storage_id AND p.staging_object_key=s.object_key) AND NOT EXISTS (SELECT 1 FROM fragments f WHERE f.staging_storage_id=s.storage_id AND f.staging_object_key=s.object_key) AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.staging_storage_id=s.storage_id AND u.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM multipart_tails t JOIN upload_staging j ON j.upload_id=t.upload_id WHERE j.storage_id=s.storage_id AND t.object_key=s.object_key) ORDER BY s.created_at LIMIT 128").bind(storage).fetch_all(&self.pool).await?)
+        Ok(sqlx::query_as("SELECT s.storage_id,s.object_key FROM staging_objects s WHERE ($1::uuid IS NULL OR s.storage_id=$1) AND s.created_at < now()-interval '5 minutes' AND NOT EXISTS (SELECT 1 FROM pending_uploads p WHERE p.staging_storage_id=s.storage_id AND p.staging_object_key=s.object_key) AND NOT EXISTS (SELECT 1 FROM fragments f WHERE f.staging_storage_id=s.storage_id AND f.staging_object_key=s.object_key) AND NOT EXISTS (SELECT 1 FROM uploads u WHERE u.staging_storage_id=s.storage_id AND u.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM multipart_tails t JOIN upload_staging j ON j.upload_id=t.upload_id WHERE j.storage_id=s.storage_id AND t.object_key=s.object_key) AND (s.gc_retry_at IS NULL OR s.gc_retry_at<=clock_timestamp()) ORDER BY COALESCE(s.gc_retry_at,s.created_at) LIMIT 128").bind(storage).fetch_all(&self.pool).await?)
     }
 
     async fn claim_staging(&self, storage: Uuid, key: &str, bytes: u64, limit: u64) -> Result<()> {

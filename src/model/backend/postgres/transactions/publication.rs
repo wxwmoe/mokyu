@@ -219,8 +219,7 @@ pub(in super::super) async fn claim_task(
     {
         release_task_inputs(&mut tx, id).await?;
     }
-    tx.commit().await?;
-    Ok(id)
+    crate::model::task::committed_claim(id, tx.commit().await)
 }
 
 pub(crate) async fn validate_node(

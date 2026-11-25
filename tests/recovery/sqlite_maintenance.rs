@@ -491,6 +491,27 @@ async fn sqlite_maintenance_contract() -> Result<()> {
                 .await?
         );
         backend
+            .defer_delete(crate::model::maintenance::GcFile::Encoding(
+                chunk.encoding_id,
+            ))
+            .await?;
+        let due = backend
+            .physical_candidates(false, 0., 10, 0., storage)
+            .await?;
+        assert!(due.iter().all(|row| row.0 != chunk.encoding_id));
+        assert!(
+            !backend
+                .claim_physical(false, chunk.encoding_id, 0., 0.)
+                .await?
+        );
+        sqlx::query("UPDATE chunk_encodings SET gc_retry_at=CAST(unixepoch('subsec')*1000000 AS INTEGER)-1000000 WHERE encoding_id=?")
+            .bind(chunk.encoding_id).execute(db).await?;
+        assert!(
+            backend
+                .claim_physical(false, chunk.encoding_id, 0., 0.)
+                .await?
+        );
+        backend
             .delete_physical(false, chunk.encoding_id, 0.)
             .await?;
     }

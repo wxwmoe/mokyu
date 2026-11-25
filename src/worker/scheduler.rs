@@ -12,12 +12,7 @@ pub(crate) async fn flush(app: Arc<App>) -> Result<()> {
         "flush worker requires shutdown"
     );
     // A paused CDC conversion must not occupy the last shutdown flush worker.
-    worker(
-        app,
-        Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
-        2,
-    )
-    .await
+    worker(app, 2).await
 }
 
 pub async fn run(app: Arc<App>) -> Result<()> {
@@ -28,12 +23,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         app.role == "control",
         "local cluster workers require control"
     );
-    worker(
-        app,
-        Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
-        0,
-    )
-    .await
+    worker(app, 0).await
 }
 
 async fn run_single(app: Arc<App>) -> Result<()> {
@@ -104,18 +94,9 @@ async fn dispatch_single(
         for class in 0..limits.len() {
             let mut upload_enqueued = false;
             while occupied[class] < limits[class] {
-                let token = Uuid::new_v4();
                 let ids: Vec<Uuid> = active.iter().copied().collect();
-                let id = app
-                    .task_execution
-                    .claim(crate::model::TaskClaim {
-                        draining: app.draining.load(std::sync::atomic::Ordering::Acquire),
-                        class: class as i32,
-                        active: &ids,
-                        token,
-                    })
-                    .await?;
-                let Some(id) = id else {
+                let (_, task) = claim(&app, class as i32, &ids, None).await?;
+                let Some(task) = task else {
                     if class == 2 && !upload_enqueued {
                         upload_enqueued = true;
                         match app.enqueue_upload().await {
@@ -129,16 +110,17 @@ async fn dispatch_single(
                     break;
                 };
                 upload_enqueued = false;
-                active.insert(id);
+                active.insert(task.id);
                 occupied[class] += 1;
-                queues[class].send(Execution { id, token }).await?;
+                queues[class].send(task).await?;
             }
         }
         let mut delay = Duration::from_secs(30);
         if occupied[2] < limits[2]
             && !app.maintenance.load(std::sync::atomic::Ordering::Acquire)
             && app.ensure_mode().is_ok()
-            && let Some(next) = app.upload_cache.next_attempt().await?
+            && let Some(next) =
+                retry_schedule(async || app.upload_cache.next_attempt().await).await?
         {
             delay = (next - chrono::Utc::now())
                 .to_std()
@@ -176,28 +158,74 @@ async fn renew_lease(app: Arc<App>, id: Uuid, token: Uuid) -> Result<bool> {
     }
 }
 
-async fn worker(
-    app: Arc<App>,
-    active: Arc<tokio::sync::Mutex<std::collections::HashSet<Uuid>>>,
-    class: i32,
-) -> Result<()> {
+async fn retry_schedule<T>(mut query: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+    let mut delay = Duration::from_millis(250);
     loop {
-        let Some(_control) = app.control_admission.enter() else {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            continue;
+        let error = match query().await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
         };
-        let token = Uuid::new_v4();
-        let id = {
-            let mut active = active.lock().await;
-            let ids: Vec<Uuid> = active.iter().copied().collect();
+        let transient = match error.downcast_ref::<sqlx::Error>() {
+            Some(sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)) => true,
+            Some(sqlx::Error::Database(db)) => {
+                matches!(db.code().as_deref(), Some("40001" | "40P01" | "55P03"))
+                    || db
+                        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+                        .is_some_and(|e| matches!(e.number(), 1020 | 1205 | 1213))
+                    || db
+                        .try_downcast_ref::<sqlx::sqlite::SqliteError>()
+                        .and_then(|e| sqlx::error::DatabaseError::code(e)?.parse::<i32>().ok())
+                        .is_some_and(|code| matches!(code & 255, 5 | 6))
+            }
+            _ => false,
+        };
+        if !transient && !error.is::<crate::model::task::UnconfirmedClaim>() {
+            return Err(error);
+        }
+        tracing::warn!(%error, ?delay, "task scheduler will retry");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(10));
+    }
+}
+
+async fn claim(
+    app: &App,
+    class: i32,
+    active: &[Uuid],
+    admission: Option<&Arc<crate::cluster::handoff::Admission>>,
+) -> Result<(Option<crate::cluster::handoff::Permit>, Option<Execution>)> {
+    let token = Uuid::new_v4();
+    let mut unconfirmed = None;
+    retry_schedule(async || {
+        let permit = if let Some(admission) = admission {
+            loop {
+                if let Some(permit) = admission.enter() {
+                    break Some(permit);
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        } else {
+            None
+        };
+        let id = if let Some(id) = unconfirmed {
+            // Lock the original task before dispatching a claim whose commit reply was lost.
+            app.task_execution
+                .resolve_claim(id, token)
+                .await?
+                .then_some(id)
+        } else {
+            #[cfg(feature = "fault-injection")]
+            if crate::faults::requested("task-claim-pool-timeout") {
+                return Err(sqlx::Error::PoolTimedOut.into());
+            }
             let input = crate::model::TaskClaim {
                 draining: app.draining.load(std::sync::atomic::Ordering::Acquire),
                 class,
-                active: &ids,
+                active,
                 token,
             };
-            let id = if app.role == "single" {
-                app.task_execution.claim(input).await?
+            let result = if app.role == "single" {
+                app.task_execution.claim(input).await
             } else {
                 app.cluster()?
                     .claim_task(
@@ -208,14 +236,24 @@ async fn worker(
                         &app.role,
                         &app.secrets.credential_key,
                     )
-                    .await?
+                    .await
             };
-            if let Some(id) = id {
-                active.insert(id);
+            if let Err(error) = &result
+                && let Some(claim) = error.downcast_ref::<crate::model::task::UnconfirmedClaim>()
+            {
+                unconfirmed = Some(claim.0);
             }
-            id
+            result?
         };
-        let Some(id) = id else {
+        Ok((permit, id.map(|id| Execution { id, token })))
+    })
+    .await
+}
+
+async fn worker(app: Arc<App>, class: i32) -> Result<()> {
+    loop {
+        let (_control, task) = claim(&app, class, &[], Some(&app.control_admission)).await?;
+        let Some(Execution { id, token }) = task else {
             if class == 2 {
                 match app.enqueue_upload().await {
                     Ok(true) => continue,
@@ -231,7 +269,6 @@ async fn worker(
             crate::faults::point("control-task-claimed").await;
         }
         let ready = execute(app.clone(), id, token).await?;
-        active.lock().await.remove(&id);
         if ready {
             tokio::task::yield_now().await;
         } else {
@@ -471,5 +508,47 @@ pub(crate) async fn recover_remote(app: Arc<App>) -> Result<()> {
                 .hint(&crate::model::notification::Signal::Work(None)),
             Err(error) => tracing::warn!(%error,"remote work recovery will retry"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scheduler_retries_pool_timeouts_and_propagates_lost_ownership() -> Result<()> {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(200))
+            .connect("sqlite::memory:")
+            .await?;
+        let mut held = Some(pool.acquire().await?);
+        let mut attempts = 0;
+        let started = tokio::time::Instant::now();
+        let value = retry_schedule(async || {
+            attempts += 1;
+            if attempts == 3 {
+                drop(held.take());
+            }
+            Ok(sqlx::query_scalar::<_, i64>("SELECT 1")
+                .fetch_one(&pool)
+                .await?)
+        })
+        .await?;
+        assert_eq!((value, attempts), (1, 3));
+        assert!(started.elapsed() >= Duration::from_millis(750));
+
+        let error = retry_schedule(async || {
+            attempts += 1;
+            Err::<(), _>(crate::model::Error::NodeConflict.into())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            crate::model::error(&error),
+            Some(crate::model::Error::NodeConflict)
+        );
+        Ok(())
     }
 }

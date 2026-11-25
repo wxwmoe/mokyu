@@ -9,6 +9,37 @@ pub(crate) struct Execution {
     pub(crate) token: Uuid,
 }
 
+#[derive(Debug)]
+pub(crate) struct UnconfirmedClaim(pub Uuid);
+
+impl std::fmt::Display for UnconfirmedClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "task claim commit was not acknowledged for {}", self.0)
+    }
+}
+
+pub(crate) fn committed_claim(id: Option<Uuid>, result: sqlx::Result<()>) -> Result<Option<Uuid>> {
+    #[cfg(feature = "fault-injection")]
+    let result =
+        if result.is_ok() && id.is_some() && crate::faults::requested("task-claim-lost-reply") {
+            Err(sqlx::Error::Io(std::io::Error::other("lost claim reply")))
+        } else {
+            result
+        };
+    if let Err(error) = result {
+        if let Some(id) = id
+            && matches!(
+                error,
+                sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_)
+            )
+        {
+            return Err(anyhow::Error::from(error).context(UnconfirmedClaim(id)));
+        }
+        return Err(error.into());
+    }
+    Ok(id)
+}
+
 pub(crate) fn present(value: &mut serde_json::Value) {
     if value["state"] == "paused" && value["error"] == "replica_pending" {
         value["state"] = "running".into();
@@ -104,6 +135,7 @@ pub(crate) struct TaskFinish {
 #[async_trait]
 pub(crate) trait TaskExecutionStore: Send + Sync {
     async fn claim(&self, input: TaskClaim<'_>) -> Result<Option<Uuid>>;
+    async fn resolve_claim(&self, id: Uuid, token: Uuid) -> Result<bool>;
     async fn load(&self, id: Uuid) -> Result<TaskRecord>;
     async fn fence(&self, expected_mode: &str, id: Uuid, token: Uuid) -> Result<bool>;
     async fn confirm(&self, id: Uuid, token: Uuid) -> Result<bool>;

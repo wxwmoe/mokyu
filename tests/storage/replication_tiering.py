@@ -27,6 +27,8 @@ def copy(source, target_bucket, target_name, reader, key, payload):
     request = dict(source_bucket=source.bucket_id, target_bucket=target_bucket, operation='copy',
                    scope=dict(selection='objects', keys=['original']), target_key=key)
     task = source.api('/api/v1/replications', request, expected=202)['task_id']
+    labels = source.api('/api/v1/tasks/' + task)['detail']['replication']
+    assert labels == dict(action='copy', source=source.name, target=target_name), labels
 
     def finished():
         row = source.api('/api/v1/replications/' + task)

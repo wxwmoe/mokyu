@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261121105245.
+-- Generated from the complete postgres migration chain through 20261125214200.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -1247,6 +1247,7 @@ CREATE TABLE public.chunk_encodings (
     nonce_id bigint,
     sync_pending boolean DEFAULT false NOT NULL,
     boot_id uuid,
+    gc_retry_at timestamp with time zone,
     CONSTRAINT chunk_encodings_block_key_check CHECK ((((encryption_algorithm = 'none'::text) AND (block_key_id IS NULL)) OR ((encryption_algorithm <> 'none'::text) AND (block_key_id IS NOT NULL)))),
     CONSTRAINT chunk_encodings_check CHECK (((boot_id IS NULL) OR sync_pending)),
     CONSTRAINT chunk_encodings_fingerprint_size CHECK ((octet_length(encoding_fingerprint) = 32)),
@@ -2460,6 +2461,7 @@ CREATE TABLE public.packs (
     quarantine_code text,
     quarantine_revision bigint DEFAULT 0 NOT NULL,
     nonce_id bigint,
+    gc_retry_at timestamp with time zone,
     CONSTRAINT packs_algorithm_check CHECK ((encryption_algorithm = ANY (ARRAY['none'::text, 'aes-256-gcm'::text, 'chacha20-poly1305'::text]))),
     CONSTRAINT packs_block_key_check CHECK ((((encryption_algorithm = 'none'::text) AND (block_key_id IS NULL)) OR ((encryption_algorithm <> 'none'::text) AND (block_key_id IS NOT NULL)))),
     CONSTRAINT packs_digest_check CHECK (((digest IS NULL) OR (octet_length(digest) = 32))),
@@ -2658,6 +2660,7 @@ CREATE TABLE public.raw_sources (
     processing_task uuid,
     page_count bigint,
     page_size bigint DEFAULT 1048576 NOT NULL,
+    gc_retry_at timestamp with time zone,
     CONSTRAINT raw_source_page_size CHECK ((page_size = ANY (ARRAY[(262144)::bigint, (1048576)::bigint]))),
     CONSTRAINT raw_sources_check CHECK (((state <> 'ready'::text) OR (digest IS NOT NULL))),
     CONSTRAINT raw_sources_check1 CHECK (((medium = 'memory'::text) = (boot_id IS NOT NULL))),
@@ -2844,6 +2847,7 @@ CREATE TABLE public.staging_objects (
     object_key text NOT NULL,
     bytes bigint NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    gc_retry_at timestamp with time zone,
     CONSTRAINT staging_objects_bytes_check CHECK ((bytes > 0))
 );
 
@@ -3312,6 +3316,7 @@ CREATE TABLE public.storages (
     control_concurrency integer,
     block_key_id uuid,
     cluster_id uuid,
+    gc_next_kind smallint DEFAULT 0 NOT NULL,
     CONSTRAINT storage_targets_check CHECK ((((type = 'local'::text) AND (cluster_id IS NULL) AND (path IS NOT NULL) AND (endpoint_url IS NULL) AND (remote_bucket_name IS NULL) AND (region IS NULL) AND (access_key_encrypted IS NULL) AND (secret_key_encrypted IS NULL)) OR ((type = 's3'::text) AND (cluster_id IS NULL) AND (path IS NULL) AND (endpoint_url IS NOT NULL) AND (remote_bucket_name IS NOT NULL) AND (region IS NOT NULL) AND (access_key_encrypted IS NOT NULL) AND (secret_key_encrypted IS NOT NULL)) OR ((type = 'mokyu'::text) AND (cluster_id IS NOT NULL) AND (path IS NULL) AND (endpoint_url IS NULL) AND (remote_bucket_name IS NULL) AND (region IS NULL) AND (access_key_encrypted IS NULL) AND (secret_key_encrypted IS NULL) AND (prefix = ''::text)))),
     CONSTRAINT storage_targets_name_check CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 128))),
     CONSTRAINT storage_targets_type_check CHECK ((type = ANY (ARRAY['local'::text, 's3'::text, 'mokyu'::text]))),

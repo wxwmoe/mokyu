@@ -275,6 +275,7 @@ pub(crate) trait NodeReads: Send + Sync {
 pub(crate) trait StagingStore: Send + Sync {
     async fn claim_staging(&self, storage: Uuid, key: &str, bytes: u64, limit: u64) -> Result<()>;
     async fn release_staging(&self, storage: Uuid, key: &str) -> Result<()>;
+    async fn defer_staging(&self, storage: Uuid, key: &str) -> Result<()>;
     async fn stale_staging(&self, storage: Option<Uuid>) -> Result<Vec<(Uuid, String)>>;
 }
 

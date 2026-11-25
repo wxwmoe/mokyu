@@ -536,6 +536,19 @@ pub(super) async fn check(
             .await?,
         0
     );
+    let retry = items[1].location;
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT gc_retry_at > clock_timestamp() FROM packs WHERE id=$1"
+        )
+        .bind(retry)
+        .fetch_one(pool)
+        .await?
+    );
+    sqlx::query("UPDATE packs SET gc_retry_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(retry)
+        .execute(pool)
+        .await?;
     // Shared work resumes on a data node without the previous worker's identity.
     sqlx::query("UPDATE tasks SET state='queued' WHERE id=$1")
         .bind(task)

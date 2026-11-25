@@ -17,6 +17,39 @@ pub(crate) struct Materials {
     pub keys: Vec<node_read::BlockKey>,
 }
 
+// These values are persisted in storages.gc_next_kind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(i16)]
+pub(crate) enum CollectionKind {
+    Chunk,
+    Pack,
+    Raw,
+    Staging,
+    Native,
+}
+
+impl CollectionKind {
+    const ALL: [Self; 5] = [
+        Self::Chunk,
+        Self::Pack,
+        Self::Raw,
+        Self::Staging,
+        Self::Native,
+    ];
+
+    pub(crate) fn order(first: i16) -> impl Iterator<Item = Self> {
+        let start = usize::try_from(first).unwrap_or_default() % Self::ALL.len();
+        Self::ALL[start..]
+            .iter()
+            .chain(&Self::ALL[..start])
+            .copied()
+    }
+
+    pub(crate) fn next(self) -> i16 {
+        (self as i16 + 1) % Self::ALL.len() as i16
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Physical {
@@ -40,6 +73,19 @@ pub(crate) struct Deletion {
     pub identity: super::Id,
     pub location: Uuid,
     pub inspect_age: bool,
+}
+
+impl Deletion {
+    pub(crate) fn gc_file(&self, storage: Uuid) -> Option<super::maintenance::GcFile<'_>> {
+        use super::maintenance::GcFile;
+        match &self.source {
+            Physical::Chunk => Some(GcFile::Encoding(self.identity)),
+            Physical::Pack => Some(GcFile::Pack(self.identity)),
+            Physical::Raw { .. } => Some(GcFile::Raw(self.identity)),
+            Physical::Staging { key } => Some(GcFile::Staging(storage, key)),
+            Physical::Native { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]

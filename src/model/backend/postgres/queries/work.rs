@@ -157,8 +157,35 @@ pub(crate) fn upload(source: Id) -> Scalar<'static, Option<String>> {
     sqlx::query_scalar("SELECT upload_id FROM raw_sources WHERE id=$1").bind(source)
 }
 
+pub(in super::super) fn defer_delete(file: crate::model::maintenance::GcFile<'_>) -> Statement<'_> {
+    use crate::model::maintenance::GcFile;
+    let (table, column, id) = match file {
+        GcFile::Encoding(id) => ("chunk_encodings", "encoding_id", id),
+        GcFile::Pack(id) => ("packs", "id", id),
+        GcFile::Raw(id) => ("raw_sources", "id", id),
+        GcFile::Staging(storage, key) => {
+            return sqlx::query("UPDATE staging_objects SET gc_retry_at=clock_timestamp()+interval '30 seconds' WHERE storage_id=$1 AND object_key=$2").bind(storage).bind(key);
+        }
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET gc_retry_at=clock_timestamp()+interval '30 seconds' WHERE {column}=$1"
+    )))
+    .bind(id)
+}
+
+pub(in super::super) fn gc_cursor(storage: Uuid) -> Scalar<'static, i16> {
+    sqlx::query_scalar("SELECT gc_next_kind FROM storages WHERE id=$1").bind(storage)
+}
+
+pub(in super::super) fn set_gc_cursor(storage: Uuid, first: i16, next: i16) -> Statement<'static> {
+    sqlx::query("UPDATE storages SET gc_next_kind=$1 WHERE id=$2 AND gc_next_kind=$3")
+        .bind(next)
+        .bind(storage)
+        .bind(first)
+}
+
 pub(crate) fn staging(storage: Uuid, maximum: i64) -> Rows<'static, (String,)> {
-    sqlx::query_as("SELECT s.object_key FROM staging_objects s WHERE s.storage_id=$1 AND s.created_at<clock_timestamp()-interval '5 minutes' AND NOT EXISTS(SELECT 1 FROM pending_uploads p WHERE p.staging_storage_id=s.storage_id AND p.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.staging_storage_id=s.storage_id AND f.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.staging_storage_id=s.storage_id AND u.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM multipart_tails t JOIN upload_staging j ON j.upload_id=t.upload_id WHERE j.storage_id=s.storage_id AND t.object_key=s.object_key) ORDER BY s.created_at,s.object_key LIMIT $2 FOR UPDATE OF s SKIP LOCKED").bind(storage).bind(maximum)
+    sqlx::query_as("SELECT s.object_key FROM staging_objects s WHERE s.storage_id=$1 AND s.created_at<clock_timestamp()-interval '5 minutes' AND NOT EXISTS(SELECT 1 FROM pending_uploads p WHERE p.staging_storage_id=s.storage_id AND p.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM fragments f WHERE f.staging_storage_id=s.storage_id AND f.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM uploads u WHERE u.staging_storage_id=s.storage_id AND u.staging_object_key=s.object_key) AND NOT EXISTS(SELECT 1 FROM multipart_tails t JOIN upload_staging j ON j.upload_id=t.upload_id WHERE j.storage_id=s.storage_id AND t.object_key=s.object_key) AND (s.gc_retry_at IS NULL OR s.gc_retry_at<=clock_timestamp()) ORDER BY COALESCE(s.gc_retry_at,s.created_at),s.object_key LIMIT $2 FOR UPDATE OF s SKIP LOCKED").bind(storage).bind(maximum)
 }
 
 pub(crate) fn remove_staging(storage: Uuid, key: &str) -> Statement<'_> {

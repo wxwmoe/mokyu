@@ -2,6 +2,11 @@ use super::super::transactions::external as external_transactions;
 use super::*;
 use crate::model::{node_work as work, replication::Step};
 use queries::work as q;
+use work::CollectionKind;
+
+#[cfg(test)]
+#[path = "../../../../../tests/recovery/postgres_gc_budget.rs"]
+mod budget_tests;
 
 use super::super::work_sources as sources;
 
@@ -536,6 +541,9 @@ async fn finish(
                         Some(*stored_at)
                     }
                     work::Outcome::Retry => {
+                        if let Some(file) = item.gc_file(storage) {
+                            q::defer_delete(file).execute(&mut **db).await?;
+                        }
                         error = Some("backend_io_failed");
                         None
                     }
@@ -713,6 +721,7 @@ async fn finish(
     q::finish(task, row.token, deleted, complete, error)
         .execute(&mut **db)
         .await?;
+
     if let Some(parent) = parent {
         queries::update_parent_progress(parent)
             .execute(&mut **db)
@@ -837,10 +846,21 @@ async fn collect(
     let minimum = profile.min_storage_seconds()?;
     let mut items = vec![];
     if reclaim {
-        for (id, _) in queries::gc_candidates(storage, grace, maximum as i64)
+        let budget = profile
+            .maintenance_byte_budget
+            .as_deref()
+            .map(crate::config::bytes)
+            .transpose()?
+            .filter(|limit| *limit > 0);
+        let mut bytes = 0u64;
+        for (id, size) in queries::gc_candidates(storage, grace, maximum as i64)
             .fetch_all(&mut **db)
             .await?
         {
+            let next = bytes.saturating_add(u64::try_from(size)?);
+            if bytes > 0 && budget.is_some_and(|limit| next > limit) {
+                break;
+            }
             if queries::lock_reclaim_chunk(id, storage, grace)
                 .fetch_optional(&mut **db)
                 .await?
@@ -855,113 +875,141 @@ async fn collect(
                 queries::finish_reclaim_chunk(id, storage)
                     .execute(&mut **db)
                     .await?;
+                bytes = next;
                 metadata_count += 1;
             }
         }
         queries::retire_empty_packs(storage)
             .execute(&mut **db)
             .await?;
-        for source in [work::Physical::Chunk, work::Physical::Pack] {
-            let remaining = maximum - items.len();
-            if remaining == 0 {
-                break;
-            }
-            for (id, location, unknown) in queries::physical_gc_candidates(
-                source.packed(),
-                grace,
-                remaining as i64,
-                minimum as f64,
-                storage,
-                false,
-            )
-            .fetch_all(&mut **db)
-            .await?
-            {
-                if q::physical_active(location).fetch_one(&mut **db).await? {
-                    continue;
+    }
+    let first = if reclaim {
+        q::gc_cursor(storage).fetch_one(&mut **db).await?
+    } else {
+        CollectionKind::Staging as i16
+    };
+    for kind in CollectionKind::order(first) {
+        let remaining = maximum - items.len();
+        match kind {
+            CollectionKind::Chunk | CollectionKind::Pack => {
+                let source = if kind == CollectionKind::Pack {
+                    work::Physical::Pack
+                } else {
+                    work::Physical::Chunk
+                };
+                for (id, location, unknown) in queries::physical_gc_candidates(
+                    source.packed(),
+                    grace,
+                    remaining as i64,
+                    minimum as f64,
+                    storage,
+                    false,
+                )
+                .fetch_all(&mut **db)
+                .await?
+                {
+                    if q::physical_active(location).fetch_one(&mut **db).await? {
+                        continue;
+                    }
+                    if queries::claim_physical_gc(source.packed(), id, grace, minimum as f64)
+                        .execute(&mut **db)
+                        .await?
+                        .rows_affected()
+                        == 1
+                    {
+                        items.push(work::Deletion {
+                            source: source.clone(),
+                            identity: id,
+                            location,
+                            inspect_age: minimum > 0 && unknown,
+                        });
+                    }
                 }
-                if queries::claim_physical_gc(source.packed(), id, grace, minimum as f64)
+            }
+            CollectionKind::Raw => {
+                for source in queries::raw_gc_candidates(
+                    storage,
+                    grace as i64,
+                    minimum as i64,
+                    remaining as i64,
+                )
+                .fetch_all(&mut **db)
+                .await?
+                {
+                    if source.medium != "shared"
+                        || q::physical_active(source.address())
+                            .fetch_one(&mut **db)
+                            .await?
+                    {
+                        continue;
+                    }
+                    if queries::raw_gc_claim(
+                        source.id,
+                        source.revision,
+                        grace as i64,
+                        minimum as i64,
+                    )
                     .execute(&mut **db)
                     .await?
                     .rows_affected()
-                    == 1
-                {
-                    items.push(work::Deletion {
-                        source: source.clone(),
-                        identity: id,
-                        location,
-                        inspect_age: minimum > 0 && unknown,
-                    });
+                        == 1
+                    {
+                        items.push(work::Deletion {
+                            source: work::Physical::Raw {
+                                upload: q::upload(source.id).fetch_one(&mut **db).await?,
+                            },
+                            identity: source.id,
+                            location: source.address(),
+                            inspect_age: false,
+                        });
+                    }
                 }
             }
-        }
-        let remaining = maximum - items.len();
-        if remaining > 0 {
-            for source in
-                queries::raw_gc_candidates(storage, grace as i64, minimum as i64, remaining as i64)
+            CollectionKind::Staging => {
+                queries::lock_staging(format!("mokyu:staging:{storage}"))
+                    .execute(&mut **db)
+                    .await?;
+                for (key,) in q::staging(storage, remaining as i64)
                     .fetch_all(&mut **db)
                     .await?
-            {
-                if source.medium != "shared"
-                    || q::physical_active(source.address())
-                        .fetch_one(&mut **db)
-                        .await?
                 {
-                    continue;
+                    ensure!(key.len() <= 2048, Error::NodeWorkLimit);
+                    let location = Uuid::from_bytes(
+                        blake3::hash(format!("{storage}/{key}").as_bytes()).as_bytes()[..16]
+                            .try_into()
+                            .unwrap(),
+                    );
+                    if !q::physical_active(location).fetch_one(&mut **db).await? {
+                        items.push(work::Deletion {
+                            source: work::Physical::Staging { key },
+                            identity: location.into(),
+                            location,
+                            inspect_age: false,
+                        });
+                    }
                 }
-                if queries::raw_gc_claim(source.id, source.revision, grace as i64, minimum as i64)
-                    .execute(&mut **db)
-                    .await?
-                    .rows_affected()
-                    == 1
+            }
+            CollectionKind::Native => {
+                for operation in
+                    super::super::storage_payload::collect_in(db, storage, remaining).await?
                 {
                     items.push(work::Deletion {
-                        source: work::Physical::Raw {
-                            upload: q::upload(source.id).fetch_one(&mut **db).await?,
-                        },
-                        identity: source.id,
-                        location: source.address(),
+                        source: work::Physical::Native { operation },
+                        identity: operation.into(),
+                        location: operation,
                         inspect_age: false,
                     });
                 }
             }
         }
-    }
-    let remaining = maximum - items.len();
-    if remaining > 0 {
-        queries::lock_staging(format!("mokyu:staging:{storage}"))
-            .execute(&mut **db)
-            .await?;
-        for (key,) in q::staging(storage, remaining as i64)
-            .fetch_all(&mut **db)
-            .await?
-        {
-            ensure!(key.len() <= 2048, Error::NodeWorkLimit);
-            let location = Uuid::from_bytes(
-                blake3::hash(format!("{storage}/{key}").as_bytes()).as_bytes()[..16]
-                    .try_into()
-                    .unwrap(),
-            );
-            if !q::physical_active(location).fetch_one(&mut **db).await? {
-                items.push(work::Deletion {
-                    source: work::Physical::Staging { key },
-                    identity: location.into(),
-                    location,
-                    inspect_age: false,
-                });
-            }
+        if !reclaim {
+            break;
         }
-    }
-    if reclaim {
-        for operation in
-            super::super::storage_payload::collect_in(db, storage, maximum - items.len()).await?
-        {
-            items.push(work::Deletion {
-                source: work::Physical::Native { operation },
-                identity: operation.into(),
-                location: operation,
-                inspect_age: false,
-            });
+        if items.len() == maximum {
+            q::set_gc_cursor(storage, first, kind.next())
+                .execute(&mut **db)
+                .await?;
+            break;
         }
     }
     let now = queries::node_clock().fetch_one(&mut **db).await?;

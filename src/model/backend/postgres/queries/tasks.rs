@@ -392,6 +392,11 @@ impl TaskExecutionStore for Backend {
         transactions::claim_task(self, input, None).await
     }
 
+    async fn resolve_claim(&self, id: Uuid, token: Uuid) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT COALESCE(state='running' AND lease_token=$2 AND ((lease_node_id IS NULL AND lease_expires_at IS NULL) OR lease_expires_at>clock_timestamp()),false) FROM tasks WHERE id=$1 FOR UPDATE")
+            .bind(id).bind(token).fetch_optional(&self.pool).await?.unwrap_or(false))
+    }
+
     async fn load(&self, id: Uuid) -> Result<TaskRecord> {
         Ok(task_record(id).fetch_one(&self.pool).await?)
     }

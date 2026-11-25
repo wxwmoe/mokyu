@@ -177,6 +177,33 @@ pub(in super::super) fn writable() -> Scalar<'static, bool> {
     sqlx::query_scalar("SELECT NOT maintenance FROM mokyu_meta WHERE id=1 LOCK IN SHARE MODE")
 }
 
+pub(in super::super) fn defer_delete(file: crate::model::maintenance::GcFile<'_>) -> Statement<'_> {
+    use crate::model::maintenance::GcFile;
+    let (table, column, id) = match file {
+        GcFile::Encoding(id) => ("chunk_encodings", "encoding_id", id),
+        GcFile::Pack(id) => ("packs", "id", id),
+        GcFile::Raw(id) => ("raw_sources", "id", id),
+        GcFile::Staging(storage, key) => {
+            return sqlx::query("UPDATE staging_objects SET gc_retry_at=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE storage_id=? AND object_key=?").bind(storage).bind(key);
+        }
+    };
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {table} SET gc_retry_at=UTC_TIMESTAMP(6)+INTERVAL 30 SECOND WHERE {column}=?"
+    )))
+    .bind(id)
+}
+
+pub(in super::super) fn gc_cursor(storage: Uuid) -> Scalar<'static, i16> {
+    sqlx::query_scalar("SELECT gc_next_kind FROM storages WHERE id=?").bind(storage)
+}
+
+pub(in super::super) fn set_gc_cursor(storage: Uuid, first: i16, next: i16) -> Statement<'static> {
+    sqlx::query("UPDATE storages SET gc_next_kind=? WHERE id=? AND gc_next_kind=?")
+        .bind(next)
+        .bind(storage)
+        .bind(first)
+}
+
 pub(in super::super) fn active_location(storage: Uuid, location: Uuid) -> Scalar<'static, bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM storage_permits p JOIN node_work w ON w.token=p.holder WHERE p.storage_id=? AND p.direction='control' AND w.result_hash IS NULL AND w.expires_at>UTC_TIMESTAMP(6) AND JSON_SEARCH(w.plan,'one',CONVERT(? USING utf8mb4) COLLATE utf8mb4_bin) IS NOT NULL)").bind(storage).bind(location.to_string())
 }

@@ -1,4 +1,4 @@
--- Generated from the complete sqlite migration chain through 20261121105245.
+-- Generated from the complete sqlite migration chain through 20261125214200.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 PRAGMA defer_foreign_keys = ON;
@@ -156,7 +156,7 @@ CREATE TABLE chunk_encodings (
     deleted_at INTEGER,
     stored_at INTEGER, quarantined_at INTEGER, quarantine_code TEXT CONSTRAINT encodings_quarantine CHECK ((quarantined_at IS NULL) = (quarantine_code IS NULL)), quarantine_revision INTEGER NOT NULL DEFAULT 0 CONSTRAINT encodings_quarantine_revision CHECK (quarantine_revision >= 0), owner_stream INTEGER
     REFERENCES streams(id) ON DELETE RESTRICT
-    CONSTRAINT encodings_owner_exclusive CHECK (owner_task IS NULL OR owner_stream IS NULL), recovery_pending INTEGER NOT NULL DEFAULT FALSE CHECK (recovery_pending IN (0,1)), nonce_id INTEGER, sync_pending INTEGER NOT NULL DEFAULT FALSE CHECK(sync_pending IN (0,1)), boot_id BLOB CHECK(boot_id IS NULL OR (length(boot_id)=16 AND sync_pending)),
+    CONSTRAINT encodings_owner_exclusive CHECK (owner_task IS NULL OR owner_stream IS NULL), recovery_pending INTEGER NOT NULL DEFAULT FALSE CHECK (recovery_pending IN (0,1)), nonce_id INTEGER, sync_pending INTEGER NOT NULL DEFAULT FALSE CHECK(sync_pending IN (0,1)), boot_id BLOB CHECK(boot_id IS NULL OR (length(boot_id)=16 AND sync_pending)), gc_retry_at INTEGER,
     CONSTRAINT encodings_chunk FOREIGN KEY (storage_id,chunk_id) REFERENCES chunks(storage_id,id) ON DELETE CASCADE,
     CONSTRAINT encodings_owner FOREIGN KEY (owner_task) REFERENCES tasks(id) ON DELETE SET NULL,
     CONSTRAINT encodings_key FOREIGN KEY (block_key_id) REFERENCES managed_keys(id),
@@ -1269,7 +1269,7 @@ CREATE TABLE packs (
     unreferenced_at INTEGER,
     deleted_at INTEGER,
     range_checked_at INTEGER,
-    stored_at INTEGER, quarantined_at INTEGER, quarantine_code TEXT CONSTRAINT packs_quarantine CHECK ((quarantined_at IS NULL) = (quarantine_code IS NULL)), quarantine_revision INTEGER NOT NULL DEFAULT 0 CONSTRAINT packs_quarantine_revision CHECK (quarantine_revision >= 0), nonce_id INTEGER,
+    stored_at INTEGER, quarantined_at INTEGER, quarantine_code TEXT CONSTRAINT packs_quarantine CHECK ((quarantined_at IS NULL) = (quarantine_code IS NULL)), quarantine_revision INTEGER NOT NULL DEFAULT 0 CONSTRAINT packs_quarantine_revision CHECK (quarantine_revision >= 0), nonce_id INTEGER, gc_retry_at INTEGER,
     CONSTRAINT packs_storage FOREIGN KEY (storage_id) REFERENCES storages(id),
     CONSTRAINT packs_key FOREIGN KEY (block_key_id) REFERENCES managed_keys(id),
     CONSTRAINT packs_owner FOREIGN KEY (owner_task) REFERENCES tasks(id) ON DELETE SET NULL,
@@ -1454,7 +1454,7 @@ CREATE TABLE "raw_sources" (
     quarantine_code TEXT,
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
     unreferenced_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)), pending_upload INTEGER NOT NULL DEFAULT false, processing_task BLOB REFERENCES tasks(id) ON DELETE SET NULL, page_count INTEGER CHECK (page_count >= 0), page_size INTEGER NOT NULL DEFAULT 1048576
-    CONSTRAINT raw_source_page_size CHECK (page_size IN (262144,1048576)),
+    CONSTRAINT raw_source_page_size CHECK (page_size IN (262144,1048576)), gc_retry_at INTEGER,
     CHECK (state<>'ready' OR digest IS NOT NULL),
     CHECK ((medium='memory')=(boot_id IS NOT NULL))
 ) STRICT;
@@ -1622,7 +1622,7 @@ CREATE TABLE staging_objects (
     storage_id BLOB NOT NULL,
     object_key TEXT NOT NULL,
     size INTEGER NOT NULL,
-    created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
+    created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)), gc_retry_at INTEGER,
     PRIMARY KEY (storage_id,object_key),
     FOREIGN KEY (storage_id) REFERENCES storages(id)
 ) STRICT, WITHOUT ROWID;
@@ -2060,7 +2060,7 @@ CREATE TABLE "storages" (
     enabled INTEGER CHECK (enabled IN (0,1)) NOT NULL DEFAULT TRUE,
     block_key_id BLOB CHECK (block_key_id IS NULL OR length(block_key_id)=16),
     created_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
-    updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)),
+    updated_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec')*1000000 AS INTEGER)), gc_next_kind INTEGER NOT NULL DEFAULT 0,
     CONSTRAINT storages_name CHECK (length(CAST(name AS BLOB)) BETWEEN 1 AND 128),
     CONSTRAINT storages_type CHECK (type IN ('local','s3','mokyu')),
     CONSTRAINT storages_connection CHECK (

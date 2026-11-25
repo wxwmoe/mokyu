@@ -538,6 +538,10 @@ impl MaintenanceStore for Backend {
     async fn physical_age(&self, packed: bool, id: Id, stored: DateTime<Utc>) -> Result<()> {
         collect_age(&mut *self.write.acquire().await?, packed, id, stored).await
     }
+    async fn defer_delete(&self, file: crate::model::maintenance::GcFile<'_>) -> Result<()> {
+        super::work::defer_delete(file).execute(&self.write).await?;
+        Ok(())
+    }
     async fn claim_physical(&self, packed: bool, id: Id, grace: f64, minimum: f64) -> Result<bool> {
         claim_collect_physical(
             &mut *self.write.acquire().await?,
@@ -791,7 +795,7 @@ pub(in super::super) async fn collect_physical(
     } else {
         "stored_at IS NULL OR recovery_pending"
     };
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {table}.{id},COALESCE(tl.address,{table}.location_id),(tl.address IS NULL AND ({unknown})) FROM {table} LEFT JOIN tier_locations tl ON tl.unit={tier_unit} AND tl.physical_id={table}.location_id WHERE {state_guard} AND NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.address=COALESCE(tl.address,{table}.location_id)) AND NOT EXISTS(SELECT 1 FROM transfer_sources p WHERE p.{source}={table}.{id}) AND unreferenced_at<CAST(unixepoch('subsec')*1000000 AS INTEGER)-? AND (?=0 OR stored_at IS NULL OR stored_at<=CAST(unixepoch('subsec')*1000000 AS INTEGER)-?) AND COALESCE(tl.storage_id,{table}.storage_id)=? AND NOT EXISTS(SELECT 1 FROM node_read_sources ns JOIN node_read_windows w ON w.id=ns.window_id JOIN node_reads nr ON nr.read_id=w.read_id WHERE ns.location_id=COALESCE((SELECT a.address FROM tier_locations a WHERE a.unit={tier_unit} AND a.physical_id={table}.location_id),{table}.location_id) AND nr.expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)) AND NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id={table}.location_id) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id={table}.location_id AND th.activated_at>unixepoch()-?) ORDER BY unreferenced_at,{id} LIMIT ?"))).bind((grace*1_000_000.) as i64).bind(minimum).bind((minimum*1_000_000.) as i64).bind(storage).bind(minimum as i64).bind(batch).fetch_all(&mut *db).await?)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT {table}.{id},COALESCE(tl.address,{table}.location_id),(tl.address IS NULL AND ({unknown})) FROM {table} LEFT JOIN tier_locations tl ON tl.unit={tier_unit} AND tl.physical_id={table}.location_id WHERE {state_guard} AND NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.address=COALESCE(tl.address,{table}.location_id)) AND NOT EXISTS(SELECT 1 FROM transfer_sources p WHERE p.{source}={table}.{id}) AND unreferenced_at<CAST(unixepoch('subsec')*1000000 AS INTEGER)-? AND (?=0 OR stored_at IS NULL OR stored_at<=CAST(unixepoch('subsec')*1000000 AS INTEGER)-?) AND COALESCE(tl.storage_id,{table}.storage_id)=? AND NOT EXISTS(SELECT 1 FROM node_read_sources ns JOIN node_read_windows w ON w.id=ns.window_id JOIN node_reads nr ON nr.read_id=w.read_id WHERE ns.location_id=COALESCE((SELECT a.address FROM tier_locations a WHERE a.unit={tier_unit} AND a.physical_id={table}.location_id),{table}.location_id) AND nr.expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)) AND NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id={table}.location_id) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id={table}.location_id AND th.activated_at>unixepoch()-?) AND (gc_retry_at IS NULL OR gc_retry_at<=CAST(unixepoch('subsec')*1000000 AS INTEGER)) ORDER BY COALESCE(gc_retry_at,unreferenced_at),{id} LIMIT ?"))).bind((grace*1_000_000.) as i64).bind(minimum).bind((minimum*1_000_000.) as i64).bind(storage).bind(minimum as i64).bind(batch).fetch_all(&mut *db).await?)
 }
 
 pub(in super::super) async fn collect_age(
@@ -834,7 +838,7 @@ pub(in super::super) async fn claim_collect_physical(
     } else {
         "source_encoding"
     };
-    Ok(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET state='deleting' WHERE {column}=? AND {state_guard} AND NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.address=COALESCE((SELECT th.address FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id={table}.location_id),{table}.location_id)) AND NOT EXISTS(SELECT 1 FROM transfer_sources p WHERE p.{source}={table}.{column}) AND unreferenced_at<CAST(unixepoch('subsec')*1000000 AS INTEGER)-? AND (?=0 OR stored_at IS NULL OR stored_at<=CAST(unixepoch('subsec')*1000000 AS INTEGER)-?) AND NOT EXISTS(SELECT 1 FROM node_read_sources ns JOIN node_read_windows w ON w.id=ns.window_id JOIN node_reads nr ON nr.read_id=w.read_id WHERE ns.location_id=COALESCE((SELECT a.address FROM tier_locations a WHERE a.unit={tier_unit} AND a.physical_id={table}.location_id),{table}.location_id) AND nr.expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)) AND NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id={table}.location_id) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id={table}.location_id AND th.activated_at>unixepoch()-?)"))).bind(id).bind((grace*1_000_000.) as i64).bind(minimum).bind((minimum*1_000_000.) as i64).bind(minimum as i64).execute(&mut *db).await?.rows_affected()!=0)
+    Ok(sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET state='deleting' WHERE (gc_retry_at IS NULL OR gc_retry_at<=CAST(unixepoch('subsec')*1000000 AS INTEGER)) AND {column}=? AND {state_guard} AND NOT EXISTS(SELECT 1 FROM journal_protected_addresses h WHERE h.address=COALESCE((SELECT th.address FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id={table}.location_id),{table}.location_id)) AND NOT EXISTS(SELECT 1 FROM transfer_sources p WHERE p.{source}={table}.{column}) AND unreferenced_at<CAST(unixepoch('subsec')*1000000 AS INTEGER)-? AND (?=0 OR stored_at IS NULL OR stored_at<=CAST(unixepoch('subsec')*1000000 AS INTEGER)-?) AND NOT EXISTS(SELECT 1 FROM node_read_sources ns JOIN node_read_windows w ON w.id=ns.window_id JOIN node_reads nr ON nr.read_id=w.read_id WHERE ns.location_id=COALESCE((SELECT a.address FROM tier_locations a WHERE a.unit={tier_unit} AND a.physical_id={table}.location_id),{table}.location_id) AND nr.expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)) AND NOT EXISTS(SELECT 1 FROM tier_moves mv WHERE mv.unit={tier_unit} AND mv.physical_id={table}.location_id) AND NOT EXISTS(SELECT 1 FROM tier_locations th WHERE th.unit={tier_unit} AND th.physical_id={table}.location_id AND th.activated_at>unixepoch()-?)"))).bind(id).bind((grace*1_000_000.) as i64).bind(minimum).bind((minimum*1_000_000.) as i64).bind(minimum as i64).execute(&mut *db).await?.rows_affected()!=0)
 }
 
 pub(in super::super) async fn finish_collect_physical(
@@ -850,7 +854,7 @@ pub(in super::super) async fn finish_collect_physical(
     };
     let address = super::super::queries::tier::gc_identity(&mut *db, unit, id).await?;
     if !packed {
-        let changed=sqlx::query("UPDATE chunk_encodings SET recovery_pending=recovery_pending AND (deleted_at IS NULL OR deleted_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)-?),state='deleted',unreferenced_at=CAST(unixepoch('subsec')*1000000 AS INTEGER),deleted_at=COALESCE(deleted_at,CAST(unixepoch('subsec')*1000000 AS INTEGER)) WHERE encoding_id=? AND state='deleting'").bind((retention*1_000_000.) as i64).bind(id).execute(&mut *db).await?.rows_affected();
+        let changed=sqlx::query("UPDATE chunk_encodings SET gc_retry_at=NULL,recovery_pending=recovery_pending AND (deleted_at IS NULL OR deleted_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)-?),state='deleted',unreferenced_at=CAST(unixepoch('subsec')*1000000 AS INTEGER),deleted_at=COALESCE(deleted_at,CAST(unixepoch('subsec')*1000000 AS INTEGER)) WHERE encoding_id=? AND state='deleting'").bind((retention*1_000_000.) as i64).bind(id).execute(&mut *db).await?.rows_affected();
         if changed == 1
             && let Some(address) = address
         {
@@ -860,7 +864,7 @@ pub(in super::super) async fn finish_collect_physical(
         return Ok(());
     }
     let (table, column) = physical_table(packed);
-    let changed=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET state='deleted',deleted_at=CAST(unixepoch('subsec')*1000000 AS INTEGER) WHERE {column}=? AND state='deleting'"))).bind(id).execute(&mut *db).await?.rows_affected();
+    let changed=sqlx::query(sqlx::AssertSqlSafe(format!("UPDATE {table} SET state='deleted',gc_retry_at=NULL,deleted_at=CAST(unixepoch('subsec')*1000000 AS INTEGER) WHERE {column}=? AND state='deleting'"))).bind(id).execute(&mut *db).await?.rows_affected();
     if changed == 1
         && let Some(address) = address
     {

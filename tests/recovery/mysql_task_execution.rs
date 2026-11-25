@@ -23,6 +23,8 @@ fn claim(class: i32, token: Uuid) -> TaskClaim<'static> {
 async fn claimed(backend: &Backend, id: Uuid, class: i32) -> Result<Execution> {
     let token = Uuid::new_v4();
     assert_eq!(backend.claim(claim(class, token)).await?, Some(id));
+    assert!(backend.resolve_claim(id, token).await?);
+    assert!(!backend.resolve_claim(id, Uuid::new_v4()).await?);
     Ok(Execution { id, token })
 }
 async fn finish(backend: &Backend, execution: Execution, error: Option<&str>) -> Result<()> {

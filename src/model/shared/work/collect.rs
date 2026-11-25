@@ -9,7 +9,7 @@ use crate::{
     content::codec::Key,
     model::{
         Error,
-        node_work::{Deletion, Materials, Outcome, Physical, Plan},
+        node_work::{CollectionKind, Deletion, Materials, Outcome, Physical, Plan},
         task::Execution,
     },
 };
@@ -118,116 +118,134 @@ pub(super) async fn offer(
             }
         }
         queries::collect_empty_packs(&mut **tx, storage).await?;
-        for source in [Physical::Chunk, Physical::Pack] {
-            let remaining = maximum - items.len();
-            if remaining == 0 {
-                break;
-            }
-            for (identity, location, unknown) in queries::collect_physical(
-                &mut **tx,
-                source.packed(),
-                grace as f64,
-                remaining as i64,
-                minimum as f64,
-                storage,
-            )
-            .await?
-            {
-                if !q::active_location(storage, location)
-                    .fetch_one(&mut **tx)
-                    .await?
-                    && queries::claim_collect_physical(
-                        &mut **tx,
-                        source.packed(),
-                        identity,
-                        grace as f64,
-                        minimum as f64,
-                    )
-                    .await?
-                {
-                    items.push(Deletion {
-                        source: source.clone(),
-                        identity,
-                        location,
-                        inspect_age: minimum > 0 && unknown,
-                    });
-                }
-            }
-        }
+    }
+    let first = if reclaim {
+        q::gc_cursor(storage).fetch_one(&mut **tx).await?
+    } else {
+        CollectionKind::Staging as i16
+    };
+    for kind in CollectionKind::order(first) {
         let remaining = maximum - items.len();
-        if remaining > 0 {
-            for raw in queries::collect_raw_sources(
-                &mut **tx,
-                storage,
-                grace as i64,
-                minimum as i64,
-                remaining as i64,
-            )
-            .await?
-            {
-                if raw.medium == "shared"
-                    && !raw.pending_upload
-                    && !q::active_location(storage, raw.address())
+        match kind {
+            CollectionKind::Chunk | CollectionKind::Pack => {
+                let source = if kind == CollectionKind::Pack {
+                    Physical::Pack
+                } else {
+                    Physical::Chunk
+                };
+                for (identity, location, unknown) in queries::collect_physical(
+                    &mut **tx,
+                    source.packed(),
+                    grace as f64,
+                    remaining as i64,
+                    minimum as f64,
+                    storage,
+                )
+                .await?
+                {
+                    if !q::active_location(storage, location)
                         .fetch_one(&mut **tx)
                         .await?
-                    && queries::claim_collect_raw(
-                        &mut **tx,
-                        raw.id,
-                        raw.revision,
-                        grace as i64,
-                        minimum as i64,
-                    )
+                        && queries::claim_collect_physical(
+                            &mut **tx,
+                            source.packed(),
+                            identity,
+                            grace as f64,
+                            minimum as f64,
+                        )
+                        .await?
+                    {
+                        items.push(Deletion {
+                            source: source.clone(),
+                            identity,
+                            location,
+                            inspect_age: minimum > 0 && unknown,
+                        });
+                    }
+                }
+            }
+            CollectionKind::Raw => {
+                for raw in queries::collect_raw_sources(
+                    &mut **tx,
+                    storage,
+                    grace as i64,
+                    minimum as i64,
+                    remaining as i64,
+                )
+                .await?
+                {
+                    if raw.medium == "shared"
+                        && !raw.pending_upload
+                        && !q::active_location(storage, raw.address())
+                            .fetch_one(&mut **tx)
+                            .await?
+                        && queries::claim_collect_raw(
+                            &mut **tx,
+                            raw.id,
+                            raw.revision,
+                            grace as i64,
+                            minimum as i64,
+                        )
+                        .await?
+                    {
+                        items.push(Deletion {
+                            source: Physical::Raw {
+                                upload: queries::collect_raw_upload(&mut **tx, raw.id).await?,
+                            },
+                            identity: raw.id,
+                            location: raw.address(),
+                            inspect_age: false,
+                        });
+                    }
+                }
+            }
+            CollectionKind::Staging => {
+                for (_, path) in queries::staging::old(Some(storage))
+                    .fetch_all(&mut **tx)
                     .await?
                 {
+                    if !crate::storage::is_fragment_key(&path) {
+                        continue;
+                    }
+                    let location = Uuid::from_bytes(
+                        blake3::hash(format!("{storage}/{path}").as_bytes()).as_bytes()[..16]
+                            .try_into()?,
+                    );
+                    if !q::active_location(storage, location)
+                        .fetch_one(&mut **tx)
+                        .await?
+                    {
+                        items.push(Deletion {
+                            source: Physical::Staging { key: path },
+                            identity: location.into(),
+                            location,
+                            inspect_age: false,
+                        });
+                    }
+                    if items.len() == maximum {
+                        break;
+                    }
+                }
+            }
+            CollectionKind::Native => {
+                for operation in super::storage_payload::collect_in(tx, storage, remaining).await? {
                     items.push(Deletion {
-                        source: Physical::Raw {
-                            upload: queries::collect_raw_upload(&mut **tx, raw.id).await?,
-                        },
-                        identity: raw.id,
-                        location: raw.address(),
+                        source: Physical::Native { operation },
+                        identity: operation.into(),
+                        location: operation,
                         inspect_age: false,
                     });
                 }
             }
         }
-    }
-    if items.len() < maximum {
-        for (_, path) in queries::staging::old(Some(storage))
-            .fetch_all(&mut **tx)
-            .await?
-        {
-            if !crate::storage::is_fragment_key(&path) {
-                continue;
-            }
-            let location = Uuid::from_bytes(
-                blake3::hash(format!("{storage}/{path}").as_bytes()).as_bytes()[..16].try_into()?,
-            );
-            if !q::active_location(storage, location)
-                .fetch_one(&mut **tx)
-                .await?
-            {
-                items.push(Deletion {
-                    source: Physical::Staging { key: path },
-                    identity: location.into(),
-                    location,
-                    inspect_age: false,
-                });
-            }
-            if items.len() == maximum {
-                break;
-            }
+        if !reclaim {
+            break;
         }
-    }
-    if reclaim {
-        for operation in
-            super::storage_payload::collect_in(tx, storage, maximum - items.len()).await?
-        {
-            items.push(Deletion {
-                source: Physical::Native { operation },
-                identity: operation.into(),
-                location: operation,
-                inspect_age: false,
-            });
+        if items.len() == maximum {
+            q::set_gc_cursor(storage, first, kind.next())
+                .execute(&mut **tx)
+                .await?;
+            break;
         }
     }
     if items.is_empty() {
@@ -310,6 +328,9 @@ pub(super) async fn finish(
                 Some(*stored_at)
             }
             Outcome::Retry => {
+                if let Some(file) = item.gc_file(storage) {
+                    q::defer_delete(file).execute(&mut **tx).await?;
+                }
                 retry = true;
                 continue;
             }

@@ -55,6 +55,14 @@ impl crate::model::cluster::StagingStore for Backend {
         tx.commit().await?;
         Ok(())
     }
+    async fn defer_staging(&self, storage: Uuid, key: &str) -> Result<()> {
+        let mut tx = registry::begin(self).await?;
+        work::defer_delete(crate::model::maintenance::GcFile::Staging(storage, key))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
     async fn stale_staging(&self, storage: Option<Uuid>) -> Result<Vec<(Uuid, String)>> {
         let mut tx = registry::begin(self).await?;
         Ok(q::old(storage).fetch_all(&mut *tx).await?)

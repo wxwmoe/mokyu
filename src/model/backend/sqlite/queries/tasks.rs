@@ -246,6 +246,20 @@ impl TaskExecutionStore for Backend {
         }
         transactions::claim_task(self, input).await
     }
+    async fn resolve_claim(&self, id: Uuid, token: Uuid) -> Result<bool> {
+        let mut tx = self.write.begin_with(BEGIN_WRITE).await?;
+        let owned = sqlx::query_scalar(
+            "SELECT COALESCE(state='running' AND execution_token=?,false) FROM tasks WHERE id=?",
+        )
+        .bind(token)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or(false);
+        tx.commit().await?;
+        Ok(owned)
+    }
+
     async fn load(&self, id: Uuid) -> Result<TaskRecord> {
         Ok(task_record(id).fetch_one(&self.read).await?)
     }
