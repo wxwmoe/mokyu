@@ -68,8 +68,8 @@ def one(action, item, status=200, **kwargs):
     return result
 
 
-def limits(size):
-    reply = admin.put(url + '/api/v1/quotas/project/' + project, json={'logical_bytes_limit': None if size is None else str(size), 'inflight_bytes_limit': None, 'bucket_count_limit': None})
+def limits(size, scope='project', scope_id=project):
+    reply = admin.put(f'{url}/api/v1/quotas/{scope}/{scope_id}', json={'logical_bytes_limit': None if size is None else str(size), 'inflight_bytes_limit': None, 'bucket_count_limit': None})
     assert reply.status_code == 200, reply.text
 
 
@@ -244,9 +244,20 @@ try:
         (target['id'], copied['target_key'])).fetchall()
     assert targets == [(uuid.UUID(target_storage['id']),)], targets
     moved = {**original, 'client_id': str(uuid.uuid4()), 'target_key': 'migration-move'}
+    full = used()
+    limits(full)
+    limits(len(migration_body), 'bucket', target['id'])
+    rejected = one('move', moved, 202, target_bucket=target['id'], confirm_storage_migration=True)
+    wait(lambda: cli('task', 'show', rejected['task_id'])['state'] == 'failed')
+    assert db.execute('SELECT error FROM tasks WHERE id=%s', (rejected['task_id'],)).fetchone() == ('quota_exceeded',)
+    assert content(a, original['key'], original['version']) == migration_body and used() == full
+    assert not db.execute('SELECT 1 FROM objects WHERE bucket_id=%s AND object_key=%s AND stream_id IS NOT NULL', (target['id'], moved['target_key'])).fetchone()
+    limits(None, 'bucket', target['id'])
+    moved['client_id'] = str(uuid.uuid4())
     queued = one('move', moved, 202, target_bucket=target['id'], confirm_storage_migration=True)
     wait(lambda: completed(queued['task_id']))
-    assert content(target['id'], moved['target_key']) == migration_body
+    assert content(target['id'], moved['target_key']) == migration_body and used() == full
+    limits(None)
     assert admin.get(url + f'/api/v1/buckets/{a}/object', params={'key': original['key'], 'version': original['version']}).status_code == 404
     target_item = admin.get(url + f"/api/v1/buckets/{target['id']}/objects", params={'q': moved['target_key'], 'mode': 'exact'}).json()['items'][0]
     assert target_item['public_read']

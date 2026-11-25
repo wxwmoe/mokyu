@@ -75,6 +75,18 @@ pub(in super::super) async fn lock_media_scope(
     Ok(())
 }
 
+async fn check_source_acl(
+    tx: &mut Transaction<'_, Postgres>,
+    stream: Id,
+    expected_public: Option<bool>,
+) -> Result<()> {
+    if let Some(expected) = expected_public {
+        let current = queries::stream_public(stream).fetch_one(&mut **tx).await?;
+        ensure!(current == expected, s3s::s3_error!(PreconditionFailed));
+    }
+    Ok(())
+}
+
 pub(in super::super) async fn selected_object(
     tx: &mut Transaction<'_, Postgres>,
     bucket: Uuid,
@@ -288,14 +300,7 @@ pub(in super::super) async fn publish_copy_in(
     )
     .await?;
     let old = selected_object(tx, target, key, expected).await?;
-    if let Some(expected_public) = expected_public {
-        let current: bool = queries::stream_public(input.source_version)
-            .fetch_one(&mut **tx)
-            .await?;
-        if current != expected_public {
-            return Err(s3s::s3_error!(PreconditionFailed).into());
-        }
-    }
+    check_source_acl(tx, input.source_version, expected_public).await?;
     require_writing_stream(tx, id).await?;
     let (_, _, _, size, payload, _, publication_id) = queries::lock_writing_stream(id)
         .fetch_one(&mut **tx)
@@ -437,7 +442,17 @@ pub(in super::super) async fn complete_storage_migration_in(
     destination: Id,
     job: &StorageMigration,
 ) -> Result<()> {
-    if let Err(error) = publish_migration_in(tx, id, lease_token, destination, job).await {
+    let detail = queries::lock_task_detail(Execution {
+        id,
+        token: lease_token,
+    })
+    .fetch_one(&mut **tx)
+    .await?;
+    lock_media_scope(tx, &StorageMigration::authority(detail)?).await?;
+    let expected_public = (job.action == "move").then_some(job.public_read);
+    if let Err(error) =
+        publish_migration_in(tx, id, lease_token, destination, job, expected_public).await
+    {
         if error.is::<crate::model::ReplicaPending>() {
             super::super::replica_transactions::park(
                 tx,
@@ -467,6 +482,7 @@ pub(in super::super) async fn publish_migration_in(
     lease_token: Uuid,
     destination: Id,
     job: &StorageMigration,
+    expected_public: Option<bool>,
 ) -> Result<()> {
     let owned: Option<Uuid> = queries::lock_migration_task(id, lease_token)
         .fetch_optional(&mut **tx)
@@ -503,6 +519,7 @@ pub(in super::super) async fn publish_migration_in(
         source_current == Some(job.source_version),
         "source object changed during storage migration"
     );
+    check_source_acl(tx, job.source_version, expected_public).await?;
     require_writing_stream(tx, destination).await?;
     let (_, _, _, size, payload, _, publication_id) = queries::lock_writing_stream(destination)
         .fetch_one(&mut **tx)
@@ -513,15 +530,6 @@ pub(in super::super) async fn publish_migration_in(
         require_sources(tx, Some(destination), &[]).await?;
     }
     if let Some(publication) = publication_id {
-        let record = queries::lock_task_detail(Execution {
-            id,
-            token: lease_token,
-        })
-        .fetch_one(&mut **tx)
-        .await?;
-        if let Some(grant) = record.get("authority") {
-            lock_media_scope(tx, &serde_json::from_value(grant.clone())?).await?;
-        }
         let details =
             serde_json::json!({"operation":"task","task":id,"method":"migration","job":job});
         super::super::replica_transactions::publish(
@@ -541,10 +549,8 @@ pub(in super::super) async fn publish_migration_in(
         published.rows_affected() == 1,
         "storage migration stream was reclaimed"
     );
-    queries::upsert_object(job.target_bucket, &job.target_key, destination)
-        .execute(&mut **tx)
-        .await?;
     if job.action == "move" {
+        // Release the source's quota before charging the target in the same project.
         queries::tombstone_object(job.source_bucket, &job.source_key, Uuid::new_v4())
             .execute(&mut **tx)
             .await?;
@@ -553,6 +559,9 @@ pub(in super::super) async fn publish_migration_in(
             .await?;
         queries::history::deleted(tx, job.source_bucket, &job.source_key, false).await?;
     }
+    queries::upsert_object(job.target_bucket, &job.target_key, destination)
+        .execute(&mut **tx)
+        .await?;
     if let Some(old) = old {
         queries::retire_stream(old).execute(&mut **tx).await?;
     }
