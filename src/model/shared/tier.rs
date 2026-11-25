@@ -3,7 +3,7 @@ use super::{
     Backend, queries, queries::redundancy as redundancy_queries,
     queries::replication as replication_queries, transactions,
 };
-use crate::model::tiering::Unit;
+use crate::model::tiering::{Reference, Unit, candidate};
 use crate::{
     authorization::{Action, Permit, Principal},
     model::{
@@ -18,6 +18,55 @@ use futures_util::TryStreamExt;
 use sqlx::types::Json;
 use std::collections::BTreeMap;
 use uuid::Uuid;
+
+// Split only a truncated group. Keep at most one query's rows while walking the page in ID order.
+pub(super) struct ReferencePage<'a> {
+    pending: Vec<&'a [Uuid]>,
+    ready: std::vec::IntoIter<(Uuid, Vec<Reference>)>,
+}
+
+impl<'a> ReferencePage<'a> {
+    pub(super) fn new(ids: &'a [Uuid]) -> Self {
+        Self {
+            pending: if ids.is_empty() {
+                Vec::new()
+            } else {
+                vec![ids]
+            },
+            ready: Default::default(),
+        }
+    }
+
+    pub(super) async fn next(
+        &mut self,
+        db: &mut q::Tx<'_>,
+        unit: Unit,
+    ) -> Result<Option<(Uuid, Vec<Reference>)>> {
+        loop {
+            if let Some(entry) = self.ready.next() {
+                return Ok(Some(entry));
+            }
+            let Some(ids) = self.pending.pop() else {
+                return Ok(None);
+            };
+            let rows = q::references(db, unit, ids).await?;
+            if rows.len() > crate::model::tiering::MAX_REFERENCES && ids.len() > 1 {
+                let (left, right) = ids.split_at(ids.len() / 2);
+                self.pending.extend([right, left]);
+                continue;
+            }
+            let mut groups = BTreeMap::<Uuid, Vec<Reference>>::new();
+            for row in rows {
+                groups.entry(row.physical).or_default().push(row);
+            }
+            self.ready = ids
+                .iter()
+                .map(|id| (*id, groups.remove(id).unwrap_or_default()))
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
+    }
+}
 
 pub(super) async fn placement_revision(
     db: &mut q::Connection,
@@ -216,6 +265,18 @@ impl TieringStore for Backend {
                     Error::OperationAborted
                 );
             }
+            if matches!(
+                (result.state.as_str(), state),
+                ("active", "paused") | ("paused", "active")
+            ) {
+                // Only a pause toggle carries forward moves that still match the previous policy.
+                sqlx::query(q::PRESERVE_MOVES)
+                    .bind(revision)
+                    .bind(bucket)
+                    .bind(result.revision)
+                    .execute(&mut *db)
+                    .await?;
+            }
             sqlx::query(q::CURSOR)
                 .bind(bucket)
                 .bind(revision)
@@ -280,7 +341,6 @@ impl TieringStore for Backend {
         limit: u16,
         stale: i64,
     ) -> Result<Vec<crate::model::tiering::Candidate>> {
-        use crate::model::tiering::{Reference, candidate};
         ensure!(
             (1..=128).contains(&limit) && stale > 0,
             s3s::s3_error!(InvalidArgument)
@@ -299,26 +359,14 @@ impl TieringStore for Backend {
             .fetch_optional(&mut *db)
             .await?
             .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
-        let (ids, rows, clock) = q::references(&mut db, bucket, unit, after, limit, false).await?;
-        let limited = rows.len() > 1024;
-        let mut groups = BTreeMap::<Uuid, Vec<&Reference>>::new();
-        for row in &rows {
-            groups.entry(row.physical).or_default().push(row);
+        let ids = q::unit_ids(&mut db, bucket, unit, after, limit).await?;
+        let clock = sqlx::query_as(q::COVERAGE).fetch_one(&mut *db).await?;
+        let mut page = ReferencePage::new(&ids);
+        let mut result = Vec::with_capacity(ids.len());
+        while let Some((id, rows)) = page.next(&mut db, unit).await? {
+            let refs: Vec<_> = rows.iter().collect();
+            result.push(candidate(unit, id, &refs, clock, stale, bucket));
         }
-        let result = ids
-            .into_iter()
-            .map(|id| {
-                let rows = groups.get(&id).map_or(&[][..], Vec::as_slice);
-                candidate(
-                    unit,
-                    id,
-                    rows,
-                    clock,
-                    stale,
-                    limited || !rows.iter().any(|r| r.owner == bucket && r.visible),
-                )
-            })
-            .collect();
         db.commit().await?;
         Ok(result)
     }

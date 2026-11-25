@@ -2,7 +2,11 @@ use super::super::Backend;
 pub(in super::super) const CHECKPOINT: &str =
     "UPDATE tier_moves SET checkpoint=$1 WHERE id=$2 AND phase='copying'";
 pub(in super::super) const PARK: &str = "UPDATE tasks SET state='paused',error='tier_wait',lease_node_id=NULL,lease_token=NULL,lease_expires_at=NULL,updated_at=clock_timestamp() WHERE id=$1 AND state='running'";
-pub(in super::super) const WAKE: &str = "UPDATE tasks SET state='queued',error=NULL,updated_at=clock_timestamp() WHERE id IN (SELECT m.id FROM tier_moves m WHERE m.bucket_id=$1 AND m.retire_after<=$2) AND state='paused' AND error='tier_wait'";
+pub(in super::super) const WAKE_CLEANUP: &str = "UPDATE tasks SET state='queued',error=NULL,updated_at=clock_timestamp() WHERE id IN (SELECT m.id FROM tier_moves m WHERE m.bucket_id=$1 AND m.phase IN ('retiring','discarding') AND m.retire_after<=$2) AND state='paused' AND error='tier_wait'";
+pub(in super::super) const WAITING: &str = "SELECT m.physical_id,m.id FROM tier_moves m JOIN tasks t ON t.id=m.id WHERE m.bucket_id=$1 AND m.unit=$2 AND m.physical_id>$3 AND m.retire_after<=$4 AND m.phase IN ('copying','verified') AND t.state='paused' AND t.error='tier_wait' ORDER BY m.physical_id LIMIT 16";
+pub(in super::super) const WAKE_COPY: &str = "UPDATE tasks SET state='queued',error=NULL,updated_at=clock_timestamp() WHERE id=$1 AND state='paused' AND error='tier_wait'";
+pub(in super::super) const CLEAR_WAIT: &str = "UPDATE tier_moves SET retire_after=0 WHERE id=$1";
+
 pub(in super::super) async fn protected(
     db: &mut Connection,
     address: uuid::Uuid,
@@ -30,8 +34,7 @@ pub(in super::super) const HEAD: &str = "SELECT generation,storage_id,address,ac
 pub(in super::super) const MOVEMENT: &str = "SELECT m.* FROM tier_moves m WHERE id=$1 FOR UPDATE";
 pub(in super::super) const HAS_MOVEMENT: &str =
     "SELECT id FROM tier_moves WHERE unit=$1 AND physical_id=$2";
-pub(in super::super) const RUNNING: &str =
-    "SELECT COUNT(*) FROM tier_moves WHERE bucket_id=$1 AND phase IN ('copying','verified')";
+pub(in super::super) const RUNNING: &str = "SELECT COUNT(*) FROM tier_moves m JOIN tasks t ON t.id=m.id WHERE m.bucket_id=$1 AND m.phase IN ('copying','verified') AND m.retire_after=0 AND NOT (t.state='paused' AND COALESCE(t.error,'')='tier_wait')";
 pub(in super::super) const BACKLOG: &str = "SELECT COUNT(*) FROM tier_moves WHERE bucket_id=$1";
 pub(in super::super) const PREPARE: &str = "INSERT INTO tier_moves(id,bucket_id,unit,physical_id,policy_revision,source_generation,source_storage,source_address,source_material,source_stamp,source_key,source_bytes,target_storage,target_address,target_material,target_key,phase,queued_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'copying',$17)";
 pub(in super::super) const TARGET: &str = "SELECT s.type,s.block_key_id,k.key_algorithm,p.compression_enabled,p.compression_strategy,p.revision FROM storages s JOIN storage_profiles p ON p.storage_id=s.id LEFT JOIN managed_keys k ON k.id=s.block_key_id AND k.revoked_at IS NULL WHERE s.id=$1 AND s.enabled";
@@ -117,6 +120,7 @@ pub(in super::super) const SCAN_REVISION: &str =
     "SELECT revision FROM tier_scans WHERE bucket_id=$1";
 pub(in super::super) const DELETE_POLICY: &str =
     "DELETE FROM bucket_tiering WHERE bucket_id=$1 AND revision=$2";
+pub(in super::super) const PRESERVE_MOVES: &str = "UPDATE tier_moves SET policy_revision=$1 WHERE bucket_id=$2 AND policy_revision=$3 AND phase IN ('copying','verified')";
 pub(in super::super) const SET_STATE: &str =
     "UPDATE bucket_tiering SET state=$1,revision=revision+1 WHERE bucket_id=$2 AND revision=$3";
 
@@ -189,5 +193,5 @@ pub(in super::super) async fn stored_at(
 
 pub(in super::super) use super::tier_reads::{
     cached_locations, forget, gc_identity, identity, known_demand, pinned, references,
-    rewrite_source, usage_rows, write_demand,
+    rewrite_source, unit_ids, usage_rows, write_demand,
 };

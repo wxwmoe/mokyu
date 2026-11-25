@@ -11,6 +11,7 @@ use crate::model::{
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use sqlx::types::Json;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 type Due = (
@@ -65,7 +66,7 @@ fn destination(
         return None;
     }
     if let Some(head) = head.filter(|h| h.storage_id != home) {
-        if rows.is_empty() || rows.iter().any(|r| !r.ready || !r.visible) {
+        if reason == "references_unconfirmed" || rows.iter().any(|r| !r.ready || !r.visible) {
             return None;
         }
         if state == "draining" || reason == "shared_policy" {
@@ -265,7 +266,7 @@ pub(super) async fn schedule(backend: &Backend, stale: i64) -> Result<usize> {
     };
     let category = category.unwrap_or(0);
     let unit = Unit::movable(category)?;
-    let woken = sqlx::query(q::WAKE)
+    let woken = sqlx::query(q::WAKE_CLEANUP)
         .bind(bucket)
         .bind(now)
         .execute(&mut *db)
@@ -284,30 +285,64 @@ pub(super) async fn schedule(backend: &Backend, stale: i64) -> Result<usize> {
     let mut scheduled = 0;
     if state == "paused" {
         delay = 5;
-    } else if slots > 0 && backlog < 16 * i64::from(policy.parallelism) {
-        let (ids, owners, clock) = q::references(&mut db, bucket, unit, cursor, 16, false).await?;
-        for id in ids.iter().copied() {
+    } else if slots > 0 {
+        let new_limit = 16 * i64::from(policy.parallelism) - backlog;
+        let mut ids = if new_limit > 0 {
+            q::unit_ids(&mut db, bucket, unit, cursor, 16).await?
+        } else {
+            Vec::new()
+        };
+        let waiting: BTreeMap<Uuid, Uuid> = sqlx::query_as::<_, (Uuid, Uuid)>(q::WAITING)
+            .bind(bucket)
+            .bind(category)
+            .bind(cursor)
+            .bind(now)
+            .fetch_all(&mut *db)
+            .await?
+            .into_iter()
+            .collect();
+        // Give retries and new units the same ordered scan, including at parallelism one.
+        ids.extend(waiting.keys().copied());
+        ids.sort_unstable();
+        ids.dedup();
+        ids.truncate(16);
+        let mut created = 0;
+        let clock = sqlx::query_as(q::COVERAGE).fetch_one(&mut *db).await?;
+        let mut page = super::tier_transactions::ReferencePage::new(&ids);
+        while let Some((id, owners)) = page.next(&mut db, unit).await? {
             cursor = id;
-            if sqlx::query_scalar::<_, Uuid>(q::HAS_MOVEMENT)
-                .bind(category)
-                .bind(id)
-                .fetch_optional(&mut *db)
-                .await?
-                .is_some()
+            if let Some(task) = waiting.get(&id) {
+                if sqlx::query(q::WAKE_COPY)
+                    .bind(*task)
+                    .execute(&mut *db)
+                    .await?
+                    .rows_affected()
+                    == 1
+                {
+                    sqlx::query(q::CLEAR_WAIT)
+                        .bind(*task)
+                        .execute(&mut *db)
+                        .await?;
+                    scheduled += 1;
+                    if i64::from(scheduled) >= slots {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if created >= new_limit
+                || sqlx::query_scalar::<_, Uuid>(q::HAS_MOVEMENT)
+                    .bind(category)
+                    .bind(id)
+                    .fetch_optional(&mut *db)
+                    .await?
+                    .is_some()
             {
                 continue;
             }
-            let rows: Vec<_> = owners.iter().filter(|r| r.physical == id).collect();
+            let rows: Vec<_> = owners.iter().collect();
             let current = head(&mut db, unit, id).await?;
-            let reason = candidate(
-                unit,
-                id,
-                &rows,
-                clock,
-                stale,
-                owners.len() > 1024 || !rows.iter().any(|r| r.owner == bucket && r.visible),
-            )
-            .reason;
+            let reason = candidate(unit, id, &rows, clock, stale, bucket).reason;
             let Some(target) = destination(
                 &state,
                 &policy,
@@ -359,6 +394,7 @@ pub(super) async fn schedule(backend: &Backend, stale: i64) -> Result<usize> {
                 .bind(now)
                 .execute(&mut *db)
                 .await?;
+            created += 1;
             scheduled += 1;
             if i64::from(scheduled) >= slots {
                 break;
@@ -441,7 +477,12 @@ pub(super) async fn step(
         .bind(movement.target_storage)
         .fetch_one(&mut **db)
         .await?;
-    if available != 2 {
+    let pending_copy = matches!(movement.phase.as_str(), "copying" | "verified");
+    if available != 2 || pending_copy && movement.retire_after > 0 {
+        // An explicit task resume still needs a bucket slot before copying or switching.
+        if pending_copy && movement.retire_after == 0 {
+            phase(db, task.id, &movement.phase, now + 5).await?;
+        }
         sqlx::query(q::PARK)
             .bind(task.id)
             .execute(&mut **db)
@@ -490,6 +531,13 @@ pub(super) async fn step(
         .fetch_optional(&mut **db)
         .await?
         .ok_or(Error::OperationAborted)?;
+    if state == "paused" {
+        sqlx::query(q::PARK)
+            .bind(task.id)
+            .execute(&mut **db)
+            .await?;
+        return Ok(idle);
+    }
     let home = replication_queries::profile(movement.bucket_id)
         .fetch_one(&mut **db)
         .await?
@@ -509,26 +557,30 @@ pub(super) async fn step(
         false
     };
     let wanted = if valid {
-        let (_, refs, clock) =
-            q::references(db, movement.bucket_id, unit, movement.physical_id, 1, true).await?;
+        let refs = q::references(db, unit, &[movement.physical_id]).await?;
         let rows: Vec<_> = refs.iter().collect();
+        let clock = sqlx::query_as(q::COVERAGE).fetch_one(&mut **db).await?;
         let reason = candidate(
             unit,
             movement.physical_id,
             &rows,
             clock,
             stale,
-            refs.len() > 1024
-                || !rows
-                    .iter()
-                    .any(|r| r.owner == movement.bucket_id && r.visible),
+            movement.bucket_id,
         )
         .reason;
         if state == "active"
             && movement.target_storage != home
-            && matches!(reason.as_str(), "observation_gap" | "source_busy")
+            && (matches!(reason.as_str(), "observation_gap" | "source_busy")
+                || reason == "shared_policy"
+                    && rows.iter().all(|r| {
+                        matches!(r.state.as_deref(), Some("active" | "paused"))
+                            && r.policy
+                                .as_ref()
+                                .is_some_and(|p| p.cold_storage == movement.target_storage)
+                    }))
         {
-            // A coverage gap after restart cannot authorize a switch or invalidate verified bytes.
+            // Keep verified bytes while observations, physical access or a sharing bucket are paused.
             phase(db, task.id, &movement.phase, now + 5).await?;
             sqlx::query(q::PARK)
                 .bind(task.id)

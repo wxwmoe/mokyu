@@ -293,7 +293,7 @@ S3 源使用 `{type:"s3",external_id,prefix?}`，引用同项目内有读取授�
 
 桶设置权限允许访问 `/api/v1/buckets/{bucket}/tiering`。热层使用桶当前的内部后端，`policy.cold_storage` 指定另一个已启用的后端。两端均可使用 S3 或 Mokyu 存储群集；绑定同一群集的两个后端属于同一故障域。冷端须与热端及有关联的冗余副本位置独立。
 
-`POST /api/v1/buckets/{bucket}/tiering/state` 接受当前 `revision` 和 `action`：`pause` 暂停新迁移，已发布的位置继续可读；`resume` 恢复自动判断；`drain` 将该桶使用的冷单位搬回热端；`disable` 在冷位置及在途依赖解除后关闭策略。修改冷后端同样需要先排空该桶。读取直接访问当前位置，不等待后台升热。
+`POST /api/v1/buckets/{bucket}/tiering/state` 接受当前 `revision` 和 `action`。`pause` 暂停新迁移和位置切换，保留复制进度和校验回执。`resume` 恢复自动判断，仍满足策略的在途迁移从原进度继续。`drain` 将该桶使用的冷单位搬回热端。`disable` 在冷位置及在途依赖解除后关闭策略。修改冷后端同样需要先排空该桶。读取直接访问当前位置，不等待后台升热。
 
 `GET /api/v1/buckets/{bucket}/tiering/usage?unit=raw` 按物理 ID 返回用量，可用 `after`、`limit`（1–256）继续翻页；`unit` 可选 `chunk`、`pack`、`raw`。同一桶内共享的物理单位只列一次，整包的成员不另计。`hot_bytes`、`cold_bytes` 包含确认写入的额外副本，`duplicate_bytes` 和 `retiring_bytes` 是其中的临时双份和待回收部分，不能再次相加。`unconfirmed` 表示未确认的写入仍可能占用更多空间。跨页统计反映查询期间陆续观测到的位置；物理用量不改变对象逻辑配额。具有 `bucket.settings` 权限的用户可在桶详情的「智能分层」中统计用量并查看迁移阶段。
 

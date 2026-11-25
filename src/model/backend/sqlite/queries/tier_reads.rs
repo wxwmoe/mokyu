@@ -34,15 +34,8 @@ pub(in super::super) async fn pinned(db: &mut q::Tx<'_>, unit: Unit, id: Uuid) -
         .await?)
 }
 
-pub(in super::super) async fn references(
-    db: &mut q::Tx<'_>,
-    bucket: Uuid,
-    unit: Unit,
-    after: Uuid,
-    limit: u16,
-    exact: bool,
-) -> Result<(Vec<Uuid>, Vec<Reference>, (i64, i64, i64))> {
-    let (table, column) = q::physical(unit);
+fn reference_source(unit: Unit) -> Result<(String, &'static str, &'static str)> {
+    let (table, _) = q::physical(unit);
     let (refs, size, extra) = match unit {
         Unit::Chunk => (
             "JOIN chunks c ON c.current_encoding_id=u.encoding_id AND c.pack_id IS NULL JOIN extents e ON e.chunk_id=c.id",
@@ -66,21 +59,39 @@ pub(in super::super) async fn references(
         }
     };
     let from = format!(" FROM {table} u {refs} JOIN streams s ON s.id=e.stream_id");
+    Ok((from, size, extra))
+}
+
+pub(in super::super) async fn unit_ids(
+    db: &mut q::Tx<'_>,
+    bucket: Uuid,
+    unit: Unit,
+    after: Uuid,
+    limit: u16,
+) -> Result<Vec<Uuid>> {
+    let (_, column) = q::physical(unit);
+    let (from, _, _) = reference_source(unit)?;
     let mut page = QueryBuilder::<q::Db>::new(format!(
         "SELECT DISTINCT u.{column}{from} JOIN objects o ON o.stream_id=s.id WHERE o.bucket_id="
     ));
     page.push_bind(bucket)
-        .push(format!(" AND u.{column}{}", if exact { "=" } else { ">" }))
+        .push(format!(" AND u.{column}>"))
         .push_bind(after)
         .push(format!(" ORDER BY u.{column} LIMIT "))
         .push_bind(i64::from(limit));
-    let ids = page
+    Ok(page
         .build_query_scalar::<Uuid>()
         .fetch_all(&mut **db)
-        .await?;
-    if ids.is_empty() {
-        return Ok((ids, Vec::new(), (0, 0, 0)));
-    }
+        .await?)
+}
+
+pub(in super::super) async fn references(
+    db: &mut q::Tx<'_>,
+    unit: Unit,
+    ids: &[Uuid],
+) -> Result<Vec<Reference>> {
+    let (_, column) = q::physical(unit);
+    let (from, size, extra) = reference_source(unit)?;
     let heat = if unit == Unit::Pack {
         format!(
             "NULLIF({}(COALESCE(d.last_read,0),COALESCE((SELECT MAX(v.last_read) FROM pack_members m JOIN chunks c ON c.id=m.chunk_id JOIN physical_demand v ON v.unit=3 AND v.physical_id={} WHERE m.pack_id=u.id),0)),0)",
@@ -103,18 +114,16 @@ pub(in super::super) async fn references(
             {from} LEFT JOIN objects o ON o.stream_id=s.id LEFT JOIN bucket_tiering t ON t.bucket_id=s.bucket_id
             LEFT JOIN physical_demand d ON d.unit={} AND d.physical_id=u.{column} WHERE u.{column} IN (",q::BIG_INT,q::CREATED,q::OBSERVED,unit as i16));
     let mut list = query.separated(",");
-    for id in &ids {
+    for id in ids {
         list.push_bind(*id);
     }
-    query.push(") LIMIT 1025");
-    let rows = query
+    query
+        .push(") LIMIT ")
+        .push_bind((crate::model::tiering::MAX_REFERENCES + 1) as i64);
+    Ok(query
         .build_query_as::<Reference>()
         .fetch_all(&mut **db)
-        .await?;
-    let clock = sqlx::query_as::<_, (i64, i64, i64)>(q::COVERAGE)
-        .fetch_one(&mut **db)
-        .await?;
-    Ok((ids, rows, clock))
+        .await?)
 }
 
 pub(in super::super) async fn usage_rows(

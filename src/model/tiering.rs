@@ -311,13 +311,15 @@ pub(crate) struct Reference {
     pub policy: Option<sqlx::types::Json<Policy>>,
 }
 
+pub(crate) const MAX_REFERENCES: usize = 1024;
+
 pub(crate) fn candidate(
     unit: Unit,
     id: Uuid,
     rows: &[&Reference],
     clock: (i64, i64, i64),
     stale: i64,
-    limited: bool,
+    bucket: Uuid,
 ) -> Candidate {
     let (now, since, flushed) = clock;
     let mut reason = "eligible";
@@ -346,7 +348,7 @@ pub(crate) fn candidate(
         duration = duration.max(i64::from(policy.cool_after_seconds));
         dwell = dwell.max(i64::from(policy.residency_seconds));
     }
-    if limited || rows.is_empty() {
+    if rows.len() > MAX_REFERENCES || !rows.iter().any(|r| r.owner == bucket && r.visible) {
         reason = "references_unconfirmed";
     } else if busy {
         reason = "source_busy";
@@ -450,36 +452,48 @@ mod tests {
         let cold = Uuid::from_u128(5);
         let first = shared(cold);
         let mut second = shared(cold);
-        let reason = |a: &Reference, b: &Reference, clock, limited| {
-            candidate(Unit::Pack, a.physical, &[a, b], clock, 5, limited).reason
+        let reason = |a: &Reference, b: &Reference, clock| {
+            candidate(Unit::Pack, a.physical, &[a, b], clock, 5, a.owner).reason
         };
-        assert_eq!(reason(&first, &second, (60, 10, 59), false), "eligible");
+        assert_eq!(reason(&first, &second, (60, 10, 59)), "eligible");
         for clock in [(60, 52, 59), (60, 10, 40), (60, 10, 61)] {
-            assert_eq!(reason(&first, &second, clock, false), "observation_gap");
+            assert_eq!(reason(&first, &second, clock), "observation_gap");
         }
         second.observed = 0;
-        assert_eq!(
-            reason(&first, &second, (60, 10, 59), false),
-            "observation_gap"
-        );
+        assert_eq!(reason(&first, &second, (60, 10, 59)), "observation_gap");
         second.observed = 10;
         second.last_read = Some(55);
-        assert_eq!(reason(&first, &second, (60, 10, 59), false), "recent_read");
+        assert_eq!(reason(&first, &second, (60, 10, 59)), "recent_read");
         second.policy.as_mut().unwrap().0.cold_storage = Uuid::from_u128(6);
-        assert_eq!(
-            reason(&second, &first, (60, 10, 59), false),
-            "shared_policy"
-        );
+        assert_eq!(reason(&second, &first, (60, 10, 59)), "shared_policy");
         second.policy = None;
-        assert_eq!(
-            reason(&first, &second, (60, 10, 59), false),
-            "shared_policy"
-        );
+        assert_eq!(reason(&first, &second, (60, 10, 59)), "shared_policy");
         second.visible = false;
-        assert_eq!(reason(&first, &second, (60, 10, 59), false), "source_busy");
+        assert_eq!(reason(&first, &second, (60, 10, 59)), "source_busy");
         assert_eq!(
-            reason(&first, &second, (60, 10, 59), true),
+            candidate(
+                Unit::Pack,
+                first.physical,
+                &[&first, &second],
+                (60, 10, 59),
+                5,
+                Uuid::nil()
+            )
+            .reason,
             "references_unconfirmed"
         );
+    }
+
+    #[test]
+    fn only_the_overflowing_unit_exceeds_the_reference_limit() {
+        let row = shared(Uuid::from_u128(5));
+        let mut refs = vec![&row; MAX_REFERENCES];
+        let decide = |rows: &[&Reference]| {
+            candidate(Unit::Raw, row.physical, rows, (60, 10, 59), 5, row.owner).reason
+        };
+        assert_eq!(decide(&refs), "eligible");
+        refs.push(&row);
+        assert_eq!(decide(&refs), "references_unconfirmed");
+        assert_eq!(decide(&[&row]), "eligible");
     }
 }
