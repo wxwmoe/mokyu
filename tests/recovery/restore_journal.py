@@ -31,6 +31,12 @@ def probe(secret=None):
     return cli("storage", "recovery", "probe", str(connection), "--key-stdin", body=secret + "\n")
 
 
+def reject_document(args, label):
+    result = subprocess.run(command + args, input="{}", capture_output=True, text=True)
+    assert result.returncode and f"invalid or missing {label}" in result.stderr, result.stderr
+
+
+reject_document(["storage", "recovery", "probe", "-"], "storage connection")
 first = probe()
 if source_key:
     assert first["state"] == "locked", first["state"]
@@ -39,6 +45,7 @@ if source_key:
     first = probe(source_key)
 assert first["state"] == "preview", first
 preview = first["recovery"]
+reject_document(["storage", "recovery", "start", preview["id"], "-"], "recovery selection")
 buckets = {b["name"]: b for b in preview["progress"]["buckets"]}
 assert all((name in buckets) == (rows is not None) for name, rows in expected.items())
 selected = {buckets[name]["id"]: name for name, rows in expected.items() if rows is not None}

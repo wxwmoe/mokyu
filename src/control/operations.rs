@@ -53,6 +53,18 @@ pub async fn password_hash(password: String) -> Result<String> {
     })
     .await?
 }
+fn invalid_document(name: &str) -> anyhow::Error {
+    anyhow::Error::from(s3s::s3_error!(InvalidArgument)).context(crate::model::InputDetail(
+        format!("invalid or missing {name}"),
+    ))
+}
+
+fn parse_document<T: serde::de::DeserializeOwned>(input: Option<Value>, name: &str) -> Result<T> {
+    input
+        .and_then(|value| serde_json::from_value(value).ok())
+        .ok_or_else(|| invalid_document(name))
+}
+
 pub async fn execute_as(app: &Arc<App>, principal: &Principal, command: Command) -> Result<Value> {
     if !super::audit::active()
         && let Some(action) = command.audit_action()
@@ -107,7 +119,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                         principal,
                         &scope,
                         id,
-                        serde_json::from_value(document.context("missing quota document")?)?,
+                        parse_document(document, "quota document")?,
                     )
                     .await?
                 }
@@ -539,9 +551,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                                 app,
                                 principal,
                                 recovery::Probe {
-                                    storage: serde_json::from_value(
-                                        document.context("missing storage connection")?,
-                                    )?,
+                                    storage: parse_document(document, "storage connection")?,
                                     deployment_key,
                                     namespace,
                                     backup_group,
@@ -557,9 +567,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                                 app,
                                 principal,
                                 id,
-                                serde_json::from_value(
-                                    document.context("missing recovery selection")?,
-                                )?,
+                                parse_document(document, "recovery selection")?,
                             )
                             .await?,
                         )?,
@@ -598,15 +606,13 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                                 app,
                                 principal,
                                 &name,
-                                serde_json::from_value(
-                                    document.context("missing journal policy")?,
-                                )?,
+                                parse_document(document, "journal policy")?,
                             )
                             .await?
                         }
                         Journals::Snapshots { action } => {
                             let mode = action
-                                .map(|s| serde_json::from_value(serde_json::Value::String(s)))
+                                .map(|s| parse_document(Some(Value::String(s)), "snapshot action"))
                                 .transpose()?;
                             return Ok(serde_json::to_value(
                                 super::journal::snapshots(app, principal, &name, mode).await?,
@@ -663,9 +669,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                         })
                     }
                     StorageProfiles::Preview { name, document, .. } => {
-                        let profile = serde_json::from_value(
-                            document.context("missing storage profile document")?,
-                        )?;
+                        let profile = parse_document(document, "storage profile document")?;
                         Ok(serde_json::to_value(
                             super::storage_policy::preview(app, &name, profile).await?,
                         )?)
@@ -682,9 +686,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                     }
                     StorageProfiles::Set { name, document, .. } => {
                         let profile: crate::storage::profile::StorageProfile =
-                            serde_json::from_value(
-                                document.context("missing storage profile document")?,
-                            )?;
+                            parse_document(document, "storage profile document")?;
                         Ok(serde_json::to_value(
                             super::storage::update_profile(&app, name, profile).await?,
                         )?)
@@ -892,7 +894,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                 principal,
                 &section,
                 revision,
-                document.context("missing runtime settings document")?,
+                document.ok_or_else(|| invalid_document("runtime settings document"))?,
             )
             .await
         }
@@ -1139,16 +1141,14 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
         }
         Command::Styles(crate::cli::Styles::Import(args)) => {
             let bucket = app.bucket(&args.bucket, true).await?.id;
-            let input =
-                serde_json::from_value(args.document.context("missing image import batch")?)?;
+            let input = parse_document(args.document, "image import batch")?;
             Ok(serde_json::to_value(
                 super::image_styles::import_styles(app, principal, bucket, input).await?,
             )?)
         }
         Command::Styles(crate::cli::Styles::Export(args)) => {
             let bucket = app.bucket(&args.bucket, true).await?.id;
-            let input =
-                serde_json::from_value(args.document.context("missing image export selection")?)?;
+            let input = parse_document(args.document, "image export selection")?;
             Ok(serde_json::to_value(
                 super::image_styles::export_styles(app, principal, bucket, &input).await?,
             )?)
@@ -1294,9 +1294,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                 )?),
                 Mirroring::Set { document, .. } => {
                     app.authorization.admin(principal).await?.finish().await?;
-                    let input = serde_json::from_value(
-                        document.context("missing mirroring configuration")?,
-                    )?;
+                    let input = parse_document(document, "mirroring configuration")?;
                     Ok(serde_json::to_value(
                         super::mirroring::configure(app, principal, true, bucket, input).await?,
                     )?)
@@ -1304,7 +1302,11 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                 Mirroring::Preview { key, document, .. } => {
                     let config = match document {
                         Some(value) => {
-                            serde_json::from_value::<crate::model::mirroring::Update>(value)?.config
+                            parse_document::<crate::model::mirroring::Update>(
+                                Some(value),
+                                "mirroring configuration",
+                            )?
+                            .config
                         }
                         None => super::mirroring::view(app, principal, bucket).await?.config,
                     };
@@ -1380,9 +1382,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                     app.tiering.tiering(principal, bucket).await?,
                 )?),
                 Tiering::Preview { ref document, .. } | Tiering::Set { ref document, .. } => {
-                    let input: Update = serde_json::from_value(
-                        document.clone().context("missing tiering policy")?,
-                    )?;
+                    let input: Update = parse_document(document.clone(), "tiering policy")?;
                     Ok(serde_json::to_value(
                         super::tiering::change(
                             app,
@@ -1457,7 +1457,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
         }
         Command::Bucket(Buckets::Cors { name, document, .. }) => {
             let b = app.bucket(&name, true).await?;
-            let rules = document.context("missing CORS document")?;
+            let rules = document.ok_or_else(|| invalid_document("CORS document"))?;
             app.set_cors(principal, b.id, rules).await
         }
         Command::Credential(command) => {
@@ -1558,7 +1558,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                         app,
                         principal,
                         &access_key,
-                        serde_json::from_value(document.context("missing key settings")?)?,
+                        parse_document(document, "key settings")?,
                     )
                     .await?,
                 )?),
@@ -1571,7 +1571,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                         app,
                         principal,
                         &access_key,
-                        serde_json::from_value(document.context("missing grants")?)?,
+                        parse_document(document, "grants")?,
                     )
                     .await?,
                 )?),
@@ -1606,7 +1606,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                             app,
                             principal,
                             user,
-                            serde_json::from_value(document.context("missing token settings")?)?,
+                            parse_document(document, "token settings")?,
                         )
                         .await?,
                     )?)
@@ -1623,7 +1623,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                             principal,
                             user,
                             id,
-                            serde_json::from_value(document.context("missing token settings")?)?,
+                            parse_document(document, "token settings")?,
                         )
                         .await?,
                     )?)
@@ -1758,9 +1758,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                         &local,
                         project,
                         user.id,
-                        Some(serde_json::from_value(
-                            document.context("missing membership document")?,
-                        )?),
+                        Some(parse_document(document, "membership document")?),
                     )
                     .await?;
                     Ok(json!({"updated":username,"project_id":project}))
