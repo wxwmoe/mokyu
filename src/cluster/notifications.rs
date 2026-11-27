@@ -271,6 +271,7 @@ pub(crate) async fn run(app: Arc<App>) -> Result<()> {
                 let mut listener = app.cluster()?.notification_changes().await?;
                 app.storage.refresh_storages().await?;
                 app.notifications.reset(true);
+                app.statistics.wake.notify_one();
                 app.wake_tasks.notify_waiters();
                 app.wake_maintenance.notify_one();
                 loop {
@@ -278,9 +279,11 @@ pub(crate) async fn run(app: Arc<App>) -> Result<()> {
                         Signal::Reconnected => {
                             app.storage.refresh_storages().await?;
                             app.notifications.reset(true);
+                            app.statistics.wake.notify_one();
                             app.wake_tasks.notify_waiters();
                             app.wake_maintenance.notify_one();
                         }
+                        Signal::UsageScope => app.statistics.wake.notify_one(),
                         Signal::Changes => {
                             #[cfg(feature = "fault-injection")]
                             crate::faults::point("notification-wake").await;

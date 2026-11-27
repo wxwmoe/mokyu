@@ -85,6 +85,26 @@ impl crate::model::metrics::MetricsStore for Backend {
     ) -> Result<Value> {
         transactions::collect_inventory(self, metrics, maintenance).await
     }
+    async fn collect_new_scopes(&self, metrics: &crate::config::MetricsSettings) -> Result<()> {
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(crate::config::seconds(&metrics.query_timeout)?);
+        let mut read =
+            super::super::connection::DeadlineConnection::acquire(&self.read, deadline).await?;
+        let at = chrono::Utc::now();
+        let rows = sqlx::query_as(usage_sql(true))
+            .fetch_all(&mut *read)
+            .await?;
+        read.release().await?;
+        if !rows.is_empty() {
+            let mut tx = self.write.begin_with(super::BEGIN_WRITE).await?;
+            save_usage(&mut tx, at, rows).await?;
+            append_usage_history(crate::config::seconds(&metrics.storage_interval)? as f64)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
     async fn storage_inventory(&self, storage: Uuid) -> Result<Value> {
         transactions::collect_storage(&self.read, storage).await
     }
@@ -210,9 +230,20 @@ pub(in super::super) async fn save_usage(
 }
 
 // Merge intervals before allocating each covered segment across projects and their buckets.
-pub(in super::super) const USAGE_SUMMARY: &str = r#"WITH chunk_ranges AS (
+const ALL_SCOPES: &str = r#"WITH selected_scopes AS (SELECT id FROM usage_summary), selected_extents AS (SELECT * FROM extents), selected_raw AS (SELECT * FROM raw_ranges), "#;
+
+const NEW_SCOPES: &str = r#"WITH selected_scopes AS (SELECT id FROM usage_summary WHERE as_of IS NULL AND id<>'global'),
+scope_ids AS (SELECT m.bucket_id FROM usage_buckets m JOIN selected_scopes s ON s.id=m.scope_id),
+scope_streams AS (SELECT DISTINCT o.stream_id FROM scope_ids s JOIN objects o ON o.bucket_id=s.bucket_id),
+scope_chunks AS (SELECT DISTINCT e.chunk_id FROM scope_streams s JOIN extents e ON e.stream_id=s.stream_id WHERE e.chunk_id IS NOT NULL),
+related_chunks AS (SELECT chunk_id FROM scope_chunks UNION SELECT c.id FROM chunks c WHERE c.pack_id IN (SELECT p.pack_id FROM scope_chunks s JOIN chunks p ON p.id=s.chunk_id WHERE p.pack_id IS NOT NULL)),
+selected_extents AS (SELECT e.* FROM related_chunks c JOIN extents e ON e.chunk_id=c.chunk_id),
+scope_raw AS (SELECT DISTINCT e.source_id FROM scope_streams s JOIN raw_ranges e ON e.stream_id=s.stream_id),
+selected_raw AS (SELECT e.* FROM scope_raw s JOIN raw_ranges e ON e.source_id=s.source_id), "#;
+
+const USAGE_SUMMARY: &str = r#"chunk_ranges AS (
     SELECT DISTINCT o.bucket_id,b.project_id,e.chunk_id,e.source_offset AS lo,e.source_offset+e.length AS hi
-    FROM objects o JOIN published_buckets b ON b.id=o.bucket_id JOIN extents e ON e.stream_id=o.stream_id WHERE e.chunk_id IS NOT NULL
+    FROM objects o JOIN published_buckets b ON b.id=o.bucket_id JOIN selected_extents e ON e.stream_id=o.stream_id WHERE e.chunk_id IS NOT NULL
 ), ordered_ranges AS (
     SELECT r.*,MAX(hi) OVER(PARTITION BY bucket_id,chunk_id ORDER BY lo,hi ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS previous_hi FROM chunk_ranges r
 ), grouped_ranges AS (
@@ -242,7 +273,7 @@ pub(in super::super) const USAGE_SUMMARY: &str = r#"WITH chunk_ranges AS (
 ), attribution AS (
     SELECT a.bucket_id,a.chunk_id,a.raw_bytes,s.source_type,s.source_id,a.raw_bytes/t.raw_bytes*t.stored_size AS encoded_bytes FROM allocated a JOIN sources s USING(chunk_id) JOIN source_totals t USING(source_type,source_id)
 ), scope_buckets AS (
-    SELECT 'global' AS scope_id,id AS bucket_id FROM published_buckets UNION ALL SELECT scope_id,bucket_id FROM usage_buckets
+    SELECT s.id AS scope_id,b.id AS bucket_id FROM selected_scopes s JOIN published_buckets b ON s.id='global' UNION ALL SELECT s.id,m.bucket_id FROM selected_scopes s JOIN usage_buckets m ON m.scope_id=s.id
 ), scope_segments AS (
     SELECT DISTINCT b.scope_id,c.chunk_id,c.lo,c.hi FROM scope_buckets b JOIN coverage c ON c.bucket_id=b.bucket_id
 ), scope_unique AS (
@@ -253,13 +284,13 @@ pub(in super::super) const USAGE_SUMMARY: &str = r#"WITH chunk_ranges AS (
     SELECT b.scope_id,SUM(a.raw_bytes) AS raw_bytes,COALESCE(SUM(a.encoded_bytes),0) AS encoded_bytes,MIN(a.encoded_bytes IS NOT NULL) AS complete
     FROM scope_buckets b JOIN attribution a ON a.bucket_id=b.bucket_id GROUP BY b.scope_id
 ), logical_totals AS (
-    SELECT 'global' AS id,COUNT(b.id) AS buckets,COALESCE(SUM(q.used_bytes),0) AS bytes,COALESCE(SUM(q.object_count),0) AS objects FROM published_buckets b LEFT JOIN quota_scopes q ON q.scope='bucket' AND q.scope_id=b.id
-    UNION ALL SELECT m.scope_id,COUNT(b.id),COALESCE(SUM(q.used_bytes),0),COALESCE(SUM(q.object_count),0) FROM usage_buckets m JOIN published_buckets b ON b.id=m.bucket_id LEFT JOIN quota_scopes q ON q.scope='bucket' AND q.scope_id=b.id GROUP BY m.scope_id
+    SELECT m.scope_id AS id,COUNT(b.id) AS buckets,COALESCE(SUM(q.used_bytes),0) AS bytes,COALESCE(SUM(q.object_count),0) AS objects
+    FROM scope_buckets m JOIN published_buckets b ON b.id=m.bucket_id LEFT JOIN quota_scopes q ON q.scope='bucket' AND q.scope_id=b.id GROUP BY m.scope_id
 ), scope_logical AS (
-    SELECT s.id,COALESCE(l.buckets,0) AS buckets,COALESCE(l.bytes,0) AS bytes,COALESCE(l.objects,0) AS objects FROM usage_summary s LEFT JOIN logical_totals l ON l.id=s.id
+    SELECT s.id,COALESCE(l.buckets,0) AS buckets,COALESCE(l.bytes,0) AS bytes,COALESCE(l.objects,0) AS objects FROM selected_scopes s LEFT JOIN logical_totals l ON l.id=s.id
 ), raw_references AS (
     SELECT DISTINCT o.bucket_id,b.project_id,r.id AS source_id,r.size
-    FROM objects o JOIN published_buckets b ON b.id=o.bucket_id JOIN raw_ranges e ON e.stream_id=o.stream_id JOIN raw_sources r ON r.id=e.source_id
+    FROM objects o JOIN published_buckets b ON b.id=o.bucket_id JOIN selected_raw e ON e.stream_id=o.stream_id JOIN raw_sources r ON r.id=e.source_id
 ), raw_project_counts AS (
     SELECT source_id,COUNT(DISTINCT project_id) AS n FROM raw_references GROUP BY source_id
 ), raw_allocated AS (
@@ -312,9 +343,17 @@ SELECT l.id,JSON_OBJECT(
 ) AS data FROM scope_logical l LEFT JOIN scope_unique u ON u.scope_id=l.id LEFT JOIN scope_allocated a ON a.scope_id=l.id LEFT JOIN raw_scopes r ON r.id=l.id
 "#;
 
+fn usage_sql(pending: bool) -> &'static str {
+    static ALL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| [ALL_SCOPES, USAGE_SUMMARY].concat());
+    static NEW: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| [NEW_SCOPES, USAGE_SUMMARY].concat());
+    if pending { &NEW } else { &ALL }
+}
+
 pub(in super::super) fn collect_usage() -> Rows<'static, (String, sqlx::types::Json<StorageUsage>)>
 {
-    sqlx::query_as(USAGE_SUMMARY)
+    sqlx::query_as(usage_sql(false))
 }
 
 impl<'r> sqlx::FromRow<'r, SqliteRow> for WorkSummary {

@@ -179,6 +179,33 @@ async fn mysql_usage_contract() -> Result<()> {
         sqlx::query("UPDATE quota_scopes SET used_bytes=used_bytes+?,object_count=object_count+1 WHERE scope='bucket' AND scope_id=?").bind(length*unit).bind(bucket).execute(db).await?;
     }
     collect(&backend, &config).await?;
+    let baseline = sqlx::query_as::<_, (String, sqlx::types::Json<serde_json::Value>)>(
+        "SELECT id,data FROM usage_summary ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    let global_time: String =
+        sqlx::query_scalar("SELECT CAST(as_of AS CHAR) FROM usage_summary WHERE id='global'")
+            .fetch_one(db)
+            .await?;
+    sqlx::query("UPDATE usage_summary SET as_of=NULL,data=NULL WHERE id<>'global'")
+        .execute(db)
+        .await?;
+    crate::model::metrics::MetricsStore::collect_new_scopes(&backend, &config.metrics).await?;
+    let restored = sqlx::query_as::<_, (String, sqlx::types::Json<serde_json::Value>)>(
+        "SELECT id,data FROM usage_summary ORDER BY id",
+    )
+    .fetch_all(db)
+    .await?;
+    assert_eq!(restored, baseline);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT CAST(as_of AS CHAR) FROM usage_summary WHERE id='global'"
+        )
+        .fetch_one(db)
+        .await?,
+        global_time
+    );
     let mut values = HashMap::new();
     for (name, bucket) in &buckets {
         let row = transactions::read_usage(

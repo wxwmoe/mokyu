@@ -162,6 +162,7 @@ pub(crate) trait MetricsStore: Send + Sync {
         metrics: &MetricsSettings,
         maintenance: &Maintenance,
     ) -> Result<Value>;
+    async fn collect_new_scopes(&self, metrics: &MetricsSettings) -> Result<()>;
     async fn storage_inventory(&self, storage: Uuid) -> Result<Value>;
     async fn usage(
         &self,

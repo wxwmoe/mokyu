@@ -203,7 +203,7 @@ async fn collect_usage(
     queries::usage_scope_expire(config::seconds(&metrics.storage_retention)? as f64)
         .execute(&mut **tx)
         .await?;
-    queries::collect_usage().execute(&mut **tx).await?;
+    queries::collect_usage(false).execute(&mut **tx).await?;
     queries::usage_history_append(config::seconds(&metrics.storage_interval)? as f64)
         .execute(&mut **tx)
         .await?;

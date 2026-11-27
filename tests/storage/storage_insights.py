@@ -16,7 +16,11 @@ url = os.environ['MOKYU_TEST_WEB']
 connection = Path(os.environ['MOKYU_TEST_DATABASE_FILE']).read_text().strip()
 unit = 131072
 queries = (Path(__file__).resolve().parents[2] / 'src/model/backend/postgres/queries/metrics.rs').read_text()
-usage_sql = queries.split('const USAGE_SUMMARY: &str = r#"', 1)[1].split('"#;', 1)[0]
+def sql_part(name):
+    return queries.split(f'const {name}: &str = r#"', 1)[1].split('"#;', 1)[0]
+
+usage_sql = sql_part('ALL_SCOPES') + sql_part('USAGE_SUMMARY')
+new_scopes = sql_part('NEW_SCOPES') + sql_part('USAGE_SUMMARY')
 
 # Temporary tables shadow the application relations on this connection only.
 with psycopg.connect(connection) as db:
@@ -48,6 +52,11 @@ with psycopg.connect(connection) as db:
     db.execute("INSERT INTO packs VALUES(1,'ready',%s),(2,'ready',%s)", (8 * unit, 8 * unit))
     db.execute(usage_sql, prepare=False)
     values = dict(db.execute('SELECT id,data FROM usage_summary').fetchall())
+    global_time = db.execute("SELECT as_of FROM usage_summary WHERE id='global'").fetchone()
+    db.execute("UPDATE usage_summary SET as_of=NULL,data=NULL WHERE id<>'global'")
+    db.execute(new_scopes, prepare=False)
+    assert db.execute("SELECT as_of FROM usage_summary WHERE id='global'").fetchone() == global_time
+    assert dict(db.execute('SELECT id,data FROM usage_summary').fetchall()) == values
     number = lambda name, key: Decimal(values[name][key]) / unit
     assert number('alpha', 'unique_bytes') == 20 and number('alpha', 'local_savings') == 16
     assert number('alpha', 'encoded_bytes') == Decimal('3.625')

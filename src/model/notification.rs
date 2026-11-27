@@ -8,6 +8,7 @@ pub(crate) const LIMIT: usize = 128;
 pub(crate) enum Signal {
     Changes,
     Reconnected,
+    UsageScope,
     State,
     Work(Option<Uuid>),
     OwnerReady(Uuid),
@@ -19,6 +20,7 @@ pub(crate) enum Signal {
 impl Signal {
     pub(crate) fn parse(payload: &str) -> Option<Self> {
         match payload {
+            "usage-scope" => return Some(Self::UsageScope),
             "node-state" => return Some(Self::State),
             "work" => return Some(Self::Work(None)),
             "control" => return Some(Self::Control),

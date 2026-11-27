@@ -429,13 +429,17 @@ pub async fn run(app: Arc<App>) -> Result<()> {
         Duration::from_secs(config::seconds(&app.config.metrics.refresh_interval)?);
     let interval = inventory_interval.min(Duration::from_secs(300));
     let mut next_inventory = Instant::now();
+    let mut new_scopes = false;
     loop {
         let leader = if app.role == "single" {
             None
         } else if let Some(leader) = app.cluster()?.leader(LEADER_KEY).await? {
             Some(leader)
         } else {
-            tokio::time::sleep(interval).await;
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => (),
+                _ = app.statistics.wake.notified() => new_scopes = true,
+            }
             continue;
         };
         match tokio::time::timeout(Duration::from_secs(10), app.managed_keys.sample_nonces()).await
@@ -478,6 +482,7 @@ pub async fn run(app: Arc<App>) -> Result<()> {
                 saved["collecting"] = json!(false);
                 match result {
                     Ok(Ok((snapshot, storages))) => {
+                        new_scopes = false;
                         saved["snapshot"] = snapshot;
                         if let Some(storages) = storages {
                             saved["storages"] = storages;
@@ -500,10 +505,19 @@ pub async fn run(app: Arc<App>) -> Result<()> {
                 tracing::warn!(%error, "usage task scheduling failed");
             }
         }
+        if new_scopes {
+            let timeout = Duration::from_secs(config::seconds(&app.config.metrics.query_timeout)?);
+            match tokio::time::timeout(timeout, app.metrics.collect_new_scopes(&app.config.metrics))
+                .await
+            {
+                Ok(Ok(())) => new_scopes = false,
+                error => tracing::warn!(?error, "usage scope collection will retry"),
+            }
+        }
         tokio::select! {
-            _ = tokio::time::sleep(interval) => (),
+            _ = tokio::time::sleep(interval.min(next_inventory.saturating_duration_since(Instant::now()))) => (),
             _ = app.statistics.wake.notified() => {
-                next_inventory = Instant::now();
+                new_scopes = true;
                 tokio::time::sleep(Duration::from_secs(5)).await;
             },
         }

@@ -180,7 +180,7 @@ pub(in super::super) fn usage_scope_evict(keep: i64) -> Statement<'static> {
 }
 
 pub(in super::super) fn usage_scope_create<'q>(key: &'q str, ids: &'q [Uuid]) -> Statement<'q> {
-    sqlx::query("INSERT INTO usage_summary(id,bucket_ids) VALUES($1,$2) ON CONFLICT DO NOTHING")
+    sqlx::query("WITH created AS (INSERT INTO usage_summary(id,bucket_ids) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING id) SELECT pg_notify('mokyu_tasks','usage-scope') FROM created,mokyu_meta WHERE singleton AND deployment_mode='cluster'")
         .bind(key)
         .bind(ids)
 }
@@ -200,12 +200,23 @@ pub(in super::super) fn usage_history<'q>(
 }
 
 // Range attribution joins entire inventories, where repeated inner scans cost more than hashing.
-pub(in super::super) const USAGE_SUMMARY: &str = r#"SET LOCAL jit=off;
+const ALL_SCOPES: &str = r#"SET LOCAL jit=off;
 SET LOCAL enable_nestloop=off;
-WITH ranges AS MATERIALIZED (
+WITH selected_scopes AS (SELECT id,bucket_ids FROM usage_summary), selected_extents AS (SELECT * FROM extents), selected_raw AS (SELECT * FROM raw_ranges), "#;
+
+const NEW_SCOPES: &str = r#"SET LOCAL jit=off; WITH selected_scopes AS (SELECT id,bucket_ids FROM usage_summary WHERE as_of IS NULL AND id<>'global'),
+scope_ids AS (SELECT unnest(bucket_ids) AS bucket_id FROM selected_scopes),
+scope_streams AS (SELECT DISTINCT o.stream_id FROM scope_ids s JOIN objects o ON o.bucket_id=s.bucket_id),
+scope_chunks AS (SELECT DISTINCT e.chunk_id FROM scope_streams s JOIN extents e ON e.stream_id=s.stream_id WHERE e.chunk_id IS NOT NULL),
+related_chunks AS (SELECT chunk_id FROM scope_chunks UNION SELECT c.id FROM chunks c WHERE c.pack_id IN (SELECT p.pack_id FROM scope_chunks s JOIN chunks p ON p.id=s.chunk_id WHERE p.pack_id IS NOT NULL)),
+selected_extents AS (SELECT e.* FROM related_chunks c JOIN extents e ON e.chunk_id=c.chunk_id),
+scope_raw AS (SELECT DISTINCT e.source_id FROM scope_streams s JOIN raw_ranges e ON e.stream_id=s.stream_id),
+selected_raw AS (SELECT e.* FROM scope_raw s JOIN raw_ranges e ON e.source_id=s.source_id), "#;
+
+const USAGE_SUMMARY: &str = r#"ranges AS MATERIALIZED (
     SELECT o.bucket_id,b.project_id,e.chunk_id,
            range_agg(int8range(e.source_offset::bigint,e.source_offset::bigint+e.length)) AS spans
-    FROM objects o JOIN buckets b ON b.id=o.bucket_id JOIN extents e ON e.stream_id=o.stream_id
+    FROM objects o JOIN buckets b ON b.id=o.bucket_id JOIN selected_extents e ON e.stream_id=o.stream_id
     WHERE e.chunk_id IS NOT NULL GROUP BY o.bucket_id,b.project_id,e.chunk_id
 ), boundaries AS (
     SELECT chunk_id,lower(span) AS point FROM ranges CROSS JOIN LATERAL unnest(spans) span
@@ -239,7 +250,7 @@ WITH ranges AS MATERIALIZED (
            a.raw_bytes/t.raw_bytes*t.stored_size AS encoded_bytes
     FROM allocated a JOIN sources s USING(chunk_id) JOIN source_totals t USING(source_type,source_id)
 ), scopes AS MATERIALIZED (
-    SELECT id,bucket_ids FROM usage_summary
+    SELECT id,bucket_ids FROM selected_scopes
 ), scope_ranges AS (
     SELECT s.id,r.chunk_id,range_agg(r.spans) AS spans FROM scopes s JOIN ranges r ON s.bucket_ids IS NULL OR r.bucket_id=ANY(s.bucket_ids)
     GROUP BY s.id,r.chunk_id
@@ -260,7 +271,7 @@ WITH ranges AS MATERIALIZED (
     LEFT JOIN quota_scopes q ON q.scope='bucket' AND q.scope_id=b.id GROUP BY s.id
 ), raw_references AS (
     SELECT DISTINCT o.bucket_id,b.project_id,r.id AS source_id,r.size
-    FROM objects o JOIN buckets b ON b.id=o.bucket_id JOIN raw_ranges e ON e.stream_id=o.stream_id JOIN raw_sources r ON r.id=e.source_id
+    FROM objects o JOIN buckets b ON b.id=o.bucket_id JOIN selected_raw e ON e.stream_id=o.stream_id JOIN raw_sources r ON r.id=e.source_id
 ), raw_project_counts AS (
     SELECT source_id,COUNT(DISTINCT project_id) AS n FROM raw_references GROUP BY source_id
 ), raw_allocated AS (
@@ -316,12 +327,20 @@ WITH ranges AS MATERIALIZED (
 UPDATE usage_summary i SET as_of=transaction_timestamp(),data=s.data FROM summaries s WHERE s.id=i.id;
 "#;
 
+fn usage_sql(pending: bool) -> &'static str {
+    static ALL: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| [ALL_SCOPES, USAGE_SUMMARY].concat());
+    static NEW: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| [NEW_SCOPES, USAGE_SUMMARY].concat());
+    if pending { &NEW } else { &ALL }
+}
+
 pub(in super::super) fn usage_scope_expire(retention: f64) -> Statement<'static> {
     sqlx::query("DELETE FROM usage_summary WHERE id<>'global' AND requested_at<now()-$1*interval '1 second'").bind(retention)
 }
 
-pub(in super::super) fn collect_usage() -> sqlx::RawSql {
-    sqlx::raw_sql(USAGE_SUMMARY)
+pub(in super::super) fn collect_usage(pending: bool) -> sqlx::RawSql {
+    sqlx::raw_sql(usage_sql(pending))
 }
 
 pub(in super::super) fn usage_history_append(interval: f64) -> Statement<'static> {
@@ -462,6 +481,20 @@ impl MetricsStore for Backend {
         maintenance: &crate::config::Maintenance,
     ) -> Result<Value> {
         transactions::collect_inventory(&self.pool, metrics, maintenance).await
+    }
+    async fn collect_new_scopes(&self, metrics: &crate::config::MetricsSettings) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        inventory_isolation().execute(&mut *tx).await?;
+        inventory_limits().execute(&mut *tx).await?;
+        inventory_timeout((crate::config::seconds(&metrics.query_timeout)? * 1000).to_string())
+            .execute(&mut *tx)
+            .await?;
+        collect_usage(true).execute(&mut *tx).await?;
+        usage_history_append(crate::config::seconds(&metrics.storage_interval)? as f64)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
     async fn storage_inventory(&self, storage: Uuid) -> Result<Value> {
         transactions::collect_storage(&self.pool, storage).await
