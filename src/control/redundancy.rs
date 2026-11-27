@@ -9,10 +9,19 @@ use axum::{
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ListFilter {
+    after: Option<Uuid>,
+    limit: Option<i64>,
+    /// Include the exact confirmed object count. Defaults to true.
+    include_confirmed: Option<bool>,
+}
 
 #[derive(Serialize, ToSchema)]
 #[schema(as = RedundancyPage)]
@@ -21,12 +30,12 @@ pub(super) struct Page {
     next_after: Option<Uuid>,
 }
 
-#[utoipa::path(get,path="/api/v1/buckets/{bucket}/redundancy",operation_id="redundancy_list",params(("bucket"=Uuid,Path),replication::Filter),responses((status=200,body=Page)))]
+#[utoipa::path(get,path="/api/v1/buckets/{bucket}/redundancy",operation_id="redundancy_list",params(("bucket"=Uuid,Path),ListFilter),responses((status=200,body=Page)))]
 pub(super) async fn list(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
     Path(bucket): Path<Uuid>,
-    Query(filter): Query<replication::Filter>,
+    Query(filter): Query<ListFilter>,
 ) -> Result<Json<Page>, HttpError> {
     let (links, next_after) = app
         .redundancy
@@ -35,6 +44,7 @@ pub(super) async fn list(
             bucket,
             filter.after,
             replication::limit(filter.limit)?,
+            filter.include_confirmed.unwrap_or(true),
         )
         .await?;
     Ok(Json(Page { links, next_after }))
@@ -83,7 +93,9 @@ pub(super) async fn get(
     Path((bucket, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Link>, HttpError> {
     Ok(Json(
-        app.redundancy.get(&actor.principal, bucket, id).await?,
+        app.redundancy
+            .get(&actor.principal, bucket, id, true)
+            .await?,
     ))
 }
 
@@ -99,7 +111,10 @@ pub(super) async fn command(
         input.action,
         Action::Resume | Action::Retry | Action::Reconcile
     ) {
-        let link = app.redundancy.get(&actor.principal, bucket, id).await?;
+        let link = app
+            .redundancy
+            .get(&actor.principal, bucket, id, false)
+            .await?;
         let options = link.settings.replication(link.source_bucket)?;
         replication::connections(&app, &actor.principal, id, &options).await?
     } else {

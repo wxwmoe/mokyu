@@ -56,13 +56,40 @@ pub(in super::super) fn mark(id: Uuid) -> Statement<'static> {
     sqlx::query("UPDATE transfer_runs SET redundancy_id=task_id WHERE task_id=$1").bind(id)
 }
 
-pub(in super::super) fn link(id: Uuid) -> Rows<'static, Row> {
-    sqlx::query_as("SELECT l.id,l.source_bucket,l.settings,l.revision,l.state,l.reconciled_at,r.progress,t.state AS task_state,COALESCE(NULLIF(t.error,'replica_pending'),(SELECT w.error FROM replica_targets v JOIN tasks w ON w.id=v.task_id WHERE v.link_id=l.id AND v.phase='preparing' AND w.state='failed' ORDER BY v.publication_id LIMIT 1)) AS error,b.queued_keys,b.queued_keys+(SELECT COUNT(*) FROM replica_targets v WHERE v.link_id=l.id AND v.phase IN ('admitted','preparing','prepared'))+(SELECT COUNT(*) FROM transfer_items i WHERE i.task_id=l.id AND i.state IN ('planning','planned','copying')) AS pending,(SELECT COUNT(*) FROM transfer_items i WHERE i.task_id=l.id AND i.source_version IS NOT NULL AND i.state IN ('completed','skipped') AND i.error IS NULL AND NOT EXISTS(SELECT 1 FROM transfer_changes c WHERE c.task_id=i.task_id AND c.object_key=i.source_key)) AS confirmed FROM redundancy_links l JOIN redundancy_backlogs b ON b.id=l.id JOIN transfer_runs r ON r.task_id=l.id JOIN tasks t ON t.id=l.id WHERE l.id=$1")
-        .bind(id)
+macro_rules! link_status {
+    ($filter:literal) => {
+        concat!(
+            "SELECT l.id,l.source_bucket,l.settings,l.revision,l.state,l.reconciled_at,r.progress,t.state AS task_state, ",
+            "COALESCE(NULLIF(t.error,'replica_pending'),(SELECT w.error FROM replica_targets v JOIN tasks w ON w.id=v.task_id WHERE v.link_id=l.id AND v.phase='preparing' AND w.state='failed' ORDER BY v.publication_id LIMIT 1)) AS error, ",
+            "b.queued_keys,b.queued_keys+(SELECT COUNT(*) FROM replica_targets v WHERE v.link_id=l.id AND v.phase IN ('admitted','preparing','prepared'))+(SELECT COUNT(*) FROM transfer_items i WHERE i.task_id=l.id AND i.state IN ('planning','planned','copying')) AS pending, ",
+            "CASE WHEN $1 AND l.state IN ('active','idle','catchup') THEN (SELECT COUNT(*) FROM transfer_items i WHERE i.task_id=l.id AND i.source_version IS NOT NULL AND i.state IN ('completed','skipped') AND i.error IS NULL AND NOT EXISTS(SELECT 1 FROM transfer_changes c WHERE c.task_id=i.task_id AND c.object_key=i.source_key)) END AS confirmed ",
+            "FROM redundancy_links l JOIN redundancy_backlogs b ON b.id=l.id JOIN transfer_runs r ON r.task_id=l.id JOIN tasks t ON t.id=l.id ",
+            $filter
+        )
+    };
 }
 
-pub(in super::super) fn page(bucket: Uuid, after: Option<Uuid>, limit: i64) -> Rows<'static, Row> {
-    sqlx::query_as("SELECT l.id,l.source_bucket,l.settings,l.revision,l.state,l.reconciled_at,r.progress,t.state AS task_state,COALESCE(NULLIF(t.error,'replica_pending'),(SELECT w.error FROM replica_targets v JOIN tasks w ON w.id=v.task_id WHERE v.link_id=l.id AND v.phase='preparing' AND w.state='failed' ORDER BY v.publication_id LIMIT 1)) AS error,b.queued_keys,b.queued_keys+(SELECT COUNT(*) FROM replica_targets v WHERE v.link_id=l.id AND v.phase IN ('admitted','preparing','prepared'))+(SELECT COUNT(*) FROM transfer_items i WHERE i.task_id=l.id AND i.state IN ('planning','planned','copying')) AS pending,(SELECT COUNT(*) FROM transfer_items i WHERE i.task_id=l.id AND i.source_version IS NOT NULL AND i.state IN ('completed','skipped') AND i.error IS NULL AND NOT EXISTS(SELECT 1 FROM transfer_changes c WHERE c.task_id=i.task_id AND c.object_key=i.source_key)) AS confirmed FROM redundancy_links l JOIN redundancy_backlogs b ON b.id=l.id JOIN transfer_runs r ON r.task_id=l.id JOIN tasks t ON t.id=l.id WHERE (l.source_bucket=$1 OR l.target_bucket=$2) AND ($3::uuid IS NULL OR l.id>$4) ORDER BY l.id LIMIT $5")
+pub(in super::super) fn link(
+    bucket: Uuid,
+    id: Uuid,
+    include_confirmed: bool,
+) -> Rows<'static, Row> {
+    sqlx::query_as(link_status!(
+        "WHERE l.id=$2 AND (l.source_bucket=$3 OR l.target_bucket=$3)"
+    ))
+    .bind(include_confirmed)
+    .bind(id)
+    .bind(bucket)
+}
+
+pub(in super::super) fn page(
+    bucket: Uuid,
+    after: Option<Uuid>,
+    limit: i64,
+    include_confirmed: bool,
+) -> Rows<'static, Row> {
+    sqlx::query_as(link_status!("WHERE (l.source_bucket=$2 OR l.target_bucket=$3) AND ($4::uuid IS NULL OR l.id>$5) ORDER BY l.id LIMIT $6"))
+        .bind(include_confirmed)
         .bind(bucket)
         .bind(bucket)
         .bind(after)

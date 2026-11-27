@@ -6,6 +6,7 @@ import { api, params, uuid, write, type Bucket } from '../api/client'
 import type { components } from '../api/schema'
 import { locale, t } from '../app/i18n'
 import EmptyState from './EmptyState.vue'
+import RedundancyCount from './RedundancyCount.vue'
 import ErrorNotice from '../components/ErrorNotice.vue'
 import UiCheckbox from '../components/ui/UiCheckbox.vue'
 import UiDialog from '../components/ui/UiDialog.vue'
@@ -24,7 +25,7 @@ const busy = ref(false), error = ref<unknown>(), checked = ref<Preview>(), creat
 const action = ref<{ link: Link; name: Action }>(), scanPrefix = ref('')
 const actionOpen = computed({ get: () => !!action.value, set: value => { if (!value) action.value = undefined } })
 const links = useQuery({ queryKey: ['redundancy', base, cursor], queryFn: ({ signal }) =>
-  api<components['schemas']['RedundancyPage']>(base.value + '?' + params({after:cursor.value || undefined}), {signal}), refetchInterval: 5000 })
+  api<components['schemas']['RedundancyPage']>(base.value + '?' + params({after:cursor.value || undefined,include_confirmed:'false'}), {signal}), refetchInterval: 5000 })
 const external = useInfiniteQuery({ queryKey: ['external-buckets','replication'], initialPageParam: '',
   queryFn: ({ signal, pageParam }) => api<components['schemas']['ExternalBucketPage']>('/api/v1/external-buckets?' + params({after:pageParam || undefined,limit:'100'}),{signal}),
   getNextPageParam: page => page.next || undefined })
@@ -81,7 +82,7 @@ function destination(link: Link) {
       <div class="bucket-section-head"><div><span class="eyebrow">{{ t(link.source_bucket===bucket.id?'redundancyOutgoing':'redundancyIncoming') }}</span><h3>{{ destination(link) }}</h3><code>{{ link.settings.target_prefix || '/' }}</code></div><span class="badge">{{ t('redundancyStatus_'+link.status) }}</span></div>
       <dl class="bucket-metrics">
         <div><dt>{{ t('redundancyMode') }}</dt><dd>{{ t('redundancyMode_'+(link.settings.mode || 'asynchronous')) }}</dd></div>
-        <div><dt>{{ t('redundancyConfirmed') }}</dt><dd>{{ link.confirmed ?? '—' }}</dd></div>
+        <RedundancyCount :url="base + '/' + link.id" :link="link" />
         <div><dt>{{ t('redundancyPending') }}</dt><dd>{{ link.pending }}</dd></div>
         <div><dt>{{ t('redundancyLastCheck') }}</dt><dd>{{ link.reconciled_at ? new Date(link.reconciled_at).toLocaleString(locale) : '—' }}</dd></div>
       </dl>

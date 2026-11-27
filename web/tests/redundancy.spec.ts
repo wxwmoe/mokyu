@@ -55,6 +55,26 @@ test('manage an independent replica through both bucket settings pages', async (
   expect(link.settings.mode).toBe('synchronous')
   expect(link.settings).toMatchObject({ target_bucket: fixture.target.id, target_prefix: 'copy/', max_pending_keys: 3 })
   expect(link.confirmed).toBe(2)
+  expect((await (await request.get(base + '?include_confirmed=false')).json()).links[0].confirmed).toBeNull()
+  let detailRequests = 0
+  page.on('request', req => {
+    if (new URL(req.url()).pathname === base + '/' + link.id) detailRequests++
+  })
+  const summaryPoll = () => page.waitForRequest(req => {
+    const url = new URL(req.url())
+    return url.pathname === base && url.searchParams.get('include_confirmed') === 'false'
+  })
+  await summaryPoll()
+  expect(detailRequests).toBe(0)
+  const count = panel.locator('.redundancy-count')
+  await expect(count.locator('time')).toHaveCount(0)
+  await count.getByRole('button', { name: en.redundancyCountObjects }).click()
+  await expect(count.getByText('2', { exact: true })).toBeVisible()
+  await expect(count.locator('time')).toBeVisible()
+  const sampledAt = await count.locator('time').getAttribute('datetime')
+  await summaryPoll()
+  expect(detailRequests).toBe(1)
+  await expect(count.locator('time')).toHaveAttribute('datetime', sampledAt!)
   async function command(label: string, state: string, prefix?: string) {
     await panel.getByRole('button', { name: label, exact: true }).click()
     if (prefix) await dialog.getByRole('textbox', { name: en.redundancyScanPrefix }).fill(prefix)

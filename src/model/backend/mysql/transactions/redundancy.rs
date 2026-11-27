@@ -116,17 +116,11 @@ impl Backend {
     }
 }
 
-async fn load(db: &mut Tx<'_>, bucket: Uuid, id: Uuid) -> Result<Row> {
-    let row = q::link(id)
+async fn load(db: &mut Tx<'_>, bucket: Uuid, id: Uuid, include_confirmed: bool) -> Result<Row> {
+    q::link(bucket, id, include_confirmed)
         .fetch_optional(&mut **db)
         .await?
-        .ok_or_else(|| s3s::s3_error!(NoSuchKey))?;
-    ensure!(
-        row.source_bucket == bucket
-            || (!row.settings.0.target_external && row.settings.0.target_bucket == bucket),
-        s3s::s3_error!(NoSuchKey)
-    );
-    Ok(row)
+        .ok_or_else(|| s3s::s3_error!(NoSuchKey).into())
 }
 
 async fn activate(db: &mut Tx<'_>, id: Uuid, options: &Options) -> Result<()> {
@@ -295,7 +289,7 @@ impl RedundancyStore for Backend {
                     run.redundancy_id == Some(id) && run.created_by == principal.user_id(),
                     Error::OperationAborted
                 );
-                let row = load(&mut db, bucket, id).await?;
+                let row = load(&mut db, bucket, id, false).await?;
                 ensure!(
                     row.source_bucket == bucket && row.settings.0 == *settings,
                     Error::OperationAborted
@@ -330,10 +324,16 @@ impl RedundancyStore for Backend {
         Ok(id)
     }
 
-    async fn get(&self, principal: &Principal, bucket: Uuid, id: Uuid) -> Result<Link> {
+    async fn get(
+        &self,
+        principal: &Principal,
+        bucket: Uuid,
+        id: Uuid,
+        include_confirmed: bool,
+    ) -> Result<Link> {
         let mut db = self.pool.begin().await?;
         access(&mut db, principal, bucket).await?;
-        let row = load(&mut db, bucket, id).await?;
+        let row = load(&mut db, bucket, id, include_confirmed).await?;
         db.commit().await?;
         Ok(row.view())
     }
@@ -344,11 +344,12 @@ impl RedundancyStore for Backend {
         bucket: Uuid,
         after: Option<Uuid>,
         limit: i64,
+        include_confirmed: bool,
     ) -> Result<(Vec<Link>, Option<Uuid>)> {
         ensure!((1..=100).contains(&limit), s3s::s3_error!(InvalidArgument));
         let mut db = self.pool.begin().await?;
         access(&mut db, principal, bucket).await?;
-        let mut rows = q::page(bucket, after, limit + 1)
+        let mut rows = q::page(bucket, after, limit + 1, include_confirmed)
             .fetch_all(&mut *db)
             .await?;
         let next = (rows.len() > limit as usize).then(|| rows[limit as usize - 1].id);
@@ -372,7 +373,7 @@ impl RedundancyStore for Backend {
             .fetch_optional(&mut *db)
             .await?
             .ok_or_else(|| s3s::s3_error!(NoSuchKey))?;
-        let row = load(&mut db, bucket, id).await?;
+        let row = load(&mut db, bucket, id, false).await?;
         ensure!(
             row.revision == command.revision
                 && (row.source_bucket == bucket || command.action == CommandAction::Remove),

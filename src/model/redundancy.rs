@@ -344,7 +344,7 @@ pub(crate) struct Row {
     pub error: Option<String>,
     pub pending: i64,
     pub queued_keys: i32,
-    pub confirmed: i64,
+    pub confirmed: Option<i64>,
 }
 
 impl Row {
@@ -362,8 +362,6 @@ impl Row {
             "reconciling" => Status::Reconciling,
             _ => Status::CatchingUp,
         };
-        let confirmed =
-            matches!(self.state.as_str(), "active" | "idle" | "catchup").then_some(self.confirmed);
         Link {
             id: self.id,
             task_id: self.id,
@@ -374,7 +372,7 @@ impl Row {
             progress: self.progress.0.counts,
             pending: self.pending,
             queued_keys: self.queued_keys,
-            confirmed,
+            confirmed: self.confirmed,
             reconciled_at: self.reconciled_at,
             error: self.error,
         }
@@ -402,8 +400,15 @@ pub(crate) trait RedundancyStore: Send + Sync {
         bucket: Uuid,
         after: Option<Uuid>,
         limit: i64,
+        include_confirmed: bool,
     ) -> Result<(Vec<Link>, Option<Uuid>)>;
-    async fn get(&self, principal: &Principal, bucket: Uuid, id: Uuid) -> Result<Link>;
+    async fn get(
+        &self,
+        principal: &Principal,
+        bucket: Uuid,
+        id: Uuid,
+        include_confirmed: bool,
+    ) -> Result<Link>;
     async fn command(
         &self,
         principal: &Principal,

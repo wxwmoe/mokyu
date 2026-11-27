@@ -6797,6 +6797,8 @@ export interface operations {
             query?: {
                 after?: string | null;
                 limit?: number | null;
+                /** @description Include the exact confirmed object count. Defaults to true. */
+                include_confirmed?: boolean | null;
             };
             header?: never;
             path: {
