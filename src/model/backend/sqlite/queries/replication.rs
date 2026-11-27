@@ -3,7 +3,7 @@ use crate::{
     model::{
         Id,
         raw::RawSource,
-        replication::{Item, Options, Progress, Snapshot, changes::Confirmation},
+        replication::{Checkpoint, Item, Options, Snapshot, changes::Confirmation},
         task::Execution,
     },
 };
@@ -119,7 +119,7 @@ pub(in super::super) fn create<'q>(
         .bind(Json(actor))
         .bind(storage)
         .bind(revision)
-        .bind(Json(Progress::default()))
+        .bind(Json(Checkpoint::default()))
         .bind(source)
         .bind(!options.source_external)
 }
@@ -128,7 +128,7 @@ pub(in super::super) fn save<'q>(
     id: Uuid,
     phase: &'q str,
     cursor: Option<&'q str>,
-    progress: &'q Progress,
+    progress: &'q Checkpoint,
     scanned: bool,
     sealed: bool,
     scan_end: Option<&'q str>,
@@ -371,13 +371,16 @@ pub(in super::super) fn extents<'q>(
         .bind(offset)
 }
 
+macro_rules! raw_source_select { () => { "SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=2 AND tl.physical_id=r.location_id) AS tier_material,r.id AS raw_id,r.location_id AS raw_location,r.storage_id AS raw_storage,r.size AS raw_size,r.page_size AS raw_page_size,r.digest AS raw_digest,r.state AS raw_state,r.medium AS raw_medium,r.pending_upload AS raw_pending,r.revision AS raw_revision,r.quarantine_code AS raw_quarantine FROM raw_sources r" }; }
+
+pub(in super::super) const RAW_LOCK: &str = "";
+
 pub(in super::super) fn raw<'q>(id: Id) -> Rows<'q, RawSource> {
-    sqlx::query_as("SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=2 AND tl.physical_id=r.location_id) AS tier_material,r.id AS raw_id,r.location_id AS raw_location,r.storage_id AS raw_storage,r.size AS raw_size,r.page_size AS raw_page_size,r.digest AS raw_digest,r.state AS raw_state,r.medium AS raw_medium,r.pending_upload AS raw_pending,r.revision AS raw_revision,r.quarantine_code AS raw_quarantine FROM raw_sources r WHERE r.id=$1")
-        .bind(id)
+    sqlx::query_as(concat!(raw_source_select!(), " WHERE r.id=$1")).bind(id)
 }
 
-pub(in super::super) fn protect_raw<'q>(id: Id) -> Statement<'q> {
-    sqlx::query("UPDATE raw_sources SET revision=revision+1 WHERE id=$1 AND state='ready'").bind(id)
+pub(in super::super) fn raw_inputs() -> sqlx::QueryBuilder<Sqlite> {
+    sqlx::QueryBuilder::new(concat!(raw_source_select!(), " WHERE r.id IN "))
 }
 
 pub(in super::super) fn ranges<'q>(

@@ -8,75 +8,6 @@ use sqlx::{MySql, Transaction, types::Json};
 
 type Tx<'a> = Transaction<'a, MySql>;
 
-pub(in super::super) async fn capture(
-    db: &mut Tx<'_>,
-    run: &r::Run,
-    chunks: &[(Id, Option<Id>)],
-    raw: &[Id],
-) -> Result<u64> {
-    ensure!(
-        run.options.0.external() || run.read_storage()? != run.storage()?,
-        Error::OperationAborted
-    );
-    for &id in raw {
-        let unit = q::selected(run.task_id, "raw", id)
-            .fetch_one(&mut **db)
-            .await?;
-        if unit.input.is_none() {
-            let source = r::raw(id).fetch_one(&mut **db).await?;
-            source.validate()?;
-            ensure!(
-                source.home_storage() == run.read_storage()?,
-                Error::SourceUnavailable
-            );
-            q::freeze(unit.id, &Input::Raw { source })
-                .execute(&mut **db)
-                .await?;
-        }
-    }
-    for &(id, pack) in chunks {
-        if q::member(run.task_id, id)
-            .fetch_optional(&mut **db)
-            .await?
-            .is_some()
-        {
-            continue;
-        }
-        let (source_type, source) = pack.map_or(("chunk", id), |pack| ("pack", pack));
-        let unit = q::selected(run.task_id, source_type, source)
-            .fetch_one(&mut **db)
-            .await?;
-        if unit.input.is_none() {
-            let input = if let Some(pack) = pack {
-                Input::Pack {
-                    pack: q::pack(pack).fetch_one(&mut **db).await?,
-                    members: Vec::new(),
-                }
-            } else {
-                Input::Chunk {
-                    chunk: q::chunk(id).build_query_as().fetch_one(&mut **db).await?,
-                }
-            };
-            ensure!(
-                input.home_storage()? == run.read_storage()?,
-                Error::SourceUnavailable
-            );
-            q::freeze(unit.id, &input).execute(&mut **db).await?;
-        }
-        q::capture_member(run.task_id, unit.id, id, pack)
-            .execute(&mut **db)
-            .await?;
-        ensure!(
-            q::member(run.task_id, id).fetch_optional(&mut **db).await? == Some(unit.id),
-            Error::OperationAborted
-        );
-    }
-    Ok(q::discard_unselected(run.task_id)
-        .execute(&mut **db)
-        .await?
-        .rows_affected())
-}
-
 pub(in super::super) async fn scan(
     db: &mut Tx<'_>,
     run: &r::Run,
@@ -89,27 +20,6 @@ pub(in super::super) async fn scan(
     );
     if !matches!(unit.state.as_str(), "selected" | "scanning") {
         return Ok(None);
-    }
-    if let Some(Json(Input::Pack { pack, members })) = unit.input.as_ref() {
-        if unit.state == "selected" && members.is_empty() {
-            let members = q::members(unit.id, pack.id)
-                .fetch_all(&mut **db)
-                .await?
-                .into_iter()
-                .map(|row| {
-                    let (id, mut entry) = row.entry()?;
-                    pack.resolve_entry(&mut entry)?;
-                    Ok(crate::model::transfer::Member::from((id, entry)))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let input = Input::Pack {
-                pack: pack.clone(),
-                members,
-            };
-            input.validate()?;
-            q::input(unit.id, &input).execute(&mut **db).await?;
-            unit.input = Some(Json(input));
-        }
     }
     let Some(Json(Input::Raw { source })) = unit.input.as_ref() else {
         return Ok(None);
@@ -195,46 +105,16 @@ pub(in super::super) async fn scanned(
     Ok(())
 }
 
-pub(in super::super) async fn cleanup(db: &mut Tx<'_>, task: uuid::Uuid) -> Result<bool> {
-    if q::cleanup_spans(task)
-        .execute(&mut **db)
-        .await?
-        .rows_affected()
-        > 0
-        || q::cleanup_parts(task)
-            .execute(&mut **db)
-            .await?
-            .rows_affected()
-            > 0
-        || q::cleanup_members(task)
-            .execute(&mut **db)
-            .await?
-            .rows_affected()
-            > 0
-    {
-        return Ok(false);
-    }
-    let rows = q::cleanup(task).fetch_all(&mut **db).await?;
-    if rows.is_empty() {
-        return Ok(true);
-    }
-    for (unit, candidate) in rows {
-        if let Some(candidate) = candidate {
-            r::abandon(candidate).execute(&mut **db).await?;
-        }
-        ensure!(
-            q::release(unit).execute(&mut **db).await?.rows_affected() == 1,
-            Error::OperationAborted
-        );
-    }
-    Ok(false)
-}
+#[path = "../../../shared/transfer_cleanup.rs"]
+mod retirement;
+pub(in super::super) use retirement::cleanup;
 
 pub(in super::super) async fn prepare(
     db: &mut Tx<'_>,
     task: crate::model::task::Execution,
     run: &r::Run,
     unit: &mut q::Unit,
+    limit: crate::model::transfer::BatchLimit,
 ) -> Result<Option<replication::Step>> {
     use crate::authorization::Permit;
     use crate::model::{
@@ -247,17 +127,6 @@ pub(in super::super) async fn prepare(
             && run.source_storage()? != run.storage()?
             && matches!(unit.state.as_str(), "selected" | "copying"),
         Error::OperationAborted
-    );
-    let input = unit
-        .input
-        .as_ref()
-        .context("transfer input missing")?
-        .0
-        .clone();
-    input.validate()?;
-    ensure!(
-        input.home_storage()? == run.source_storage()?,
-        Error::SourceUnavailable
     );
     ensure!(
         r::profile(run.options.0.target_bucket)
@@ -276,6 +145,20 @@ pub(in super::super) async fn prepare(
     let (raw, _) = q::policy(run.storage()?, run.profile_revision()?)
         .fetch_one(&mut **db)
         .await?;
+    let compression = profile.compression_config("0s");
+    let batch_bytes = limit.for_target((!raw).then_some(&compression))?;
+    super::super::transfer_capture::prepare_batch(db, run.task_id, unit, batch_bytes).await?;
+    let input = unit
+        .input
+        .as_ref()
+        .context("transfer input missing")?
+        .0
+        .clone();
+    input.validate()?;
+    ensure!(
+        input.home_storage()? == run.source_storage()?,
+        Error::SourceUnavailable
+    );
     let (algorithm, key) = q::encoding(run.storage()?).fetch_one(&mut **db).await?;
     let candidate = if let Some(candidate) = unit.candidate {
         ensure!(
@@ -366,7 +249,7 @@ pub(in super::super) async fn prepare(
                     let end = offset
                         .checked_add(length as u64)
                         .context("transfer offset overflow")?;
-                    if end - start > crate::model::transfer::SCAN_BYTES {
+                    if end - start > batch_bytes {
                         break;
                     }
                     spans.push(Span {
@@ -382,7 +265,7 @@ pub(in super::super) async fn prepare(
         }
         ensure!(!selected.is_empty(), Error::SourceUnavailable);
         let policy = EncodingPolicy {
-            compression: profile.compression_config("0s"),
+            compression,
             pack_enabled: profile.pack_enabled,
             pack_max_size: profile.pack_max_size.clone(),
             pack_flush_timeout: profile.pack_upload_flush_timeout.clone(),
@@ -559,7 +442,13 @@ pub(in super::super) async fn copied(
         super::super::transactions::publish_pack_outputs_in(db, task, &rows, outputs, false, 0.)
             .await?;
     }
-    super::super::transactions::require_sources(db, Some(plan.candidate), &[]).await?;
+    let chunks: Vec<_> = plan
+        .prepared
+        .targets
+        .iter()
+        .map(|target| target.chunk.id)
+        .collect();
+    super::super::transactions::require_sources(db, None, &chunks).await?;
     base::resize_writing_stream(plan.candidate, plan.prepared.end as i64)
         .execute(&mut **db)
         .await?;
@@ -596,49 +485,10 @@ pub(in super::super) async fn project(
     {
         return project_raw(db, run, candidate, source, raw, position, size).await;
     }
-    let mut end = position;
-    let mut rows = Vec::new();
-    let mut chunks = std::collections::BTreeSet::new();
-    while rows.len() < 128 && end < size {
-        let (source, offset, length) = q::source_piece(source, end, raw)
-            .fetch_one(&mut **db)
+    let (end, rows) =
+        super::super::transfer_projection::chunks(db, run.task_id, source, raw, position, size)
             .await?;
-        ensure!(
-            offset >= 0 && length > 0 && length <= size - end,
-            Error::SourceUnavailable
-        );
-        let (unit, base) = q::target_piece(run.task_id, source, raw)
-            .fetch_one(&mut **db)
-            .await?;
-        let start = base
-            .checked_add(offset)
-            .context("transfer offset overflow")?;
-        let until = start
-            .checked_add(length)
-            .context("transfer offset overflow")?;
-        let selected = q::projected(unit, start, until, (128 - rows.len()) as i64)
-            .fetch_all(&mut **db)
-            .await?;
-        ensure!(!selected.is_empty(), Error::SourceUnavailable);
-        let mut cursor = start;
-        for (at, length, chunk, within) in selected {
-            let last = at
-                .checked_add(i64::from(length))
-                .context("transfer offset overflow")?;
-            let first = at.max(start);
-            ensure!(
-                first == cursor && last > cursor && length > 0,
-                Error::SourceUnavailable
-            );
-            let count = i32::try_from(last.min(until) - first)?;
-            let offset = i32::try_from(i64::from(within) + first - at)?;
-            rows.push((end, count, chunk, offset));
-            chunks.insert(chunk);
-            cursor += i64::from(count);
-            end += i64::from(count);
-        }
-    }
-    ensure!(end > position && end <= size, Error::SourceUnavailable);
+    let chunks: std::collections::BTreeSet<_> = rows.iter().map(|row| row.2).collect();
     super::super::transactions::require_sources(
         db,
         None,
@@ -966,53 +816,17 @@ pub(in super::super) async fn project_raw(
             Error::OperationAborted
         );
     }
-    let mut end = position;
-    let mut rows = Vec::new();
-    let mut ids = std::collections::BTreeSet::new();
-    while rows.len() < 128 && end < size {
-        let (source, offset, length) = q::source_piece(source, end, source_raw)
-            .fetch_one(&mut **db)
-            .await?;
-        ensure!(
-            offset >= 0 && length > 0 && length <= size - end,
-            Error::SourceUnavailable
-        );
-        let (unit, base) = q::target_piece(run.task_id, source, source_raw)
-            .fetch_one(&mut **db)
-            .await?;
-        let start = base
-            .checked_add(offset)
-            .context("transfer offset overflow")?;
-        let until = start
-            .checked_add(length)
-            .context("transfer offset overflow")?;
-        let selected = base::raw_page(unit, start, until)
-            .fetch_all(&mut **db)
-            .await?;
-        ensure!(!selected.is_empty(), Error::SourceUnavailable);
-        let mut cursor = start;
-        for row in selected.into_iter().take(128 - rows.len()) {
-            row.validate()?;
-            ensure!(
-                row.source.home_storage() == run.storage()?,
-                Error::SourceUnavailable
-            );
-            let first = row.offset_bytes.max(start);
-            let last = (row.offset_bytes + row.length).min(until);
-            ensure!(first == cursor && last > cursor, Error::SourceUnavailable);
-            let count = last - first;
-            rows.push((
-                end,
-                count,
-                row.source.id,
-                row.source_offset + first - row.offset_bytes,
-            ));
-            ids.insert(row.source.id);
-            cursor += count;
-            end += count;
-        }
-    }
-    ensure!(end > position && end <= size, Error::SourceUnavailable);
+    let (end, rows) = super::super::transfer_projection::raw(
+        db,
+        run.task_id,
+        source,
+        source_raw,
+        position,
+        size,
+        run.storage()?,
+    )
+    .await?;
+    let ids: std::collections::BTreeSet<_> = rows.iter().map(|row| row.2).collect();
     let ids: Vec<_> = ids.into_iter().collect();
     let locked: Vec<Id> = base::raw_copy_sources(run.storage()?, &ids)
         .build_query_scalar()

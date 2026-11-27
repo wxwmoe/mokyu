@@ -68,6 +68,7 @@ pub(super) async fn check(
     sqlx::query("INSERT INTO staging_objects(storage_id,object_key,bytes,created_at) VALUES($1,'staging/work-fixture',3,clock_timestamp()-interval '10 minutes')").bind(storage).execute(pool).await?;
     let task: Uuid = sqlx::query_scalar("INSERT INTO tasks(task_type,state,detail,execution_scope,target_node_id) VALUES('gc','queued',jsonb_build_object('storage_id',$1::uuid),'node',$2) RETURNING id").bind(storage).bind(other.node_id).fetch_one(pool).await?;
     let request = |operation, completion| work::Exchange {
+        transfer_memory_mib: None,
         protected: vec![],
         run,
         operation,

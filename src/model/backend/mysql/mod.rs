@@ -77,6 +77,10 @@ mod tier_transactions;
 #[path = "../../shared/time_recovery.rs"]
 mod time_recovery;
 mod transactions;
+#[path = "../../shared/transfer_capture.rs"]
+mod transfer_capture;
+#[path = "../../shared/transfer_projection.rs"]
+mod transfer_projection;
 #[path = "../../shared/upload_staging.rs"]
 mod upload_staging;
 #[path = "../../shared/work/audit.rs"]

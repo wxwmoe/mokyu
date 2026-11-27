@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261125214200.
+-- Generated from the complete postgres migration chain through 20261127184900.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -3643,6 +3643,7 @@ CREATE TABLE public.transfer_members (
     source_chunk uuid NOT NULL,
     source_offset bigint NOT NULL,
     length integer NOT NULL,
+    decoded_offset bigint DEFAULT 0 NOT NULL,
     CONSTRAINT transfer_members_length_check CHECK ((length > 0)),
     CONSTRAINT transfer_members_source_offset_check CHECK ((source_offset >= 0))
 );
@@ -3700,6 +3701,7 @@ CREATE TABLE public.transfer_sources (
     source_encoding uuid,
     source_pack uuid,
     source_raw uuid,
+    batch_no bigint DEFAULT 0 NOT NULL,
     CONSTRAINT transfer_sources_generation_check CHECK ((generation >= 0)),
     CONSTRAINT transfer_sources_scanned_bytes_check CHECK ((scanned_bytes >= 0)),
     CONSTRAINT transfer_sources_source_type_check CHECK ((source_type = ANY (ARRAY['raw'::text, 'chunk'::text, 'pack'::text]))),
@@ -4521,7 +4523,7 @@ ALTER TABLE ONLY public.transfer_sources
     ADD CONSTRAINT transfer_sources_id_key UNIQUE (id);
 
 ALTER TABLE ONLY public.transfer_sources
-    ADD CONSTRAINT transfer_sources_pkey PRIMARY KEY (task_id, source_type, source_id);
+    ADD CONSTRAINT transfer_sources_pkey PRIMARY KEY (task_id, source_type, source_id, batch_no);
 
 ALTER TABLE ONLY public.transfer_spans
     ADD CONSTRAINT transfer_spans_pkey PRIMARY KEY (id);
@@ -4992,7 +4994,7 @@ CREATE INDEX transfer_sources_protection ON public.transfer_sources USING btree 
 
 CREATE INDEX transfer_sources_raw ON public.transfer_sources USING btree (source_raw);
 
-CREATE INDEX transfer_sources_work ON public.transfer_sources USING btree (task_id, state, id);
+CREATE INDEX transfer_sources_work ON public.transfer_sources USING btree (task_id, state, source_type, source_id, batch_no) WHERE (state <> 'ready'::text);
 
 CREATE INDEX transfer_subscriptions_bucket ON public.transfer_subscriptions USING btree (bucket_id) WHERE active;
 

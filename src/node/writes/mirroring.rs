@@ -141,6 +141,7 @@ impl Writes {
                 outcomes: vec![outcome],
             };
             let request = wire::WorkRequest {
+                transfer_memory_mib: None,
                 run: Some(run.run.clone()),
                 operation_id: Uuid::now_v7().to_string(),
                 completion_json: Some(

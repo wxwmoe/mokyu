@@ -4468,6 +4468,7 @@ export interface components {
             conflicts: number;
             /** Format: int64 */
             discovered: number;
+            releasing_sources?: boolean;
             /** Format: int64 */
             skipped: number;
             /** Format: int64 */

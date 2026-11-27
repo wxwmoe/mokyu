@@ -1264,7 +1264,8 @@ pub(in super::super) async fn commit_node_chunks(
             }
         }
     }
-    require_sources(&mut tx, Some(stream), &[]).await?;
+    let chunks: Vec<_> = batch.plan.iter().map(|item| item.chunk.id).collect();
+    require_sources(&mut tx, None, &chunks).await?;
     queries::extend_writing_stream(stream, size.max(batch.end_bytes))
         .execute(&mut *tx)
         .await?;

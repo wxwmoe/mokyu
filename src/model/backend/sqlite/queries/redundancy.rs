@@ -104,6 +104,10 @@ pub(in super::super) fn pending(id: Uuid) -> Scalar<'static, bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM transfer_changes WHERE task_id=?)").bind(id)
 }
 
+pub(in super::super) fn source_window(id: Uuid, limit: i64) -> Rows<'static, (bool, i64)> {
+    sqlx::query_as("SELECT EXISTS(SELECT 1 FROM transfer_changes WHERE task_id=$1), (SELECT COUNT(*) FROM (SELECT id FROM transfer_sources WHERE task_id=$1 LIMIT $2) held)").bind(id).bind(limit)
+}
+
 pub(in super::super) fn due(id: Uuid) -> Scalar<'static, bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM redundancy_links WHERE id=? AND next_reconcile_at<=strftime('%Y-%m-%dT%H:%M:%fZ','now'))")
         .bind(id)

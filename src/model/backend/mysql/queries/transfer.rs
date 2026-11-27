@@ -1,38 +1,14 @@
-use crate::{
-    content::{codec::Chunk, pack::Pack},
-    model::{
-        Id,
-        transfer::{Checkpoints, Input, Output, Part, Prepared, Proof, Scanned},
-    },
+use crate::model::{
+    Id,
+    transfer::{Checkpoints, Input, Output, Part, Prepared, Proof, Scanned},
 };
 use sqlx::{MySql, types::Json};
 use uuid::Uuid;
 
 type Statement<'q> = sqlx::query::Query<'q, MySql, <MySql as sqlx::Database>::Arguments>;
 
-pub(in super::super) fn source_piece(
-    stream: Id,
-    position: i64,
-    raw: bool,
-) -> Rows<'static, (Id, i64, i64)> {
-    if raw {
-        sqlx::query_as("SELECT source_id,source_offset+?-offset_bytes,offset_bytes+length-? FROM raw_ranges WHERE stream_id=? AND offset_bytes<=? AND offset_bytes+length>? ORDER BY offset_bytes DESC LIMIT 1").bind(position).bind(position).bind(stream).bind(position).bind(position)
-    } else {
-        sqlx::query_as("SELECT chunk_id,source_offset+?-offset_bytes,offset_bytes+length-? FROM extents WHERE stream_id=? AND offset_bytes<=? AND offset_bytes+length>? AND chunk_id IS NOT NULL AND fragment_id IS NULL ORDER BY offset_bytes DESC LIMIT 1").bind(position).bind(position).bind(stream).bind(position).bind(position)
-    }
-}
-
-pub(in super::super) fn target_piece(
-    task: Uuid,
-    source: Id,
-    raw: bool,
-) -> Rows<'static, (Id, i64)> {
-    if raw {
-        sqlx::query_as("SELECT candidate,CAST(0 AS SIGNED) FROM transfer_sources WHERE task_id=? AND source_type='raw' AND source_id=? AND state='ready' AND candidate IS NOT NULL").bind(task).bind(source)
-    } else {
-        sqlx::query_as("SELECT u.candidate,CAST(COALESCE((SELECT SUM(t.length) FROM transfer_members t WHERE t.unit_id=m.unit_id AND t.source_offset<m.source_offset),0) AS SIGNED) FROM transfer_members m JOIN transfer_sources u ON u.id=m.unit_id WHERE m.task_id=? AND m.source_chunk=? AND u.state='ready' AND u.candidate IS NOT NULL").bind(task).bind(source)
-    }
-}
+pub(in super::super) type Db = sqlx::MySql;
+pub(in super::super) const WIDE_INTEGER: &str = "SIGNED";
 
 pub(in super::super) fn projected(
     candidate: Id,
@@ -64,6 +40,10 @@ pub(in super::super) fn copied(unit: Id, start: i64, end: i64, done: bool) -> St
     sqlx::query("UPDATE transfer_sources SET output=NULL,written_bytes=?,state=IF(?,'ready','copying') WHERE id=? AND state='copying' AND written_bytes=? AND output IS NOT NULL").bind(end).bind(done).bind(unit).bind(start)
 }
 
+pub(in super::super) fn release_prepared_chunks(candidate: Id) -> Statement<'static> {
+    sqlx::query("UPDATE chunks SET state='failed',owner_stream=NULL,unreferenced_at=CURRENT_TIMESTAMP(6) WHERE owner_stream=? AND state IN ('preparing','uploading')").bind(candidate)
+}
+
 pub(in super::super) fn append(candidate: Id, value: &Prepared) -> sqlx::QueryBuilder<MySql> {
     let mut query =
         sqlx::QueryBuilder::new("INSERT INTO extents(stream_id,offset_bytes,length,chunk_id) ");
@@ -93,24 +73,26 @@ pub(in super::super) fn span_rows(unit: Id, offset: i64) -> Rows<'static, (Id, i
 }
 
 pub(in super::super) fn cleanup(task: Uuid) -> Rows<'static, (Id, Option<Id>)> {
-    sqlx::query_as("SELECT id,candidate FROM transfer_sources WHERE task_id=? AND (input IS NOT NULL OR candidate IS NOT NULL) ORDER BY id LIMIT 32 FOR UPDATE").bind(task)
+    sqlx::query_as("SELECT id,candidate FROM transfer_sources WHERE task_id=? ORDER BY source_type,source_id,batch_no LIMIT 32 FOR UPDATE").bind(task)
 }
 
-pub(in super::super) fn cleanup_spans(task: Uuid) -> Statement<'static> {
-    sqlx::query("DELETE FROM transfer_spans WHERE unit_id IN (SELECT id FROM transfer_sources WHERE task_id=?) ORDER BY id LIMIT 1024").bind(task)
-}
+pub(in super::super) const CLEANUP_SPANS: (&str, &str) = (
+    "DELETE FROM transfer_spans WHERE unit_id IN (",
+    ") ORDER BY unit_id,source_offset LIMIT 1024",
+);
 
-pub(in super::super) fn cleanup_parts(task: Uuid) -> Statement<'static> {
-    sqlx::query("DELETE FROM transfer_parts WHERE unit_id IN (SELECT id FROM transfer_sources WHERE task_id=?) ORDER BY unit_id,number LIMIT 1024").bind(task)
-}
+pub(in super::super) const CLEANUP_PARTS: (&str, &str) = (
+    "DELETE FROM transfer_parts WHERE unit_id IN (",
+    ") ORDER BY unit_id,number LIMIT 1024",
+);
 
-pub(in super::super) fn cleanup_members(task: Uuid) -> Statement<'static> {
-    sqlx::query("DELETE FROM transfer_members WHERE task_id=? ORDER BY source_chunk LIMIT 1024")
-        .bind(task)
-}
+pub(in super::super) const CLEANUP_MEMBERS: (&str, &str) = (
+    "DELETE FROM transfer_members WHERE unit_id IN (",
+    ") ORDER BY unit_id,source_offset LIMIT 1024",
+);
 
 pub(in super::super) fn release(unit: Id) -> Statement<'static> {
-    sqlx::query("UPDATE transfer_sources SET input=NULL,output=NULL,candidate=NULL,checksum=NULL,source_encoding=NULL,source_pack=NULL,source_raw=NULL,upload_id=NULL WHERE id=?").bind(unit)
+    sqlx::query("DELETE FROM transfer_sources WHERE id=?").bind(unit)
 }
 
 pub(in super::super) fn layouts(ids: &[Id]) -> sqlx::QueryBuilder<MySql> {
@@ -143,7 +125,7 @@ pub(in super::super) struct Unit {
 }
 
 pub(in super::super) fn selected(task: Uuid, source_type: &str, source: Id) -> Rows<'_, Unit> {
-    sqlx::query_as("SELECT id,source_type,source_id,input,output,candidate,state,scanned_bytes,written_bytes,checksum,upload_id FROM transfer_sources WHERE task_id=? AND source_type=? AND source_id=? FOR UPDATE")
+    sqlx::query_as("SELECT id,source_type,source_id,input,output,candidate,state,scanned_bytes,written_bytes,checksum,upload_id FROM transfer_sources WHERE task_id=? AND source_type=? AND source_id=? ORDER BY batch_no DESC LIMIT 1 FOR UPDATE")
         .bind(task).bind(source_type).bind(source)
 }
 
@@ -153,48 +135,27 @@ pub(in super::super) fn unit(task: Uuid, id: Id) -> Rows<'static, Unit> {
 }
 
 pub(in super::super) fn pending(task: Uuid) -> Rows<'static, Unit> {
-    sqlx::query_as("SELECT id,source_type,source_id,input,output,candidate,state,scanned_bytes,written_bytes,checksum,upload_id FROM transfer_sources WHERE task_id=? AND state<>'ready' ORDER BY id LIMIT 1 FOR UPDATE")
+    sqlx::query_as("SELECT id,source_type,source_id,input,output,candidate,state,scanned_bytes,written_bytes,checksum,upload_id FROM transfer_sources WHERE task_id=? AND state<>'ready' ORDER BY state,source_type,source_id,batch_no LIMIT 1 FOR UPDATE")
         .bind(task)
 }
 
-pub(in super::super) fn freeze(id: Id, input: &Input) -> Statement<'_> {
-    let (encoding, pack, raw) = match input {
-        Input::Chunk { chunk } => (Some(chunk.encoding_id), None, None),
-        Input::Pack { pack, .. } => (None, Some(pack.id), None),
-        Input::Raw { source } => (None, None, Some(source.id)),
-    };
-    sqlx::query("UPDATE transfer_sources SET input=?,source_encoding=?,source_pack=?,source_raw=? WHERE id=? AND input IS NULL AND state='selected'")
-        .bind(Json(input)).bind(encoding).bind(pack).bind(raw).bind(id)
-}
+pub(in super::super) const CHUNK_LOCK: &str = " LOCK IN SHARE MODE";
+pub(in super::super) const PACK_LOCK: &str = " LOCK IN SHARE MODE";
 
-pub(in super::super) fn chunk(id: Id) -> sqlx::QueryBuilder<MySql> {
+pub(in super::super) fn chunk_inputs() -> sqlx::QueryBuilder<Db> {
     let mut query = super::super::queries::chunk_query(true);
-    query
-        .push(" WHERE c.id=")
-        .push_bind(id)
-        .push(" AND c.state='ready' LOCK IN SHARE MODE");
+    query.push(" WHERE c.state='ready' AND c.id IN ");
     query
 }
 
-pub(in super::super) fn pack(id: Id) -> Rows<'static, Pack> {
-    sqlx::query_as("SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=1 AND tl.physical_id=p.location_id) AS tier_material,p.* FROM packs p WHERE id=? AND state='ready' AND quarantined_at IS NULL LOCK IN SHARE MODE")
-        .bind(id)
+pub(in super::super) fn pack_inputs() -> sqlx::QueryBuilder<Db> {
+    sqlx::QueryBuilder::new(
+        "SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=1 AND tl.physical_id=p.location_id) AS tier_material,p.* FROM packs p WHERE p.state='ready' AND p.quarantined_at IS NULL AND p.id IN ",
+    )
 }
 
-pub(in super::super) fn member(task: Uuid, chunk: Id) -> Scalar<'static, Id> {
-    sqlx::query_scalar("SELECT unit_id FROM transfer_members WHERE task_id=? AND source_chunk=?")
-        .bind(task)
-        .bind(chunk)
-}
-
-pub(in super::super) fn capture_member(
-    task: Uuid,
-    unit: Id,
-    chunk: Id,
-    pack: Option<Id>,
-) -> Statement<'static> {
-    sqlx::query("INSERT INTO transfer_members(unit_id,task_id,source_chunk,source_offset,length) SELECT ?,?,c.id,COALESCE(m.offset_bytes,0),c.raw_size FROM chunks c LEFT JOIN pack_members m ON m.pack_id=? AND m.chunk_id=c.id WHERE c.id=? AND c.state='ready' AND (? IS NULL OR (c.pack_id=? AND m.chunk_id IS NOT NULL)) ON DUPLICATE KEY UPDATE source_chunk=transfer_members.source_chunk")
-        .bind(unit).bind(task).bind(pack).bind(chunk).bind(pack).bind(pack)
+pub(in super::super) fn freeze_member_offsets(unit: Id) -> Statement<'static> {
+    sqlx::query("UPDATE transfer_members m JOIN (SELECT unit_id,source_chunk,COALESCE(SUM(length) OVER (PARTITION BY unit_id ORDER BY source_offset ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS base FROM transfer_members WHERE unit_id=?) offsets ON offsets.unit_id=m.unit_id AND offsets.source_chunk=m.source_chunk SET m.decoded_offset=offsets.base").bind(unit)
 }
 
 pub(in super::super) fn members(
@@ -249,11 +210,6 @@ pub(in super::super) fn input(unit: Id, input: &Input) -> Statement<'_> {
     )
     .bind(Json(input))
     .bind(unit)
-}
-
-pub(in super::super) fn discard_unselected(task: Uuid) -> Statement<'static> {
-    sqlx::query("DELETE u FROM transfer_sources u WHERE task_id=? AND source_type<>'raw' AND input IS NULL AND NOT EXISTS(SELECT 1 FROM transfer_members m WHERE m.unit_id=u.id)")
-        .bind(task)
 }
 
 pub(in super::super) fn raw_output(

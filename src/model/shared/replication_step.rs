@@ -1,6 +1,11 @@
 use super::*;
 
-pub(crate) async fn step_in(db: &mut Tx<'_>, task: Execution, run: &mut q::Run) -> Result<Step> {
+pub(crate) async fn step_in(
+    db: &mut Tx<'_>,
+    task: Execution,
+    run: &mut q::Run,
+    limit: crate::model::transfer::BatchLimit,
+) -> Result<Step> {
     if run.redundancy_id.is_some() && super::super::redundancy::prepare(db, run).await? {
         return Ok(Step::Continue);
     }
@@ -27,7 +32,7 @@ pub(crate) async fn step_in(db: &mut Tx<'_>, task: Execution, run: &mut q::Run) 
             plan(db, run).await?;
             Step::Continue
         }
-        "verify" => verification(db, task, run).await?,
+        "verify" => verification(db, task, run, limit).await?,
         "publish" => {
             publish(db, task, run).await?;
             Step::Continue

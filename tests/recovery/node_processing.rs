@@ -54,6 +54,7 @@ pub(super) async fn check(
     .fetch_one(pool)
     .await?;
     let request = |operation, completion| work::Exchange {
+        transfer_memory_mib: None,
         protected: vec![],
         run,
         operation,

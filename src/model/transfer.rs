@@ -12,10 +12,48 @@ use md5_checkpoint::{
     },
 };
 use serde::{Deserialize, Serialize};
+use std::{borrow::Cow, collections::BTreeSet};
 use uuid::Uuid;
 
 pub(crate) const SCAN_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const COPY_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const PROOF_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum BatchLimit {
+    Local(u32),
+    Worker(Option<u32>),
+}
+
+impl BatchLimit {
+    pub(crate) fn for_target(
+        self,
+        compression: Option<&crate::content::compression::Config>,
+    ) -> Result<u64> {
+        let bytes = match self {
+            Self::Local(bytes) => bytes,
+            Self::Worker(None) => PROOF_BYTES as u32,
+            Self::Worker(Some(units)) => {
+                let mut workspace =
+                    crate::content::compression::Config::default().workspace_bytes()?;
+                if let Some(config) = compression {
+                    workspace = workspace.max(config.workspace_bytes()?);
+                }
+                batch_bytes(units, workspace)
+            }
+        };
+        Ok(u64::from(bytes))
+    }
+}
+
+pub(crate) fn batch_bytes(pack_units: u32, workspace: u64) -> u32 {
+    let mib = 1024 * 1024;
+    let payload = (u64::from(pack_units) * mib).saturating_sub(workspace) / 4;
+    let headers =
+        (crate::content::pack::MAX_MEMBERS * 16 + crate::content::pack::frame::HEADER.len()) as u64;
+    let plain = payload.saturating_sub(headers) / mib * mib;
+    plain.clamp(crate::content::codec::MAX as u64, COPY_BYTES) as u32
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "source_type", rename_all = "snake_case", deny_unknown_fields)]
@@ -260,6 +298,39 @@ pub(crate) struct Work {
     pub targets: Vec<(Id, Id)>,
 }
 
+pub(crate) fn select_sources<'a>(
+    input: &'a Input,
+    spans: &'a [Span],
+    needed: impl Iterator<Item = Id>,
+) -> (Cow<'a, Input>, Cow<'a, [Span]>) {
+    let needed: BTreeSet<_> = needed.collect();
+    let input = match input {
+        Input::Pack { pack, members } if members.iter().any(|m| !needed.contains(&m.id)) => {
+            Cow::Owned(Input::Pack {
+                pack: pack.clone(),
+                members: members
+                    .iter()
+                    .filter(|m| needed.contains(&m.id))
+                    .cloned()
+                    .collect(),
+            })
+        }
+        input => Cow::Borrowed(input),
+    };
+    let spans = if spans.iter().any(|s| !needed.contains(&s.id)) {
+        Cow::Owned(
+            spans
+                .iter()
+                .filter(|s| needed.contains(&s.id))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(spans)
+    };
+    (input, spans)
+}
+
 impl Work {
     pub(crate) fn from_copy(copy: &Copy, batch: &super::node_pack::Batch) -> Result<Self> {
         copy.validate()?;
@@ -276,7 +347,7 @@ impl Work {
             batch.chunks.len() == expected.len(),
             "transfer target count differs"
         );
-        let targets = batch
+        let targets: Vec<(Id, Id)> = batch
             .chunks
             .iter()
             .map(|chunk| {
@@ -290,11 +361,16 @@ impl Work {
                 Ok((target.source, chunk.id))
             })
             .collect::<Result<_>>()?;
+        let (input, spans) = select_sources(
+            &copy.input,
+            &copy.prepared.spans,
+            targets.iter().map(|t| t.0),
+        );
         let work = Self {
             unit: copy.unit,
             revision: copy.revision,
-            input: copy.input.clone(),
-            spans: copy.prepared.spans.clone(),
+            input: input.into_owned(),
+            spans: spans.into_owned(),
             targets,
         };
         work.validate(copy.storage, batch)?;
@@ -338,7 +414,7 @@ impl Work {
                     .collect()
             }
             Input::Raw { source } => {
-                chunk_span_bounds(source, &self.spans)?;
+                selected_span_bytes(source, &self.spans)?;
                 self.spans
                     .iter()
                     .map(|span| (span.id, (span.hash.as_slice(), span.size)))
@@ -361,7 +437,7 @@ impl Work {
     }
 }
 
-pub(crate) fn chunk_span_bounds(source: &RawSource, spans: &[Span]) -> Result<(u64, u64)> {
+pub(crate) fn selected_span_bytes(source: &RawSource, spans: &[Span]) -> Result<u64> {
     source.validate()?;
     ensure!(
         !spans.is_empty() && spans.len() <= 64,
@@ -369,16 +445,19 @@ pub(crate) fn chunk_span_bounds(source: &RawSource, spans: &[Span]) -> Result<(u
     );
     let start = spans[0].offset;
     let mut end = start;
+    let mut bytes = 0;
     let mut ids = std::collections::BTreeSet::new();
     for span in spans {
         ensure!(
-            span.offset == end
+            span.offset >= end
                 && ids.insert(span.id)
                 && span.hash.len() == 32
                 && (1..=crate::content::codec::MAX as u32).contains(&span.size),
             "invalid transfer proof"
         );
-        end = end
+        bytes += u64::from(span.size);
+        end = span
+            .offset
             .checked_add(u64::from(span.size))
             .context("transfer offset overflow")?;
     }
@@ -386,10 +465,18 @@ pub(crate) fn chunk_span_bounds(source: &RawSource, spans: &[Span]) -> Result<(u
         end <= source.size as u64 && end - start <= SCAN_BYTES,
         "invalid proof coverage"
     );
-    Ok((start, end))
+    Ok(bytes)
 }
 
 impl Copy {
+    pub(crate) fn missing_targets(&self) -> impl Iterator<Item = &Target> {
+        let mut seen = BTreeSet::new();
+        self.prepared
+            .targets
+            .iter()
+            .filter(move |t| !t.reused && seen.insert(t.chunk.id))
+    }
+
     pub(crate) fn outputs(
         &self,
         outputs: &[crate::model::packing::PackOutput],
@@ -539,6 +626,17 @@ impl Copy {
 }
 
 impl Input {
+    pub(crate) fn block_keys(&self) -> BTreeSet<Uuid> {
+        match self {
+            Self::Chunk { chunk } => chunk.block_key_id.into_iter().collect(),
+            Self::Pack { members, .. } => members
+                .iter()
+                .filter_map(|m| m.position.encoding.block_key_id)
+                .collect(),
+            Self::Raw { .. } => BTreeSet::new(),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             !self.storage()?.is_nil() && !self.home_storage()?.is_nil(),
@@ -875,6 +973,21 @@ impl Checksum {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_batches_fit_the_execution_budget() -> Result<()> {
+        let mib = 1 << 20;
+        let workspace = 20 * mib;
+        assert_eq!(batch_bytes(84, workspace), 15 * mib as u32);
+        assert_eq!(batch_bytes(212, workspace), COPY_BYTES as u32);
+        let worker = BatchLimit::Worker(Some(84));
+        let compression = crate::content::compression::Config {
+            level: 10,
+            ..Default::default()
+        };
+        assert!(worker.for_target(Some(&compression))? < worker.for_target(None)?);
+        Ok(())
+    }
 
     #[test]
     fn node_copy_bounds_full_pack_and_checks_source_identity() -> Result<()> {

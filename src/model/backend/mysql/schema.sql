@@ -1,4 +1,4 @@
--- Generated from the complete mysql migration chain through 20261125214200.
+-- Generated from the complete mysql migration chain through 20261127184900.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET @mokyu_schema_foreign_keys=@@foreign_key_checks;
@@ -3015,6 +3015,7 @@ CREATE TABLE `transfer_members` (
   `source_chunk` bigint NOT NULL,
   `source_offset` bigint NOT NULL,
   `length` int NOT NULL,
+  `decoded_offset` bigint NOT NULL DEFAULT '0',
   PRIMARY KEY (`task_id`,`source_chunk`),
   UNIQUE KEY `unit_id` (`unit_id`,`source_offset`),
   KEY `transfer_members_chunk` (`source_chunk`),
@@ -3082,14 +3083,15 @@ CREATE TABLE `transfer_sources` (
   `source_encoding` bigint DEFAULT NULL,
   `source_pack` bigint DEFAULT NULL,
   `source_raw` bigint DEFAULT NULL,
-  PRIMARY KEY (`task_id`,`source_type`,`source_id`),
+  `batch_no` bigint NOT NULL DEFAULT '0',
+  PRIMARY KEY (`task_id`,`source_type`,`source_id`,`batch_no`),
   UNIQUE KEY `id` (`id`),
   KEY `transfer_sources_protection` (`source_type`,`source_id`,`task_id`),
   KEY `transfer_sources_candidate` (`candidate`),
   KEY `transfer_sources_encoding` (`source_encoding`),
   KEY `transfer_sources_pack` (`source_pack`),
   KEY `transfer_sources_raw` (`source_raw`),
-  KEY `transfer_sources_work` (`task_id`,`state`,`id`),
+  KEY `transfer_sources_work` (`task_id`,`state`,`source_type`,`source_id`,`batch_no`),
   CONSTRAINT `transfer_sources_ibfk_1` FOREIGN KEY (`task_id`) REFERENCES `transfer_runs` (`task_id`) ON DELETE CASCADE,
   CONSTRAINT `transfer_sources_ibfk_2` FOREIGN KEY (`candidate`) REFERENCES `streams` (`id`),
   CONSTRAINT `transfer_sources_ibfk_3` FOREIGN KEY (`source_encoding`) REFERENCES `chunk_encodings` (`encoding_id`),

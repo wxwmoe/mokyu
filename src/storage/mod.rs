@@ -126,6 +126,7 @@ pub struct Storage {
     pack_memory: Arc<Semaphore>,
     pack_memory_units: u32,
     pub(crate) pack_work: Arc<Semaphore>,
+    pub(crate) transfer_packs: Arc<crate::content::transfer::VerifiedPacks>,
     inspection: tokio::sync::Mutex<()>,
     targets: RwLock<HashMap<Uuid, Arc<StoreBackend>>>,
     store_defaults: (usize, usize, usize),
@@ -490,6 +491,7 @@ impl Storage {
             pack_memory: Arc::new(Semaphore::new(pack_units as usize)),
             pack_memory_units: pack_units,
             pack_work: Arc::new(Semaphore::new(pack_units as usize)),
+            transfer_packs: Arc::default(),
             inspection: tokio::sync::Mutex::new(()),
             targets: RwLock::new(targets),
             store_defaults: defaults,
@@ -1343,7 +1345,7 @@ impl Storage {
     }
     async fn read_staged(&self, storage_id: Uuid, key: &str, bound: usize) -> Result<Vec<u8>> {
         ensure!(is_fragment_key(key), "invalid staging object key");
-        self.read_path_for(storage_id, &Path::from(key), bound)
+        self.read_path_for(storage_id, &Path::from(key), bound, None)
             .await
     }
     pub(crate) async fn delete_staged(&self, storage_id: Uuid, key: &str) -> Result<()> {
@@ -3237,19 +3239,62 @@ impl Storage {
             storage_id,
             &self.path_for(storage_id, c.address())?,
             codec::MAX_FILE,
+            None,
         )
         .await
     }
-    pub async fn read_path_for(
+    pub(crate) async fn stream_transfer_pack(
+        &self,
+        input: &crate::model::transfer::Input,
+        path: &Path,
+        window: Option<&crate::content::transfer::Window>,
+        memory: &Arc<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<crate::content::transfer::Encoded> {
+        let storage = input.storage()?;
+        self.ensure_storage_verified(storage).await?;
+        let target = self.store_backend(storage)?;
+        let _permit = target.reads.acquire().await?;
+        let size = crate::content::transfer::encoded_length(input)?;
+        let mut file = raw::RawFile::immutable(
+            target.backend.clone(),
+            path.clone(),
+            size as u64,
+            self.backend_gets.clone(),
+            self.diagnostics.clone(),
+        );
+        let mut operation = self.operations[0].begin();
+        let resources = crate::content::transfer::Resources {
+            cpu: self.cpu.clone(),
+            memory: memory.clone(),
+        };
+        let read = self
+            .transfer_packs
+            .stream(input, window, &mut file, &resources)
+            .await;
+        let content_error = read
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.downcast_ref::<codec::IntegrityError>().is_some());
+        operation.finish(read.is_err() && !content_error);
+        let data = read.inspect_err(|e| self.diagnostics.content(e))?;
+        let bytes = window.map_or(size, |w| w.bytes()) as u64;
+        self.operations[0].bytes(bytes);
+        self.backend_read_bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Ok(data)
+    }
+
+    pub(crate) async fn read_path_for(
         &self,
         storage_id: Uuid,
         path: &Path,
         bound: usize,
+        span: Option<(std::ops::Range<u64>, u64)>,
     ) -> Result<Vec<u8>> {
         self.ensure_storage_verified(storage_id).await?;
         let target = self.store_backend(storage_id)?;
         let _permit = target.reads.acquire().await?;
-        self.read_path_permitted(storage_id, path, bound, None)
+        self.read_path_permitted(storage_id, path, bound, span)
             .await
     }
     async fn read_path_permitted(

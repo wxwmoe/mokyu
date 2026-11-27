@@ -22,10 +22,14 @@ impl Reader {
                 && plan.target.medium == "shared",
             "raw transfer storage differs"
         );
+        let window = self.transfer_packs.window(&plan.input)?;
         let payload = match &plan.input {
-            Input::Pack { pack, .. } => pack.payload_size()? as u64 + 16,
-            Input::Chunk { chunk } => chunk.file_size()? as u64,
             Input::Raw { .. } => crate::model::transfer::PROOF_BYTES as u64,
+            input => crate::content::transfer::encoded_work(
+                input,
+                window.as_ref(),
+                self.transfer_batch_bytes(),
+            )? as u64,
         };
         let units = (payload.saturating_mul(4) + self.workspace).div_ceil(1024 * 1024);
         ensure!(
@@ -56,7 +60,14 @@ impl Reader {
             )
         } else {
             let data = self
-                .transfer_encoded(&source, keys, &plan.input, &memory)
+                .transfer_encoded(
+                    &source,
+                    keys,
+                    &plan.input,
+                    &memory,
+                    window,
+                    self.transfer_batch_bytes(),
+                )
                 .await?;
             let hold = memory.clone();
             let cpu = self.cpu.clone().acquire_owned().await?;

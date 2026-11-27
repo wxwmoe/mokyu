@@ -472,7 +472,7 @@ impl RedundancyStore for Backend {
                         ensure!(
                             retried != 0
                                 || row.task_state == "failed"
-                                || state == "idle" && run.progress.0.conflicts > 0,
+                                || state == "idle" && run.progress.counts.conflicts > 0,
                             Error::OperationAborted
                         );
                         if state == "idle" {
@@ -518,6 +518,9 @@ pub(in super::super) async fn prepare(db: &mut Tx<'_>, run: &mut Run) -> Result<
             return Ok(true);
         }
         "idle" => {
+            if !super::transfer::cleanup(db, id).await? {
+                return Ok(true);
+            }
             if q::due(id).fetch_one(&mut **db).await? {
                 q::transition(id, "reconciling").execute(&mut **db).await?;
                 reset_scan(run);
@@ -600,6 +603,7 @@ pub(in super::super) async fn prepare(db: &mut Tx<'_>, run: &mut Run) -> Result<
 
 pub(in super::super) async fn finish(db: &mut Tx<'_>, run: &mut Run) -> Result<()> {
     let id = run.task_id;
+    run.progress.sources_released();
     if run.phase == "cancel" {
         let state = q::state(id).fetch_one(&mut **db).await?;
         if super::super::queries::replica::draining(id)
@@ -632,8 +636,11 @@ pub(in super::super) async fn finish(db: &mut Tx<'_>, run: &mut Run) -> Result<(
         }
         run.phase = "cancelled".into();
     } else {
-        q::settled(id).execute(&mut **db).await?;
         run.phase = "scan".into();
+        if !run.scanned || q::pending(id).fetch_one(&mut **db).await? {
+            return Ok(());
+        }
+        q::settled(id).execute(&mut **db).await?;
         r::task_state(id, "paused", None).execute(&mut **db).await?;
     }
     Ok(())

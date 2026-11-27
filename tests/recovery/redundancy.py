@@ -430,9 +430,50 @@ def run(restart):
     command(backfill, 'remove')
     wait(lambda: not source.api(base)['links'], 'backfill relation did not drain')
     checks.append('insert, replace and delete behind the initial scan cursor converge to the current source')
+    shared_raw_rounds()
+    checks.append('successive rounds copy two keys backed by the same raw source and release its transfer pin')
     for f in (source, target, secondary):
         f.client.close()
         f.session.close()
         if f.backend:
             f.backend.close()
     return checks
+
+
+def shared_raw_rounds():
+    source, target, db = Fixture(), Fixture(), Database()
+    profile = source.cli('storage', 'profile', 'show', source.name)
+    profile.update(cdc_enabled=False, deduplication_enabled=False, compression_enabled=False,
+                   pack_enabled=False, upload_cache=False, write_processing='inline')
+    source.cli('storage', 'profile', 'set', source.name, '-', value=profile)
+    base = '/api/v1/buckets/' + source.bucket_id + '/redundancy'
+    keys = ['shared-raw/original', 'shared-raw/alias']
+    body = b'shared raw source' * 32768
+    source.put(keys[0], body)
+    link = source.api(base, dict(target_bucket=target.bucket_id, target_prefix='rounds/'), 202)['task_id']
+
+    def settle(key):
+        def observed():
+            row = source.api(base + '/' + link)
+            assert row['status'] != 'failed', row
+            if row['status'] == 'healthy':
+                return db.query(
+                    'SELECT stream_id FROM objects WHERE bucket_id=%s AND object_key=%s',
+                    uuid.UUID(target.bucket_id), key if db.type == 'postgres' else key.encode(),
+                )
+        wait(observed, 'replica round did not publish ' + key, seconds=180)
+        target.read(key, body)
+
+    settle('rounds/' + keys[0])
+    source.client.copy_object(Bucket=source.name, Key=keys[1], CopySource={'Bucket': source.name, 'Key': keys[0]})
+    raw = db.query(
+        'SELECT e.source_id FROM objects o JOIN raw_ranges e ON e.stream_id=o.stream_id '
+        'WHERE o.bucket_id=%s AND o.object_key IN (%s,%s)',
+        uuid.UUID(source.bucket_id), *(key if db.type == 'postgres' else key.encode() for key in keys),
+    )
+    assert len(raw) == 2 and raw[0]['source_id'] == raw[1]['source_id'], raw
+    settle('rounds/' + keys[1])
+    assert not db.query('SELECT id FROM transfer_sources WHERE task_id=%s', uuid.UUID(link))
+    row = source.api(base + '/' + link)
+    source.api(base + '/' + link + '/command', dict(revision=row['revision'], action='remove'), 202)
+    wait(lambda: not any(item['id'] == link for item in source.api(base)['links']), 'replica did not detach')

@@ -112,6 +112,7 @@ pub(super) struct Limits {
     pub(super) io: Arc<Semaphore>,
     cpu: Arc<Semaphore>,
     packs: Arc<Semaphore>,
+    transfer_packs: Arc<crate::content::transfer::VerifiedPacks>,
     pub(super) http: Arc<Semaphore>,
     pool: Arc<compression::Pool>,
     pub(super) files: Arc<super::files::Cache>,
@@ -123,6 +124,7 @@ pub(super) struct Reader {
     pub(super) io: Arc<Semaphore>,
     pub(super) cpu: Arc<Semaphore>,
     packs: Arc<Semaphore>,
+    transfer_packs: Arc<crate::content::transfer::VerifiedPacks>,
     pub(super) http: Arc<Semaphore>,
     pack_units: u32,
     pub(super) workspace: u64,
@@ -133,6 +135,10 @@ pub(super) struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn transfer_batch_bytes(&self) -> u32 {
+        crate::model::transfer::batch_bytes(self.pack_units, self.workspace)
+    }
+
     pub(super) async fn export_range(
         &self,
         prepared: &Prepared,
@@ -175,6 +181,7 @@ impl Reader {
                     io: Arc::new(Semaphore::new(budget.storage_read_slots)),
                     cpu: Arc::new(Semaphore::new(budget.cpu_jobs)),
                     packs,
+                    transfer_packs: Arc::default(),
                     http: Arc::new(Semaphore::new(budget.pack_memory_units as usize)),
                     pool: Arc::new(compression::Pool::new(config, budget.cpu_jobs)?),
                     diagnostics: Arc::default(),
@@ -188,6 +195,7 @@ impl Reader {
             io: limits.io,
             cpu: limits.cpu,
             packs: limits.packs,
+            transfer_packs: limits.transfer_packs,
             // Encoders must not consume their decoder's memory budget.
             http: limits.http,
             pack_units: budget.pack_memory_units,

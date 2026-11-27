@@ -67,14 +67,25 @@ pub(in super::super) async fn cancel(db: &mut Tx<'_>, run: &mut Run) -> Result<b
 
 pub(in super::super) async fn advance(db: &mut Tx<'_>, run: &mut Run) -> Result<bool> {
     if run.redundancy_id.is_some() {
-        if !run.scanned
-            || super::super::queries::redundancy::pending(run.task_id)
-                .fetch_one(&mut **db)
-                .await?
+        // A queued change must not reuse a source whose proofs are being retired.
+        if run.progress.counts.releasing_sources {
+            return Ok(false);
+        }
+        let (pending, units) = super::super::queries::redundancy::source_window(
+            run.task_id,
+            crate::model::replication::SOURCE_WINDOW_UNITS,
+        )
+        .fetch_one(&mut **db)
+        .await?;
+        if (!run.scanned || pending)
+            && run
+                .progress
+                .can_reuse_sources(units, chrono::Utc::now().timestamp())
         {
             run.phase = "scan".into();
             return Ok(true);
         }
+        run.progress.counts.releasing_sources = true;
         return Ok(false);
     }
     if !run.scanned
@@ -117,9 +128,9 @@ pub(in super::super) async fn confirm(
 
 pub(in super::super) fn forget_result(run: &mut Run, state: &str) {
     match state {
-        "completed" => run.progress.0.completed -= 1,
-        "skipped" => run.progress.0.skipped -= 1,
-        "conflict" => run.progress.0.conflicts -= 1,
+        "completed" => run.progress.counts.completed -= 1,
+        "skipped" => run.progress.counts.skipped -= 1,
+        "conflict" => run.progress.counts.conflicts -= 1,
         _ => {}
     }
 }
@@ -278,7 +289,7 @@ pub(in super::super) async fn replay(db: &mut Tx<'_>, run: &mut Run) -> Result<(
                         q::finish_item(item.id, "conflict", None, Some("target_changed"))
                             .execute(&mut **db)
                             .await?;
-                        run.progress.0.conflicts += 1;
+                        run.progress.counts.conflicts += 1;
                     }
                 }
             } else if !matches!(item.state.as_str(), "completed" | "skipped") {
@@ -286,7 +297,7 @@ pub(in super::super) async fn replay(db: &mut Tx<'_>, run: &mut Run) -> Result<(
                 q::finish_item(item.id, "skipped", None, Some("source_deleted"))
                     .execute(&mut **db)
                     .await?;
-                run.progress.0.skipped += 1;
+                run.progress.counts.skipped += 1;
             }
         }
     } else {
@@ -328,9 +339,9 @@ pub(in super::super) async fn replay(db: &mut Tx<'_>, run: &mut Run) -> Result<(
                 )
                 .execute(&mut **db)
                 .await?;
-                run.progress.0.discovered += 1;
+                run.progress.counts.discovered += 1;
             }
-            run.progress.0.conflicts += 1;
+            run.progress.counts.conflicts += 1;
             c::consume(run.task_id, &change.object_key, change.revision)
                 .execute(&mut **db)
                 .await?;
@@ -381,7 +392,7 @@ pub(in super::super) async fn replay(db: &mut Tx<'_>, run: &mut Run) -> Result<(
                     .execute(&mut **db)
                     .await?;
             }
-            run.progress.0.discovered += 1;
+            run.progress.counts.discovered += 1;
         }
         run.phase = if run.options.0.target_external {
             "verify"

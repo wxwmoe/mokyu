@@ -1,6 +1,7 @@
 """Exercise public cross-store copies and differential publication in isolated stores."""
 import os
 import random
+from urllib.parse import urlencode
 
 from tests.storage.source_quarantine import Fixture, wait
 
@@ -81,6 +82,36 @@ def run():
         assert same['state'] == 'completed' and same['progress']['sources'] == 0 and public('independent'), same
         target.read('independent', data)
         checks.append('independently uploaded chunk layouts compare content hashes and reuse the target body')
+        profile = source.cli('storage', 'profile', 'show', source.name)
+        profile.update(pack_enabled=True, compression_enabled=True, upload_cache=True,
+                       cache_enabled=True, write_processing='inline')
+        source.cli('storage', 'profile', 'set', source.name, '-', value=profile)
+        first, last = b'A' * (4 * 1024 * 1024), b'B' * (4 * 1024 * 1024)
+        source.put('pack-seed', first + last + b'C' * 31)
+        source.put('page-a', first)
+        source.put('page-z', last)
+        bucket_url = '/api/v1/buckets/' + source.bucket_id
+        versions = {item['object_key']: item['id'] for item in source.api(bucket_url + '/objects')['items']}
+
+        def shared_pack():
+            packs = []
+            for key in ('page-a', 'page-z'):
+                query = urlencode(dict(key=key, version=versions[key]))
+                rows = source.api(bucket_url + '/object/chunks?' + query)['items']
+                if len(rows) != 1 or not rows[0].get('pack_id'):
+                    return False
+                packs.append(rows[0]['pack_id'])
+            return packs[0] == packs[1]
+
+        wait(shared_pack, 'page boundaries need different members of the same source pack')
+        between = ['page-middle-%02d' % i for i in range(63)]
+        for key in between:
+            source.put(key, b'')
+        copied = task(['page-a', *between, 'page-z'])
+        assert copied['state'] == 'completed' and copied['progress']['completed'] == 65, copied
+        target.read('page-a', first)
+        target.read('page-z', last)
+        checks.append('later pages copy new members of a previously verified pack')
     return checks
 
 

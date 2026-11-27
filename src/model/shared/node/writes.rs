@@ -1305,7 +1305,8 @@ impl NodeWrites for Backend {
             }
             _ => anyhow::bail!(Error::NodeOperationConflict),
         }
-        transactions::require_sources(&mut tx, Some(stream), &[]).await?;
+        let chunks: Vec<_> = batch.plan.iter().map(|item| item.chunk.id).collect();
+        transactions::require_sources(&mut tx, None, &chunks).await?;
         queries::resize_writing_stream(stream, batch.end_bytes)
             .execute(&mut *tx)
             .await?;

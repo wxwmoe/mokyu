@@ -6,6 +6,13 @@ use anyhow::Result;
 use std::sync::atomic::Ordering;
 
 impl App {
+    fn transfer_batch_bytes(&self) -> u32 {
+        crate::model::transfer::batch_bytes(
+            self.budget.pack_memory_units,
+            self.budget.compression_workspace,
+        )
+    }
+
     pub(crate) async fn native_replication_batch(
         &self,
         task: Execution,
@@ -226,26 +233,37 @@ impl App {
         &self,
         input: &crate::model::transfer::Input,
         memory: &std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        window: Option<crate::content::transfer::Window>,
     ) -> Result<Vec<(crate::model::Id, bytes::Bytes)>> {
         use crate::model::transfer::Input;
         let source = input.storage()?;
-        let (path, limit, key) = match input {
-            Input::Chunk { chunk } => (
-                self.storage.path_for(source, chunk.address())?,
-                crate::content::codec::MAX_FILE,
-                chunk.block_key_id,
-            ),
-            Input::Pack { pack, .. } => (
-                self.storage.pack_path_for(source, pack.address())?,
-                pack.payload_size()? + 16,
-                pack.block_key_id,
-            ),
+        let limit = crate::content::transfer::encoded_length(input)?;
+        let path = match input {
+            Input::Chunk { chunk } => self.storage.path_for(source, chunk.address())?,
+            Input::Pack { pack, .. } => self.storage.pack_path_for(source, pack.address())?,
             Input::Raw { .. } => unreachable!(),
         };
-        self.storage.ensure_key_loaded(key).await?;
+        for key in input.block_keys() {
+            self.storage.ensure_key_loaded(Some(key)).await?;
+        }
+        let verified = self.storage.transfer_packs.clone();
         let encoded = {
             let _io = self.storage.reads.acquire().await?;
-            self.storage.read_path_for(source, &path, limit).await?
+            if crate::content::transfer::stream_pack(
+                input,
+                window.as_ref(),
+                self.transfer_batch_bytes(),
+            )? {
+                self.storage
+                    .stream_transfer_pack(input, &path, window.as_ref(), memory)
+                    .await?
+            } else {
+                crate::content::transfer::read_encoded(window.as_ref(), limit, |span| {
+                    self.storage.read_path_for(source, &path, limit, Some(span))
+                })
+                .await?
+                .into()
+            }
         };
         let input = input.clone();
         let secrets = self.secrets.clone();
@@ -255,7 +273,9 @@ impl App {
         let (data, _memory) = tokio::task::spawn_blocking(move || {
             let _cpu = cpu;
             Ok::<_, anyhow::Error>((
-                crate::content::transfer::decode(&input, encoded, &secrets, &pool)?,
+                crate::content::transfer::decode(
+                    &input, encoded, &verified, window, &secrets, &pool,
+                )?,
                 memory,
             ))
         })
@@ -274,7 +294,8 @@ impl App {
         use crate::model::transfer::Input;
         use anyhow::{Context, ensure};
         plan.validate()?;
-        if plan.prepared.targets.iter().all(|target| target.reused) {
+        let targets: Vec<_> = plan.missing_targets().collect();
+        if targets.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
         let source = plan.input.storage()?;
@@ -282,29 +303,38 @@ impl App {
         for storage in std::collections::BTreeSet::from([source, plan.storage]) {
             permits.push(self.storage.profile_permit(storage, "migration").await?);
         }
-        let bytes = match &plan.input {
-            Input::Pack { pack, .. } => pack.payload_size()?,
-            _ => usize::try_from(plan.prepared.end - plan.prepared.start)?,
+        let (input, spans) = crate::model::transfer::select_sources(
+            &plan.input,
+            &plan.prepared.spans,
+            targets.iter().map(|t| t.source),
+        );
+        let window = self.storage.transfer_packs.window(&input)?;
+        let bytes = match input.as_ref() {
+            Input::Raw { source } => {
+                crate::model::transfer::selected_span_bytes(source, &spans)?.try_into()?
+            }
+            input => crate::content::transfer::encoded_work(
+                input,
+                window.as_ref(),
+                self.transfer_batch_bytes(),
+            )?,
         };
         let memory = self.storage.pack_work(bytes).await?;
         let resources = crate::content::transfer::Resources {
             cpu: self.storage.cpu.clone(),
             memory: memory.clone(),
         };
-        let data = if let Input::Raw { source } = &plan.input {
-            let mut input = self.storage.raw_reader_uncached(source, false).await?;
-            crate::content::transfer::read_proofs(plan, &mut input.file, &resources).await?
+        let data = if let Input::Raw { source } = input.as_ref() {
+            let mut reader = self.storage.raw_reader_uncached(source, false).await?;
+            crate::content::transfer::read_spans(source, &spans, &mut reader.file, &resources)
+                .await?
         } else {
-            self.transfer_encoded(&plan.input, &memory).await?
+            self.transfer_encoded(&input, &memory, window).await?
         };
         let data: std::collections::BTreeMap<_, _> = data.into_iter().collect();
         let mut rows = Vec::new();
         let mut selected = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        for target in &plan.prepared.targets {
-            if target.reused || !seen.insert(target.chunk.id) {
-                continue;
-            }
+        for target in targets {
             let data = data
                 .get(&target.source)
                 .context("transfer source data missing")?;
@@ -357,10 +387,14 @@ impl App {
         }
         let target = self.storage.store_backend(plan.target.storage_id)?;
         self.storage.verify_raw_target(&target).await?;
+        let window = self.storage.transfer_packs.window(&plan.input)?;
         let payload = match &plan.input {
-            Input::Pack { pack, .. } => pack.payload_size()?,
-            Input::Chunk { chunk } => chunk.raw_size as usize,
             Input::Raw { .. } => crate::model::transfer::PROOF_BYTES,
+            input => crate::content::transfer::encoded_work(
+                input,
+                window.as_ref(),
+                self.transfer_batch_bytes(),
+            )?,
         };
         let memory = self.storage.pack_work(payload).await?;
         let mut file;
@@ -376,7 +410,7 @@ impl App {
                     .try_into()?,
             )
         } else {
-            let data = self.transfer_encoded(&plan.input, &memory).await?;
+            let data = self.transfer_encoded(&plan.input, &memory, window).await?;
             let hold = memory.clone();
             let cpu = self.storage.cpu.clone().acquire_owned().await?;
             let size = plan.target.size as usize;
@@ -477,7 +511,12 @@ impl App {
             }
             self.writable()?;
             let _cache = self.public_reads.changing();
-            self.replications.step(task).await
+            self.replications
+                .step(
+                    task,
+                    crate::model::transfer::BatchLimit::Local(self.transfer_batch_bytes()),
+                )
+                .await
         };
         #[cfg(feature = "fault-injection")]
         let result = crate::faults::defer(step).await?;
@@ -536,7 +575,7 @@ impl App {
                 .await?;
             input
                 .file
-                .seek(std::io::SeekFrom::Start(plan.checksum.object.offset))
+                .seek_range(plan.checksum.object.offset..plan.until)
                 .await?;
             let scanned = crate::content::transfer::scan(plan, &mut input.file, &resources).await?;
             input

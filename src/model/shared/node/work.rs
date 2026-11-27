@@ -810,7 +810,15 @@ impl NodeWork for Backend {
                         .await?
                 }
                 Some("replication") if task_type == "storage_migration" => {
-                    super::work_replication::offer(&mut tx, node, input.run, task, key).await?
+                    super::work_replication::offer(
+                        &mut tx,
+                        node,
+                        input.run,
+                        task,
+                        key,
+                        input.transfer_limit(),
+                    )
+                    .await?
                 }
                 _ if task_type == "sweep" => {
                     let storage = serde_json::from_value(detail["storage_id"].clone())?;

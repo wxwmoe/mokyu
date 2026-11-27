@@ -24,7 +24,7 @@ type Tx<'a> = Transaction<'a, MySql>;
 
 fn detail(run: &q::Run) -> serde_json::Value {
     json!({"operation":"replication","phase":run.phase_label(),"storage_id":run.storage_id,
-        "execution_mode":run.mode,"progress":run.progress.0,
+        "execution_mode":run.mode,"progress":run.progress.counts,
         "external":run.options.0.external(),"redundancy":run.redundancy_id.is_some(),"source_bucket":run.options.0.source_bucket,"target_bucket":run.options.0.target_bucket})
 }
 
@@ -40,7 +40,7 @@ pub(in super::super) async fn save(db: &mut Tx<'_>, run: &q::Run) -> Result<()> 
     )
     .execute(&mut **db)
     .await?;
-    q::task_progress(run.task_id, detail(run), run.progress.0.completed)
+    q::task_progress(run.task_id, detail(run), run.progress.counts.completed)
         .execute(&mut **db)
         .await?;
     Ok(())
@@ -334,7 +334,7 @@ impl ReplicationStore for Backend {
                 q::actor(id, principal).execute(&mut *db).await?;
                 q::resume(id).execute(&mut *db).await?;
                 run = load(&mut db, id).await?;
-                run.progress.0.verified = 0;
+                run.progress.counts.verified = 0;
                 q::task_state(id, "queued", None).execute(&mut *db).await?;
             }
             Command::Cancel => {
@@ -347,7 +347,11 @@ impl ReplicationStore for Backend {
         Ok(())
     }
 
-    async fn step(&self, task: Execution) -> Result<Step> {
+    async fn step(
+        &self,
+        task: Execution,
+        limit: crate::model::transfer::BatchLimit,
+    ) -> Result<Step> {
         let mut retries = 0;
         loop {
             let result = async {
@@ -356,8 +360,8 @@ impl ReplicationStore for Backend {
                 #[cfg(feature = "fault-injection")]
                 let boundary = run.boundary();
                 #[cfg(feature = "fault-injection")]
-                let completed = run.progress.0.completed;
-                let result = match step_in(&mut db, task, &mut run).await {
+                let completed = run.progress.counts.completed;
+                let result = match step_in(&mut db, task, &mut run, limit).await {
                     Err(err) if crate::model::error(&err) == Some(Error::RedundancyBacklog) => {
                         db.rollback().await?;
                         return Ok(Step::Continue);
@@ -371,7 +375,7 @@ impl ReplicationStore for Backend {
                     crate::faults::point(boundary).await;
                 }
                 #[cfg(feature = "fault-injection")]
-                if run.progress.0.completed > completed {
+                if run.progress.counts.completed > completed {
                     crate::faults::point("replication-published").await;
                 }
                 Ok(result)
@@ -615,8 +619,8 @@ async fn scan(db: &mut Tx<'_>, run: &mut q::Run) -> Result<()> {
         )
         .execute(&mut **db)
         .await?;
-        run.progress.0.discovered += 1;
-        run.progress.0.conflicts += i64::from(error.is_some());
+        run.progress.counts.discovered += 1;
+        run.progress.counts.conflicts += i64::from(error.is_some());
         run.cursor_key = Some(key);
     }
     run.phase = "plan".into();
@@ -648,9 +652,9 @@ async fn finish_item(
         .execute(&mut **db)
         .await?;
     match state {
-        "completed" => run.progress.0.completed += 1,
-        "skipped" => run.progress.0.skipped += 1,
-        "conflict" => run.progress.0.conflicts += 1,
+        "completed" => run.progress.counts.completed += 1,
+        "skipped" => run.progress.counts.skipped += 1,
+        "conflict" => run.progress.counts.conflicts += 1,
         _ => {}
     }
     Ok(())
@@ -904,27 +908,34 @@ async fn plan(db: &mut Tx<'_>, run: &mut q::Run) -> Result<()> {
     }
     if !units.is_empty() {
         let units = units.into_iter().collect::<Vec<_>>();
-        for (source_type, id) in &units {
-            if *source_type == "raw" {
-                q::raw(*id).fetch_one(&mut **db).await?.validate()?;
-            }
-        }
         let added = q::units(run.task_id, &units)
             .build()
             .execute(&mut **db)
             .await?
             .rows_affected() as i64;
-        if added > 0 {
-            for (source_type, id) in &units {
-                if *source_type == "raw" {
-                    q::protect_raw(*id).execute(&mut **db).await?;
-                }
+        let cross = run.source_storage()? != run.storage()?;
+        super::super::transfer_capture::raw(
+            db,
+            &raw,
+            added > 0,
+            if cross {
+                Some((run.task_id, run.read_storage()?))
+            } else {
+                None
+            },
+        )
+        .await?;
+        run.progress.counts.sources += added;
+        if cross {
+            super::super::transfer_capture::capture(db, run.task_id, run.read_storage()?, &chunks)
+                .await?;
+            if added > 0
+                && let Some(mut cleanup) =
+                    super::super::transfer_capture::unused(run.task_id, &units)
+            {
+                run.progress.counts.sources -=
+                    cleanup.build().execute(&mut **db).await?.rows_affected() as i64;
             }
-        }
-        run.progress.0.sources += added;
-        if run.source_storage()? != run.storage()? {
-            run.progress.0.sources -=
-                super::super::transactions::transfer::capture(db, run, &chunks, &raw).await? as i64;
         }
     }
     q::advance(
@@ -945,6 +956,7 @@ pub(in super::super) async fn verification(
     db: &mut Tx<'_>,
     task: Execution,
     run: &mut q::Run,
+    limit: crate::model::transfer::BatchLimit,
 ) -> Result<Step> {
     ensure!(run.phase == "verify", Error::OperationAborted);
     if run.options.0.external() {
@@ -965,11 +977,11 @@ pub(in super::super) async fn verification(
                 return Ok(Step::Scan(scan));
             }
             if unit.state == "copying" || (unit.state == "selected" && unit.source_type != "raw") {
-                return Ok(
-                    super::super::transactions::transfer::prepare(db, task, run, &mut unit)
-                        .await?
-                        .unwrap_or(Step::Continue),
-                );
+                return Ok(super::super::transactions::transfer::prepare(
+                    db, task, run, &mut unit, limit,
+                )
+                .await?
+                .unwrap_or(Step::Continue));
             }
             return Ok(Step::Continue);
         }
@@ -1018,7 +1030,7 @@ pub(in super::super) async fn verified(
             !current.pending_upload && model::same_source(source, &current),
             Error::SourceUnavailable
         );
-        run.progress.0.verified += q::verified(task.id, &current, run.generation)
+        run.progress.counts.verified += q::verified(task.id, &current, run.generation)
             .execute(&mut **db)
             .await?
             .rows_affected() as i64;
@@ -1050,12 +1062,12 @@ async fn publish(db: &mut Tx<'_>, task: Execution, run: &mut q::Run) -> Result<(
         run.phase = "complete".into();
         q::task_state(
             task.id,
-            if run.progress.0.conflicts == 0 {
+            if run.progress.counts.conflicts == 0 {
                 "completed"
             } else {
                 "failed"
             },
-            if run.progress.0.conflicts == 0 {
+            if run.progress.counts.conflicts == 0 {
                 None
             } else {
                 Some("replication_conflicts")
@@ -1266,7 +1278,7 @@ async fn publish(db: &mut Tx<'_>, task: Execution, run: &mut q::Run) -> Result<(
         q::finish_item(item.id, "completed", Some(candidate), None)
             .execute(&mut **db)
             .await?;
-        run.progress.0.completed += 1;
+        run.progress.counts.completed += 1;
         return Ok(());
     }
     let job = StorageMigration {

@@ -1474,6 +1474,7 @@ pub(crate) struct RemoteReader {
     etag: Option<String>,
     version: Option<String>,
     offset: u64,
+    end: u64,
     body: Option<futures_util::stream::BoxStream<'static, object_store::Result<Bytes>>>,
     buffered: Bytes,
     gets: Arc<std::sync::atomic::AtomicU64>,
@@ -1503,6 +1504,7 @@ impl RawFile {
             etag: meta.e_tag,
             version: meta.version,
             offset: 0,
+            end: meta.size,
             body: None,
             buffered: Bytes::new(),
             gets,
@@ -1524,6 +1526,7 @@ impl RawFile {
             etag: None,
             version: None,
             offset: 0,
+            end: size,
             body: None,
             buffered: Bytes::new(),
             gets,
@@ -1571,12 +1574,23 @@ impl RawFile {
                 };
                 ensure!(offset <= reader.size, IntegrityError::Length);
                 reader.offset = offset;
+                reader.end = reader.size;
                 reader.body = None;
                 reader.buffered = Bytes::new();
                 Ok(offset)
             }
         }
     }
+    pub(crate) async fn seek_range(&mut self, range: std::ops::Range<u64>) -> Result<()> {
+        ensure!(range.start <= range.end, IntegrityError::Length);
+        self.seek(std::io::SeekFrom::Start(range.start)).await?;
+        if let Self::Remote(reader) = self {
+            ensure!(range.end <= reader.size, IntegrityError::Length);
+            reader.end = range.end;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn read_exact(&mut self, mut output: &mut [u8]) -> Result<()> {
         while !output.is_empty() {
             let count = self.read(output).await?;
@@ -1601,11 +1615,11 @@ impl RawFile {
             }
             Self::Remote(reader) => reader,
         };
-        if output.is_empty() || reader.offset == reader.size {
+        if output.is_empty() || reader.offset == reader.end {
             return Ok(0);
         }
         if reader.body.is_none() {
-            let span = reader.offset..reader.size;
+            let span = reader.offset..reader.end;
             let result = reader
                 .backend
                 .get_opts(
@@ -1639,7 +1653,7 @@ impl RawFile {
                 .inspect_err(|error| reader.diagnostics.backend(error))
                 .map_err(remote_error)?;
             ensure!(
-                reader.buffered.len() as u64 <= reader.size - reader.offset,
+                reader.buffered.len() as u64 <= reader.end - reader.offset,
                 IntegrityError::Length
             );
         }

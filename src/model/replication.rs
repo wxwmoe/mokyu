@@ -275,7 +275,7 @@ pub(crate) struct Run {
     pub profile_revision: Option<i64>,
     pub phase: String,
     pub cursor_key: Option<String>,
-    pub progress: Json<Progress>,
+    pub progress: Json<Checkpoint>,
     pub generation: i64,
     pub state: String,
     pub error: Option<String>,
@@ -347,12 +347,40 @@ impl Run {
             },
             phase,
             options: self.options.0,
-            progress: self.progress.0,
+            progress: self.progress.0.counts,
             error: if waiting { None } else { self.error },
             captured: self.captured,
             sealed: self.sealed,
             redundancy_id: self.redundancy_id,
         }
+    }
+}
+
+pub(crate) const SOURCE_WINDOW_UNITS: i64 = 64;
+const SOURCE_WINDOW_SECONDS: i64 = 180;
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(crate) struct Checkpoint {
+    #[serde(flatten)]
+    pub counts: Progress,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_sources_at: Option<i64>,
+}
+
+impl Checkpoint {
+    pub(crate) fn can_reuse_sources(&mut self, units: i64, now: i64) -> bool {
+        if units == 0 {
+            self.release_sources_at = None;
+            return true;
+        }
+        let latest = now.saturating_add(SOURCE_WINDOW_SECONDS);
+        let deadline = *self.release_sources_at.get_or_insert(latest);
+        units < SOURCE_WINDOW_UNITS && now < deadline && deadline <= latest
+    }
+
+    pub(crate) fn sources_released(&mut self) {
+        self.release_sources_at = None;
+        self.counts.releasing_sources = false;
     }
 }
 
@@ -366,6 +394,8 @@ pub(crate) struct Progress {
     pub conflicts: i64,
     pub sources: i64,
     pub verified: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub releasing_sources: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -441,7 +471,11 @@ pub(crate) trait ReplicationStore: Send + Sync {
         limit: i64,
     ) -> Result<Vec<Item>>;
     async fn command(&self, principal: &Principal, id: Uuid, command: Command) -> Result<()>;
-    async fn step(&self, task: Execution) -> Result<Step>;
+    async fn step(
+        &self,
+        task: Execution,
+        limit: crate::model::transfer::BatchLimit,
+    ) -> Result<Step>;
     async fn native_source(
         &self,
         task: Execution,
@@ -510,6 +544,25 @@ pub(crate) fn matches_scan_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_windows_survive_restart_and_bound_reuse() {
+        let progress = serde_json::to_value(Progress::default()).unwrap();
+        let mut checkpoint: Checkpoint = serde_json::from_value(progress.clone()).unwrap();
+        assert!(checkpoint.can_reuse_sources(0, 100));
+        assert_eq!(serde_json::to_value(&checkpoint).unwrap(), progress);
+        assert!(checkpoint.can_reuse_sources(1, 100));
+        let saved = serde_json::to_value(checkpoint).unwrap();
+        let mut restored: Checkpoint = serde_json::from_value(saved).unwrap();
+        assert!(
+            restored.can_reuse_sources(SOURCE_WINDOW_UNITS - 1, 100 + SOURCE_WINDOW_SECONDS - 1)
+        );
+        assert!(!restored.can_reuse_sources(1, 100 + SOURCE_WINDOW_SECONDS));
+        assert!(!restored.can_reuse_sources(1, 90));
+        restored.sources_released();
+        assert_eq!(serde_json::to_value(&restored).unwrap(), progress);
+        assert!(!restored.can_reuse_sources(SOURCE_WINDOW_UNITS, 200));
+    }
 
     #[test]
     fn raw_upload_can_change_medium_only_before_a_scan() {

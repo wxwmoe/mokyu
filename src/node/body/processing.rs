@@ -34,7 +34,7 @@ impl Reader {
             self.diagnostics.clone(),
         )
         .await?;
-        file.seek(std::io::SeekFrom::Start(plan.checksum.object.offset))
+        file.seek_range(plan.checksum.object.offset..plan.until)
             .await?;
         crate::content::transfer::scan(plan, &mut file, &resources).await
     }

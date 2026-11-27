@@ -121,6 +121,11 @@ impl Worker {
             let held = self.cache.snapshot();
             let operation = Uuid::now_v7();
             let input = wire::WorkRequest {
+                transfer_memory_mib: self
+                    .node
+                    .budget
+                    .get()
+                    .map(|budget| budget.pack_memory_units),
                 run: Some(snapshot.lease.run.clone()),
                 operation_id: operation.to_string(),
                 completion_json: completion

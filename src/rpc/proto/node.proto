@@ -359,6 +359,7 @@ message WorkRequest {
   uint32 class = 4;
   uint32 max_items = 5;
   repeated Cached cached = 6;
+  optional uint32 transfer_memory_mib = 7;
 }
 
 message WorkReply {

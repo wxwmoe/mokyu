@@ -164,7 +164,9 @@ pub(crate) async fn bounded(
         op: Option<&Attempt>,
     ) -> Result<Vec<u8>> {
         let options = GetOptions {
-            range: span.map(|(range, _)| GetRange::Bounded(range.clone())),
+            range: span.and_then(|(range, total)| {
+                (range.start != 0 || range.end != *total).then(|| GetRange::Bounded(range.clone()))
+            }),
             ..Default::default()
         };
         let open = async { Ok(store.get_opts(key, options).await?) };
@@ -227,6 +229,36 @@ pub(crate) async fn bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn whole_reads_check_the_recorded_length() -> Result<()> {
+        use object_store::ObjectStoreExt;
+        let store = object_store::memory::InMemory::new();
+        let key = Path::from("example");
+        store
+            .put(&key, bytes::Bytes::from_static(b"abcd").into())
+            .await?;
+        for expected in [3, 5] {
+            let error = bounded(
+                &store,
+                &key,
+                expected as usize,
+                Some((0..expected, expected)),
+                None,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(
+                error.downcast_ref(),
+                Some(crate::content::codec::IntegrityError::Length)
+            ));
+        }
+        assert_eq!(
+            bounded(&store, &key, 4, Some((0..4, 4)), None).await?,
+            b"abcd"
+        );
+        Ok(())
+    }
+
     #[test]
     fn sdk_and_foreground_share_one_extra_wire_attempt() {
         let budget = Recovery::new(Duration::from_secs(30));

@@ -1,4 +1,4 @@
--- Generated from the complete sqlite migration chain through 20261125214200.
+-- Generated from the complete sqlite migration chain through 20261127184900.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 PRAGMA defer_foreign_keys = ON;
@@ -2313,7 +2313,7 @@ CREATE TABLE transfer_members (
     task_id BLOB NOT NULL REFERENCES transfer_runs(task_id) ON DELETE CASCADE,
     source_chunk INTEGER NOT NULL REFERENCES chunks(id),
     source_offset BIGINT NOT NULL CHECK (source_offset>=0),
-    length INT NOT NULL CHECK (length>0),
+    length INT NOT NULL CHECK (length>0), decoded_offset BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id,source_chunk),
     UNIQUE (unit_id,source_offset)
 );
@@ -2359,7 +2359,8 @@ CREATE TABLE "transfer_sources" (
     source_encoding INTEGER REFERENCES chunk_encodings(encoding_id),
     source_pack INTEGER REFERENCES packs(id),
     source_raw INTEGER REFERENCES raw_sources(id),
-    UNIQUE (task_id,source_type,source_id)
+    batch_no BIGINT NOT NULL DEFAULT 0,
+    UNIQUE (task_id,source_type,source_id,batch_no)
 );
 
 CREATE TABLE transfer_spans (
@@ -2939,7 +2940,7 @@ CREATE INDEX transfer_sources_protection ON transfer_sources(source_type,source_
 
 CREATE INDEX transfer_sources_raw ON transfer_sources(source_raw);
 
-CREATE INDEX transfer_sources_work ON transfer_sources(task_id,state,id);
+CREATE INDEX transfer_sources_work ON transfer_sources(task_id,state,source_type,source_id,batch_no) WHERE state<>'ready';
 
 CREATE INDEX transfer_subscriptions_bucket ON transfer_subscriptions(bucket_id) WHERE active;
 

@@ -78,9 +78,9 @@ pub(in super::super) async fn finished(
         .execute(&mut **db)
         .await?;
     match result.status.as_str() {
-        "completed" => run.progress.0.completed += 1,
-        "skipped" => run.progress.0.skipped += 1,
-        "conflict" => run.progress.0.conflicts += 1,
+        "completed" => run.progress.counts.completed += 1,
+        "skipped" => run.progress.counts.skipped += 1,
+        "conflict" => run.progress.counts.conflicts += 1,
         _ => {}
     }
     Ok(())
@@ -135,7 +135,7 @@ pub(in super::super) async fn prepare(
             "complete"
         }
         .into();
-        let conflicts = run.phase == "complete" && run.progress.0.conflicts > 0;
+        let conflicts = run.phase == "complete" && run.progress.counts.conflicts > 0;
         q::task_state(
             run.task_id,
             if conflicts { "failed" } else { "completed" },
@@ -272,7 +272,7 @@ pub(in super::super) async fn complete(
         r::insert(item, &State::default())
             .execute(&mut **db)
             .await?;
-        run.progress.0.discovered += 1;
+        run.progress.counts.discovered += 1;
     }
     ensure!(
         next.is_none() || !keys.is_empty() && *next != run.cursor_key,
@@ -362,7 +362,7 @@ async fn scan_native(db: &mut Tx<'_>, run: &mut Run) -> Result<()> {
             .execute(&mut **db)
             .await?;
         run.cursor_key = Some(key);
-        run.progress.0.discovered += 1;
+        run.progress.counts.discovered += 1;
     }
     run.phase = "verify".into();
     Ok(())
@@ -409,14 +409,15 @@ pub(in super::super) async fn preflight(
             end > entry.position_bytes && end <= entry.snapshot.0.size,
             Error::SourceUnavailable
         );
-        q::units(
-            run.task_id,
-            &ids.iter().map(|id| ("raw", *id)).collect::<Vec<_>>(),
-        )
-        .build()
-        .execute(&mut **db)
-        .await?;
-        transfer::capture(db, run, &[], &ids).await?;
+        ids.sort_unstable();
+        ids.dedup();
+        let units: Vec<_> = ids.iter().map(|id| ("raw", *id)).collect();
+        q::units(run.task_id, &units)
+            .build()
+            .execute(&mut **db)
+            .await?;
+        let storage = run.read_storage()?;
+        super::super::transfer_capture::raw(db, &ids, false, Some((run.task_id, storage))).await?;
         q::advance(item, &entry.state, end)
             .execute(&mut **db)
             .await?;

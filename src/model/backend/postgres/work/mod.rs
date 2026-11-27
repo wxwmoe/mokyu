@@ -142,6 +142,7 @@ fn cleared_work_cannot_be_replayed_as_an_empty_assignment() -> Result<()> {
         credential: String::new(),
     };
     let input = work::Exchange {
+        transfer_memory_mib: None,
         protected: vec![],
         run: Run {
             boot: Uuid::new_v4(),
@@ -1318,8 +1319,13 @@ pub(crate) async fn exchange(
             } else if policy == "storage_migration" && detail["operation"] == "replication" {
                 let execution = Execution { id: task, token };
                 let mut run = transactions::replication::owned(&mut tx, execution).await?;
-                let step =
-                    transactions::replication::verification(&mut tx, execution, &mut run).await?;
+                let step = transactions::replication::verification(
+                    &mut tx,
+                    execution,
+                    &mut run,
+                    input.transfer_limit(),
+                )
+                .await?;
                 if matches!(step, Step::Continue) {
                     if run.phase == "publish" {
                         queries::notify_work(task).execute(&mut *tx).await?;
@@ -1527,18 +1533,8 @@ pub(crate) async fn exchange(
                         Step::Scan(value) => Some((work::Plan::ScanTransfer(value), vec![])),
                         Step::Raw(copy) => {
                             copy.validate()?;
-                            let block = match &copy.input {
-                                crate::model::transfer::Input::Chunk { chunk } => {
-                                    chunk.block_key_id
-                                }
-                                crate::model::transfer::Input::Pack { pack, .. } => {
-                                    pack.block_key_id
-                                }
-                                crate::model::transfer::Input::Raw { .. } => None,
-                            };
-                            let keys =
-                                rewrite::keys(&mut tx, &block.into_iter().collect::<Vec<_>>(), key)
-                                    .await?;
+                            let blocks: Vec<_> = copy.input.block_keys().into_iter().collect();
+                            let keys = rewrite::keys(&mut tx, &blocks, key).await?;
                             let plan = work::Plan::RawTransfer {
                                 storage,
                                 transfer: Box::new(copy),

@@ -17,21 +17,46 @@ impl Reader {
         keys: Arc<BTreeMap<Uuid, codec::Key>>,
         input: &crate::model::transfer::Input,
         memory: &Arc<OwnedSemaphorePermit>,
+        window: Option<crate::content::transfer::Window>,
+        batch_bytes: u32,
     ) -> Result<Vec<(Id, Bytes)>> {
         use crate::model::transfer::Input;
-        let (path, bound) = match input {
-            Input::Chunk { chunk } => (
-                crate::storage::location::Layout::S3.chunk(chunk.address()),
-                codec::MAX_FILE,
-            ),
-            Input::Pack { pack, .. } => (
-                crate::storage::location::Layout::S3.pack(pack.address()),
-                pack.payload_size()? + 16,
-            ),
+        let bound = crate::content::transfer::encoded_length(input)?;
+        let path = match input {
+            Input::Chunk { chunk } => crate::storage::location::Layout::S3.chunk(chunk.address()),
+            Input::Pack { pack, .. } => crate::storage::location::Layout::S3.pack(pack.address()),
             Input::Raw { .. } => unreachable!(),
         };
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        let bytes = read_bounded(source.store.backend.as_ref(), &path, bound).await?;
+        let verified = self.transfer_packs.clone();
+        let bytes = if crate::content::transfer::stream_pack(input, window.as_ref(), batch_bytes)? {
+            let mut file = RawFile::immutable(
+                source.store.backend.clone(),
+                path.clone(),
+                bound as u64,
+                self.gets.clone(),
+                self.diagnostics.clone(),
+            );
+            let resources = crate::content::transfer::Resources {
+                cpu: self.cpu.clone(),
+                memory: memory.clone(),
+            };
+            verified
+                .stream(input, window.as_ref(), &mut file, &resources)
+                .await?
+        } else {
+            crate::content::transfer::read_encoded(window.as_ref(), bound, |span| {
+                self.gets.fetch_add(1, Ordering::Relaxed);
+                crate::storage::read_retry::bounded(
+                    source.store.backend.as_ref(),
+                    &path,
+                    bound,
+                    Some(span),
+                    None,
+                )
+            })
+            .await?
+            .into()
+        };
         let input = input.clone();
         let pool = self.pool.clone();
         let secrets = keys.clone();
@@ -40,7 +65,14 @@ impl Reader {
         let (data, _memory) = tokio::task::spawn_blocking(move || {
             let _cpu = cpu;
             Ok::<_, anyhow::Error>((
-                crate::content::transfer::decode(&input, bytes, secrets.as_ref(), &pool)?,
+                crate::content::transfer::decode(
+                    &input,
+                    bytes,
+                    &verified,
+                    window,
+                    secrets.as_ref(),
+                    &pool,
+                )?,
                 hold,
             ))
         })
@@ -63,17 +95,22 @@ impl Reader {
             "transfer source storage differs"
         );
         let attempts = layout(&batch)?;
-        let payload = match &work.input {
-            Input::Pack { pack, .. } => pack.payload_size()? as u64 + 16,
-            Input::Raw { source } => {
-                let (start, end) = crate::model::transfer::chunk_span_bounds(source, &work.spans)?;
-                end - start
-            }
-            Input::Chunk { chunk } => chunk.file_size()? as u64,
-        };
+        let (input, spans) = crate::model::transfer::select_sources(
+            &work.input,
+            &work.spans,
+            work.targets.iter().map(|t| t.0),
+        );
         let config = target.profile.compression_config("0s");
-        let units = (payload.saturating_mul(4) + self.workspace.max(config.workspace_bytes()?))
-            .div_ceil(1024 * 1024);
+        let workspace = self.workspace.max(config.workspace_bytes()?);
+        let batch_bytes = crate::model::transfer::batch_bytes(self.pack_units, workspace);
+        let window = self.transfer_packs.window(&input)?;
+        let payload = match input.as_ref() {
+            Input::Raw { source } => crate::model::transfer::selected_span_bytes(source, &spans)?,
+            input => {
+                crate::content::transfer::encoded_work(input, window.as_ref(), batch_bytes)? as u64
+            }
+        };
+        let units = (payload.saturating_mul(4) + workspace).div_ceil(1024 * 1024);
         ensure!(
             units <= u64::from(self.pack_units),
             "transfer exceeds node memory budget"
@@ -81,7 +118,7 @@ impl Reader {
         let memory = Arc::new(self.acquire(&self.packs, units as u32).await?);
         let _io = self.acquire(&self.io, 1).await?;
         source.store.verify().await?;
-        let data = if let Input::Raw { source: raw } = &work.input {
+        let data = if let Input::Raw { source: raw } = input.as_ref() {
             ensure!(
                 raw.medium == "shared" && !raw.pending_upload,
                 codec::IntegrityError::RawMetadata
@@ -97,9 +134,9 @@ impl Reader {
                 cpu: self.cpu.clone(),
                 memory: memory.clone(),
             };
-            crate::content::transfer::read_spans(raw, &work.spans, &mut file, &resources).await?
+            crate::content::transfer::read_spans(raw, &spans, &mut file, &resources).await?
         } else {
-            self.transfer_encoded(&source, keys.clone(), &work.input, &memory)
+            self.transfer_encoded(&source, keys.clone(), &input, &memory, window, batch_bytes)
                 .await?
         };
         let data: BTreeMap<_, _> = data.into_iter().collect();

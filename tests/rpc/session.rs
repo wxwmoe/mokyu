@@ -86,6 +86,7 @@ async fn node_sessions_push_reports_and_close() -> Result<()> {
         })],
     };
     let mut input = wire::WorkRequest {
+        transfer_memory_mib: None,
         run: Some(run.clone()),
         operation_id: Uuid::now_v7().to_string(),
         completion_json: Some(serde_json::to_vec(&completion)?),

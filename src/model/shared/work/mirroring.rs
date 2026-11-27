@@ -68,6 +68,7 @@ impl Backend {
             return Ok(None);
         };
         let input = work::Exchange {
+            transfer_memory_mib: None,
             protected: vec![],
             run,
             operation: id,

@@ -25,6 +25,10 @@ mod storage_repair;
 mod storage_runs;
 #[path = "../../shared/time_recovery.rs"]
 mod time_recovery;
+#[path = "../../shared/transfer_capture.rs"]
+mod transfer_capture;
+#[path = "../../shared/transfer_projection.rs"]
+mod transfer_projection;
 #[path = "../../shared/upload_staging.rs"]
 mod upload_staging;
 pub(crate) const USER_LOCK: i64 = 734922709851002;

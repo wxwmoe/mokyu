@@ -1,3 +1,6 @@
+mod packs;
+pub(crate) use packs::{Encoded, VerifiedPacks, Window, read_encoded, stream_pack};
+
 use crate::storage::raw::RawFile;
 use crate::{
     content::codec,
@@ -20,7 +23,7 @@ pub(crate) async fn read_range(
 ) -> Result<bytes::Bytes> {
     plan.validate()?;
     input
-        .seek(std::io::SeekFrom::Start(plan.proof.offset))
+        .seek_range(plan.proof.offset..plan.proof.offset + u64::from(plan.proof.size))
         .await?;
     let mut data = vec![0; plan.proof.size as usize];
     input.read_exact(&mut data).await?;
@@ -40,75 +43,113 @@ pub(crate) async fn read_range(
     Ok(data.slice(start..start + plan.length as usize))
 }
 
-pub(crate) async fn read_proofs(
-    plan: &crate::model::transfer::Copy,
-    input: &mut RawFile,
-    resources: &Resources,
-) -> Result<Vec<(crate::model::Id, bytes::Bytes)>> {
-    plan.validate()?;
-    let crate::model::transfer::Input::Raw { source } = &plan.input else {
-        anyhow::bail!("proof reads require a raw source");
-    };
-    read_spans(source, &plan.prepared.spans, input, resources).await
-}
-
 pub(crate) async fn read_spans(
     source: &crate::model::raw::RawSource,
     spans: &[crate::model::transfer::Span],
     input: &mut RawFile,
     resources: &Resources,
 ) -> Result<Vec<(crate::model::Id, bytes::Bytes)>> {
-    let (start, _) = crate::model::transfer::chunk_span_bounds(source, spans)?;
-    input.seek(std::io::SeekFrom::Start(start)).await?;
+    crate::model::transfer::selected_span_bytes(source, spans)?;
     let mut result = Vec::with_capacity(spans.len());
-    for span in spans {
-        let mut data = vec![0; span.size as usize];
-        input.read_exact(&mut data).await?;
-        let cpu = resources.cpu.clone().acquire_owned().await?;
-        let memory = resources.memory.clone();
-        let hash = span.hash.clone();
-        let (data, _memory) = tokio::task::spawn_blocking(move || {
-            let _cpu = cpu;
-            ensure!(
-                blake3::hash(&data).as_bytes().as_slice() == hash,
-                codec::IntegrityError::Hash
-            );
-            Ok::<_, anyhow::Error>((bytes::Bytes::from(data), memory))
-        })
-        .await??;
-        result.push((span.id, data));
+    for group in spans.chunk_by(|a, b| a.offset + u64::from(a.size) == b.offset) {
+        let last = &group[group.len() - 1];
+        input
+            .seek_range(group[0].offset..last.offset + u64::from(last.size))
+            .await?;
+        for span in group {
+            let mut data = vec![0; span.size as usize];
+            input.read_exact(&mut data).await?;
+            let cpu = resources.cpu.clone().acquire_owned().await?;
+            let memory = resources.memory.clone();
+            let hash = span.hash.clone();
+            let (data, _memory) = tokio::task::spawn_blocking(move || {
+                let _cpu = cpu;
+                ensure!(
+                    blake3::hash(&data).as_bytes().as_slice() == hash,
+                    codec::IntegrityError::Hash
+                );
+                Ok::<_, anyhow::Error>((bytes::Bytes::from(data), memory))
+            })
+            .await??;
+            result.push((span.id, data));
+        }
     }
     Ok(result)
 }
 
+pub(crate) fn encoded_length(input: &crate::model::transfer::Input) -> Result<usize> {
+    use crate::model::transfer::Input;
+    match input {
+        Input::Chunk { chunk } => chunk.file_size(),
+        Input::Pack { pack, .. } => Ok(pack
+            .stored_size
+            .context(codec::IntegrityError::Length)?
+            .try_into()?),
+        Input::Raw { .. } => anyhow::bail!("raw transfers require bounded proof reads"),
+    }
+}
+
+pub(crate) fn encoded_work(
+    input: &crate::model::transfer::Input,
+    window: Option<&Window>,
+    batch_bytes: u32,
+) -> Result<usize> {
+    use crate::model::transfer::Input;
+    let count = match input {
+        Input::Chunk { .. } => 1,
+        Input::Pack { members, .. } => members.len(),
+        Input::Raw { .. } => anyhow::bail!("raw transfers require bounded proof reads"),
+    };
+    let stored = if stream_pack(input, window, batch_bytes)? {
+        packs::STREAM_BYTES
+    } else {
+        match window {
+            Some(window) => window.bytes(),
+            None => encoded_length(input)?,
+        }
+    };
+    let plain = usize::try_from(input.size()?)?;
+    Ok(stored.max(plain + count * 16 + crate::content::pack::frame::HEADER.len()))
+}
+
 pub(crate) fn decode(
     input: &crate::model::transfer::Input,
-    data: Vec<u8>,
+    data: impl Into<Encoded>,
+    verified: &VerifiedPacks,
+    window: Option<Window>,
     keys: &dyn codec::KeySource,
     pool: &crate::content::compression::Pool,
 ) -> Result<Vec<(crate::model::Id, bytes::Bytes)>> {
     use crate::model::transfer::Input;
     input.validate()?;
+    let data = match data.into() {
+        Encoded::File(data) => data,
+        Encoded::Members(bodies) => {
+            let Input::Pack { pack, members } = input else {
+                anyhow::bail!("expected packed members")
+            };
+            pack.validate(keys)?;
+            ensure!(members.len() == bodies.len(), codec::IntegrityError::Length);
+            return members
+                .iter()
+                .zip(bodies)
+                .map(|(member, bytes)| {
+                    let entry = member.entry()?;
+                    let plain = crate::content::pack::frame::decode_entry(
+                        pack, &entry, bytes, keys, pool, true,
+                    )?;
+                    Ok((member.id, plain))
+                })
+                .collect();
+        }
+    };
     match input {
         Input::Chunk { chunk } => {
             codec::validate_metadata(chunk, keys)?;
             let (bytes, _) = codec::decode_read(chunk, data, keys, 0, pool, true)?;
             Ok(vec![(chunk.id, bytes::Bytes::copy_from_slice(&bytes))])
         }
-        Input::Pack { pack, members } => {
-            pack.validate(keys)?;
-            let entries = members
-                .iter()
-                .map(|m| m.entry())
-                .collect::<Result<Vec<_>>>()?;
-            let decoded =
-                crate::content::pack::decode_index(pack, data, &entries, keys, pool, true)?;
-            members
-                .iter()
-                .zip(&entries)
-                .map(|(m, e)| Ok((m.id, decoded.chunk(&e.chunk(pack)?)?)))
-                .collect()
-        }
+        Input::Pack { pack, members } => verified.decode(pack, members, data, window, keys, pool),
         Input::Raw { .. } => anyhow::bail!("raw transfers require bounded proof reads"),
     }
 }
@@ -280,11 +321,29 @@ mod tests {
     use md5_checkpoint::Md5;
     use uuid::Uuid;
 
+    async fn read_proofs(
+        plan: &crate::model::transfer::Copy,
+        input: &mut RawFile,
+        resources: &Resources,
+    ) -> Result<Vec<(crate::model::Id, bytes::Bytes)>> {
+        plan.validate()?;
+        let crate::model::transfer::Input::Raw { source } = &plan.input else {
+            anyhow::bail!("proof reads require a raw source");
+        };
+        let (_, spans) = crate::model::transfer::select_sources(
+            &plan.input,
+            &plan.prepared.spans,
+            plan.missing_targets().map(|t| t.source),
+        );
+        read_spans(source, &spans, input, resources).await
+    }
+
     #[test]
     fn selected_pack_members_keep_native_ids_and_validate_the_source() -> Result<()> {
         use crate::content::{compression, pack};
         use crate::model::transfer::{Input, Member};
         let pool = compression::Pool::new(Default::default(), 1)?;
+        let verified = VerifiedPacks::default();
         for algorithm in ["none", "aes-256-gcm", "chacha20-poly1305"] {
             let storage = Uuid::now_v7();
             let key_id = Uuid::now_v7();
@@ -371,7 +430,7 @@ mod tests {
                 pack: packed.clone(),
                 members: members.clone(),
             };
-            let copied = decode(&input, data.clone(), &keys, &pool)?;
+            let copied = decode(&input, data.clone(), &verified, None, &keys, &pool)?;
             assert_eq!(
                 copied,
                 vec![
@@ -385,7 +444,7 @@ mod tests {
             );
             let mut corrupted = data.clone();
             *corrupted.last_mut().unwrap() ^= 1;
-            assert!(decode(&input, corrupted, &keys, &pool).is_err());
+            assert!(decode(&input, corrupted, &verified, None, &keys, &pool).is_err());
             let mut wrong = members.clone();
             if algorithm == "none" {
                 wrong[0].hash = chunks[1].0.hash.clone();
@@ -399,6 +458,8 @@ mod tests {
                         members: wrong
                     },
                     data.clone(),
+                    &verified,
+                    None,
                     &keys,
                     &pool
                 )
@@ -413,6 +474,8 @@ mod tests {
                         members: wrong
                     },
                     data,
+                    &verified,
+                    None,
                     &keys,
                     &pool
                 )
@@ -628,6 +691,13 @@ mod tests {
                 .await
                 .is_err()
         );
+        copying.prepared.targets[0].reused = true;
+        let mut earlier = bytes.clone();
+        earlier[15] ^= 1;
+        let required = read_proofs(&copying, &mut file(&earlier), &resources).await?;
+        assert_eq!(required.len(), 1);
+        assert_eq!(required[0].1, bytes[2061..4109]);
+        copying.prepared.targets[0].reused = false;
         copying.prepared.targets[1].offset += 1;
         assert!(copying.validate().is_err());
         copying.prepared.targets[1].offset -= 1;

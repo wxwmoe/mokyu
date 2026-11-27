@@ -371,6 +371,7 @@ pub(crate) struct Completion {
 }
 
 pub(crate) struct Exchange {
+    pub transfer_memory_mib: Option<u32>,
     pub protected: Vec<super::Id>,
     pub run: Run,
     pub operation: Uuid,
@@ -396,9 +397,14 @@ pub(crate) struct ReadTransfer {
 }
 
 impl Exchange {
+    pub(crate) fn transfer_limit(&self) -> super::transfer::BatchLimit {
+        super::transfer::BatchLimit::Worker(self.transfer_memory_mib)
+    }
+
     pub(crate) fn hash(&self) -> Result<Vec<u8>> {
         ensure!(
-            self.class <= 2
+            self.transfer_memory_mib != Some(0)
+                && self.class <= 2
                 && (self.max_items <= MAX_ITEMS
                     && (self.max_items > 0 || self.completion.is_some())),
             "invalid work bounds"
@@ -499,6 +505,7 @@ mod tests {
     #[test]
     fn exchange_identity_covers_results_and_limits() -> Result<()> {
         let mut input = Exchange {
+            transfer_memory_mib: None,
             protected: vec![],
             run: Run {
                 boot: Uuid::new_v4(),

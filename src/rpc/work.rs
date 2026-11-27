@@ -9,6 +9,7 @@ pub(super) fn exchange(input: wire::WorkRequest) -> Result<work::Exchange, Statu
         return Err(invalid());
     }
     let value = work::Exchange {
+        transfer_memory_mib: input.transfer_memory_mib,
         protected: vec![],
         run: read::run(input.run)?,
         operation: super::uuid(&input.operation_id)?,
@@ -91,6 +92,7 @@ mod tests {
     #[test]
     fn large_results_require_a_bounded_pack_or_external_transfer() {
         let request = |outcomes| wire::WorkRequest {
+            transfer_memory_mib: None,
             run: Some(wire::Run {
                 boot_id: Uuid::new_v4().to_string(),
                 fence: Uuid::new_v4().to_string(),

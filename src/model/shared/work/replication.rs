@@ -32,9 +32,10 @@ pub(super) async fn offer(
     session: Run,
     task: Execution,
     key: &Key,
+    limit: crate::model::transfer::BatchLimit,
 ) -> Result<Option<(work::Plan, Vec<u8>)>> {
     let mut step = sqlx::Acquire::begin(&mut **tx).await?;
-    match prepare(&mut step, node, session, task, key).await {
+    match prepare(&mut step, node, session, task, key, limit).await {
         Ok(offer) => {
             step.commit().await?;
             Ok(offer)
@@ -68,12 +69,13 @@ async fn prepare(
     session: Run,
     task: Execution,
     key: &Key,
+    limit: crate::model::transfer::BatchLimit,
 ) -> Result<Option<(work::Plan, Vec<u8>)>> {
     let mut run = replication::owned(tx, task).await?;
     // External transfers can advance several metadata steps before the next S3 request.
     let mut remaining = 4;
     let step = loop {
-        let step = replication::step_in(tx, task, &mut run).await?;
+        let step = replication::step_in(tx, task, &mut run, limit).await?;
         replication::save(tx, &run).await?;
         remaining -= 1;
         if remaining == 0
@@ -140,14 +142,8 @@ async fn prepare(
             copy.validate()?;
             let storage = copy.target.storage_id;
             let source = copy.input.storage()?;
-            let block = match &copy.input {
-                crate::model::transfer::Input::Chunk { chunk } => chunk.block_key_id,
-                crate::model::transfer::Input::Pack { pack, .. } => pack.block_key_id,
-                crate::model::transfer::Input::Raw { .. } => None,
-            };
-            let keys =
-                queries::pack_work::keys(&mut **tx, &block.into_iter().collect::<Vec<_>>(), key)
-                    .await?;
+            let blocks: Vec<_> = copy.input.block_keys().into_iter().collect();
+            let keys = queries::pack_work::keys(&mut **tx, &blocks, key).await?;
             (
                 work::Plan::RawTransfer {
                     storage,

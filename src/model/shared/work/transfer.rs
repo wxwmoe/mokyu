@@ -1,7 +1,7 @@
 use super::{packing, queries, rewrite, transactions};
 use crate::model::{
     node_pack as wire,
-    transfer::{Copy, Input, Work},
+    transfer::{Copy, Work},
 };
 use crate::{
     config,
@@ -96,17 +96,8 @@ pub(in super::super) async fn prepare(
     }
     packing::reserve_outputs(db, task.id, copy.storage, &mut batch).await?;
     let work = Work::from_copy(copy, &batch)?;
-    let mut blocks = BTreeSet::new();
+    let mut blocks = work.input.block_keys();
     blocks.extend(policy.block_key_id);
-    match &copy.input {
-        Input::Chunk { chunk } => blocks.extend(chunk.block_key_id),
-        Input::Pack { members, .. } => blocks.extend(
-            members
-                .iter()
-                .filter_map(|m| m.position.encoding.block_key_id),
-        ),
-        Input::Raw { .. } => {}
-    }
     let keys = rewrite::keys(db, &blocks.into_iter().collect::<Vec<_>>(), key).await?;
     Ok(Some(Prepared { work, batch, keys }))
 }

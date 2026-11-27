@@ -384,7 +384,7 @@ pub(super) async fn commit_conversion_batch_in(
         .execute(&mut **tx)
         .await?;
     }
-    require_sources(tx, Some(candidate), &[]).await?;
+    require_sources(tx, None, &produced).await?;
     let end = rows.last().unwrap().offset_bytes + i64::from(rows.last().unwrap().chunk.raw_size);
     queries::resize_writing_stream(candidate, end)
         .execute(&mut **tx)

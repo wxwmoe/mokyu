@@ -1,6 +1,6 @@
 use crate::{
     authorization::Principal,
-    model::replication::{self, Permissions, Progress, external::Connection},
+    model::replication::{self, Checkpoint, Permissions, Progress, external::Connection},
 };
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -339,7 +339,7 @@ pub(crate) struct Row {
     pub revision: i64,
     pub state: String,
     pub reconciled_at: Option<DateTime<Utc>>,
-    pub progress: sqlx::types::Json<Progress>,
+    pub progress: sqlx::types::Json<Checkpoint>,
     pub task_state: String,
     pub error: Option<String>,
     pub pending: i64,
@@ -356,7 +356,7 @@ impl Row {
             _ if self.task_state == "failed" || self.error.is_some() && self.pending > 0 => {
                 Status::Failed
             }
-            _ if self.progress.0.conflicts > 0 => Status::Lagging,
+            _ if self.progress.counts.conflicts > 0 => Status::Lagging,
             "idle" if self.pending == 0 && self.reconciled_at.is_some() => Status::Healthy,
             "preparing" | "active" if self.reconciled_at.is_none() => Status::Backfilling,
             "reconciling" => Status::Reconciling,
@@ -371,7 +371,7 @@ impl Row {
             settings: self.settings.0,
             revision: self.revision,
             status,
-            progress: self.progress.0,
+            progress: self.progress.0.counts,
             pending: self.pending,
             queued_keys: self.queued_keys,
             confirmed,
