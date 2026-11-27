@@ -175,9 +175,16 @@ pub(crate) struct UploadPin {
     pub staging_object_key: String,
 }
 
+pub(crate) struct UploadRelease {
+    pub(super) id: Uuid,
+    pub(super) destination: Option<Uuid>,
+    pub(super) pin: Arc<UploadPin>,
+}
+
 #[derive(Default)]
 pub(super) struct UploadPins {
-    pub files: HashMap<Uuid, (Id, UploadPin)>,
+    pub files: HashMap<Uuid, (Id, Arc<UploadPin>)>,
+    destinations: HashMap<Uuid, Option<Uuid>>,
     pub chunks: HashMap<Id, usize>,
 }
 
@@ -185,10 +192,21 @@ impl UploadPins {
     pub fn insert(&mut self, file: Uuid, chunk: Id, pin: UploadPin) {
         self.remove(&file);
         *self.chunks.entry(chunk).or_default() += 1;
-        self.files.insert(file, (chunk, pin));
+        self.files.insert(file, (chunk, Arc::new(pin)));
+    }
+
+    pub fn release(&mut self, id: Uuid, destination: Option<Uuid>) -> Option<UploadRelease> {
+        let pin = self.files.get(&id)?.1.clone();
+        let destination = *self.destinations.entry(id).or_insert(destination);
+        Some(UploadRelease {
+            id,
+            destination,
+            pin,
+        })
     }
 
     pub fn remove(&mut self, file: &Uuid) {
+        self.destinations.remove(file);
         if let Some((chunk, _)) = self.files.remove(file) {
             let count = self.chunks.get_mut(&chunk).unwrap();
             *count -= 1;
@@ -217,7 +235,15 @@ fn upload_pins_follow_chunks_across_file_replacement() {
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         pins.insert(first, chunk, pin());
+        let destination = Some(Uuid::new_v4());
+        let original = pins.release(first, destination).unwrap();
+        let retry = pins.release(first, None).unwrap();
+        assert_eq!(retry.destination, destination);
+        assert!(Arc::ptr_eq(&original.pin, &retry.pin));
         pins.insert(first, chunk, pin());
+        let replacement = pins.release(first, None).unwrap();
+        assert_eq!(replacement.destination, None);
+        assert!(!Arc::ptr_eq(&original.pin, &replacement.pin));
         assert_eq!(pins.chunks[&chunk], 1);
         pins.insert(second, chunk, pin());
         pins.remove(&first);
@@ -322,8 +348,8 @@ pub(crate) enum Source {
 #[derive(Default)]
 pub(crate) struct Fifo {
     pub(crate) entries: HashMap<Uuid, Entry>,
-    pub(crate) small: VecDeque<Uuid>,
-    pub(crate) main: VecDeque<Uuid>,
+    pub(crate) small: hashlink::LinkedHashSet<Uuid>,
+    pub(crate) main: hashlink::LinkedHashSet<Uuid>,
     pub(crate) ghost: HashSet<Uuid>,
     pub(crate) ghosts: VecDeque<Uuid>,
     pub(crate) small_bytes: u64,
@@ -339,10 +365,10 @@ impl Fifo {
             Queue::Small
         };
         if queue == Queue::Small {
-            self.small.push_back(id);
+            self.small.insert(id);
             self.small_bytes += size;
         } else {
-            self.main.push_back(id);
+            self.main.insert(id);
         }
         self.entries.insert(
             id,
@@ -366,15 +392,17 @@ impl Fifo {
     }
     pub(crate) fn forget(&mut self, id: Uuid) -> Option<Entry> {
         let e = self.remove(id)?;
-        self.small.retain(|v| *v != id);
-        self.main.retain(|v| *v != id);
+        self.small.remove(&id);
+        self.main.remove(&id);
         Some(e)
     }
     pub(crate) fn restore_victim(&mut self, id: Uuid) {
-        match self.entries[&id].queue {
-            Queue::Small => self.small.push_front(id),
-            Queue::Main => self.main.push_front(id),
-        }
+        let queue = match self.entries[&id].queue {
+            Queue::Small => &mut self.small,
+            Queue::Main => &mut self.main,
+        };
+        queue.insert(id);
+        queue.to_front(&id);
     }
     // Commit eviction only after the cache file is gone.
     pub(crate) fn evict(&mut self, id: Uuid, max_ghosts: usize) -> Option<Entry> {
@@ -410,10 +438,10 @@ impl Fifo {
             if e.file.is_pending() || e.pins.load(Ordering::Relaxed) > 0 {
                 if small {
                     pinned_small += 1;
-                    self.small.push_back(id);
+                    self.small.insert(id);
                 } else {
                     pinned_main += 1;
-                    self.main.push_back(id);
+                    self.main.insert(id);
                 }
                 continue;
             }
@@ -426,12 +454,12 @@ impl Fifo {
                 e.queue = Queue::Main;
                 e.frequency = 0;
                 self.small_bytes -= e.size;
-                self.main.push_back(id);
+                self.main.insert(id);
                 continue;
             }
             if !small && e.frequency > 0 {
                 e.frequency -= 1;
-                self.main.push_back(id);
+                self.main.insert(id);
                 continue;
             }
             return Some(id);

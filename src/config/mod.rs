@@ -351,11 +351,20 @@ mod tests {
 
     #[test]
     fn response_cache_shares_the_existing_memory_budget() {
+        let budget = |config: &Config| {
+            Budget::runtime(
+                &config.instance,
+                &config.runtime,
+                &[],
+                false,
+                (Default::default(), 4, 1 << 30),
+            )
+        };
         let file: FileConfig = toml::from_str("[database]\ntype='sqlite'\n").unwrap();
         let mut config = file.into_config();
-        assert_eq!(config.budget().unwrap().response_cache_bytes, 0);
+        assert_eq!(budget(&config).unwrap().response_cache_bytes, 0);
         config.instance.response_cache_size = Some("4MiB".into());
-        let cached = config.budget().unwrap();
+        let cached = budget(&config).unwrap();
         assert_eq!(cached.response_cache_bytes, 4 * 1024 * 1024);
         assert!(
             cached.data_slots as u64 * cached.slot_bytes
@@ -365,11 +374,11 @@ mod tests {
                 <= cached.memory_bytes
         );
         config.instance.response_cache_size = Some("0B".into());
-        let disabled = config.budget().unwrap();
+        let disabled = budget(&config).unwrap();
         assert_eq!(disabled.response_cache_bytes, 0);
         assert!(disabled.pack_memory_units > cached.pack_memory_units);
         config.instance.response_cache_size = Some("1MiB".into());
-        assert!(config.budget().is_err());
+        assert!(budget(&config).is_err());
     }
 
     #[test]

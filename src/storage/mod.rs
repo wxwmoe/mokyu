@@ -152,7 +152,6 @@ pub struct Storage {
     fifo: tokio::sync::Mutex<Fifo>,
     cache_writes: tokio::sync::Mutex<()>,
     upload_pins: Mutex<UploadPins>,
-    released_uploads: Mutex<HashMap<Uuid, Option<Uuid>>>,
     raw_upload_pins: Mutex<BTreeMap<Uuid, (crate::model::Id, UploadPin)>>,
     remote_charges: Mutex<HashMap<Id, UploadCharge>>,
     fills: Arc<Semaphore>,
@@ -525,7 +524,6 @@ impl Storage {
             fifo: tokio::sync::Mutex::new(Fifo::default()),
             cache_writes: tokio::sync::Mutex::new(()),
             upload_pins: Mutex::default(),
-            released_uploads: Mutex::new(HashMap::new()),
             raw_upload_pins: Mutex::new(BTreeMap::new()),
             remote_charges: Mutex::new(HashMap::new()),
             fills: Arc::new(Semaphore::new(budget.cpu_jobs)),
@@ -1229,48 +1227,45 @@ impl Storage {
     pub fn hold_upload(&self, id: Uuid, chunk: Id, pin: UploadPin) {
         self.upload_pins.lock().unwrap().insert(id, chunk, pin);
     }
-    pub async fn release_upload(
-        self: &Arc<Self>,
+    pub(crate) fn pending_release(
+        &self,
         id: Uuid,
         destination: Option<Uuid>,
+    ) -> Option<cache::UploadRelease> {
+        self.upload_pins.lock().unwrap().release(id, destination)
+    }
+
+    pub(crate) async fn release_upload(
+        self: &Arc<Self>,
+        release: cache::UploadRelease,
     ) -> Result<()> {
         let storage = self.clone();
         tokio::spawn(async move {
-            let destination = *storage
-                .released_uploads
-                .lock()
-                .unwrap()
-                .entry(id)
-                .or_insert(destination);
-            let held = storage
-                .upload_pins
-                .lock()
-                .unwrap()
-                .files
-                .get(&id)
-                .map(|(_, pin)| {
-                    (
-                        pin._pin.as_ref().map(|pin| pin.0.clone()),
-                        pin._charge.as_ref().map(|charge| charge.storage),
-                    )
-                });
-            let Some((owner, target)) = held else {
-                storage.released_uploads.lock().unwrap().remove(&id);
-                return Ok(());
-            };
-            if owner.is_none()
-                || storage
+            let cache::UploadRelease {
+                id,
+                destination,
+                pin,
+            } = release;
+            if let Some(owner) = &pin._pin
+                && !storage
                     .file_cache()
                     .promote(
                         id,
                         destination,
-                        owner.as_ref(),
-                        storage.local_cache(target)?,
+                        Some(&owner.0),
+                        storage.local_cache(pin._charge.as_ref().map(|charge| charge.storage))?,
                     )
                     .await?
             {
-                storage.upload_pins.lock().unwrap().remove(&id);
-                storage.released_uploads.lock().unwrap().remove(&id);
+                return Ok(());
+            }
+            let mut held = storage.upload_pins.lock().unwrap();
+            if held
+                .files
+                .get(&id)
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, &pin))
+            {
+                held.remove(&id);
             }
             Ok::<_, anyhow::Error>(())
         })
@@ -1561,6 +1556,12 @@ impl Storage {
     ) -> Result<Option<UploadPin>> {
         let size = data.len() as u64;
         let _write = self.cache_writes.lock().await;
+        let Ok(charge) =
+            self.disk
+                .claim_upload_with_limit(size, storage_id, policy.upload_capacity)
+        else {
+            return Ok(None);
+        };
         let mut fifo = self.fifo.lock().await;
         if fifo
             .entries
@@ -1569,12 +1570,6 @@ impl Storage {
         {
             return Ok(None);
         }
-        let Ok(charge) =
-            self.disk
-                .claim_upload_with_limit(size, storage_id, policy.upload_capacity)
-        else {
-            return Ok(None);
-        };
         if let Some(e) = fifo.entries.get(&id) {
             let removal = CacheRemoval::new(&e.pins);
             let path = e.file.path(&self.disk.root, id);
@@ -1587,48 +1582,37 @@ impl Storage {
                 Err(e) => return Err(e.into()),
             }
             let e = fifo.forget(id).unwrap();
+            drop(fifo);
             self.disk.release(Area::Cache, e.size);
             drop(removal);
+        } else {
+            drop(fifo);
         }
         let path = self.pending_chunk_path(id, compressed);
-        tokio::fs::create_dir_all(path.parent().unwrap()).await?;
-        let mut ticket = loop {
-            if fifo.entries.len() < policy.max_entries
-                && let Ok(ticket) =
-                    self.disk
-                        .reserve_at(Area::Cache, size, false, path.parent().unwrap())
-            {
-                break ticket;
-            }
-            let capacity = policy.capacity.unwrap_or(self.disk.used()[1].max(size));
-            let Some(victim) = fifo.victim(capacity) else {
-                return Ok(None);
-            };
-            let entry = &fifo.entries[&victim];
-            let removal = CacheRemoval::new(&entry.pins);
-            let path = entry.file.path(&self.disk.root, victim);
-            drop(fifo);
-            #[cfg(feature = "fault-injection")]
-            crate::faults::point("cache-delete").await;
-            let result = CacheFile::remove(path, &self.disk).await;
-            fifo = self.fifo.lock().await;
-            match result {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    fifo.restore_victim(victim);
-                    return Err(e.into());
-                }
-            }
-            if let Some(e) = fifo.evict(victim, policy.max_entries) {
-                self.disk.release(Area::Cache, e.size);
-            }
-            drop(removal);
+        let Some(mut ticket) = self
+            .file_cache()
+            .reserve(
+                size,
+                CachePolicy {
+                    cold: false,
+                    ..policy
+                },
+                false,
+                &path,
+            )
+            .await?
+        else {
+            return Ok(None);
         };
-        drop(fifo);
         let tmp = path.with_extension(if compressed { "zst.tmp" } else { "raw.tmp" });
         ticket.observe(vec![tmp.clone(), path.clone()])?;
-        tokio::fs::create_dir_all(path.parent().unwrap()).await?;
+        // The writer lock protects the slot until the pending entry is registered.
+        let mut fifo = self.fifo.lock().await;
+        fifo.insert(id, size, CacheFile::PendingChunk(compressed));
+        let pins = fifo.entries[&id].pins.clone();
+        let publishing = CacheRemoval::new(&pins);
+        drop(fifo);
+        drop(_write);
         let result = async {
             let mut f = tokio::fs::OpenOptions::new()
                 .write(true)
@@ -1663,17 +1647,20 @@ impl Storage {
             if retained {
                 ticket.commit();
             }
+            let mut fifo = self.fifo.lock().await;
+            fifo.forget(id);
+            drop(publishing);
             return Err(e);
         }
         ticket.commit();
-        let mut fifo = self.fifo.lock().await;
-        fifo.insert(id, size, CacheFile::PendingChunk(compressed));
-        let pin = fifo.entries[&id].pins.clone();
-        pin.fetch_add(1, Ordering::Relaxed);
-        drop(fifo);
+        {
+            let _fifo = self.fifo.lock().await;
+            drop(publishing);
+            pins.fetch_add(1, Ordering::Relaxed);
+        }
         let pin = UploadPin {
             memory: None,
-            _pin: Some(CachePin(pin)),
+            _pin: Some(CachePin(pins)),
             _charge: Some(charge),
             size,
             compressed,

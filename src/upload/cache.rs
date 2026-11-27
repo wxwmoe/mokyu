@@ -147,8 +147,10 @@ impl App {
             })
             .await?
         {
-            if let Some(id) = local_id {
-                self.storage.release_upload(id, None).await?;
+            let release = local_id.and_then(|id| self.storage.pending_release(id, None));
+            drop(_coord);
+            if let Some(release) = release {
+                self.storage.release_upload(release).await?;
             }
             return Ok(false);
         }
@@ -316,12 +318,19 @@ impl App {
         Ok(false)
     }
     pub async fn release_pending(&self, ids: &[Id], existing_pack: bool) -> Result<()> {
-        let _coord = self.coord.lock().await;
+        let coord = self.coord.lock().await;
         let released = self.upload_cache.release(ids, existing_pack).await?;
-        for (name, destination) in released.keys {
-            if let Some(key) = crate::storage::parse_upload_cache_name(&name) {
-                self.storage.release_upload(key, destination).await?;
-            }
+        let local: Vec<_> = released
+            .keys
+            .into_iter()
+            .filter_map(|(name, destination)| {
+                let key = crate::storage::parse_upload_cache_name(&name)?;
+                self.storage.pending_release(key, destination)
+            })
+            .collect();
+        drop(coord);
+        for release in local {
+            self.storage.release_upload(release).await?;
         }
         for (storage_id, object_key) in released.staged {
             if let Err(error) = self.storage.delete_staged(storage_id, &object_key).await {
@@ -348,14 +357,20 @@ impl App {
                 .iter()
                 .filter_map(|name| crate::storage::parse_upload_cache_name(name))
                 .collect();
+            let mut releases = Vec::new();
             for key in keys {
                 if !keep.contains(key)
                     && (storage_id.is_none()
                         || owned.contains(&format!("{key}.raw"))
                         || owned.contains(&format!("{key}.zst")))
+                    && let Some(release) = self.storage.pending_release(*key, None)
                 {
-                    self.storage.release_upload(*key, None).await?;
+                    releases.push(release);
                 }
+            }
+            drop(_coord);
+            for release in releases {
+                self.storage.release_upload(release).await?;
             }
         }
         let dead = self.upload_cache.unused(storage_id).await?;

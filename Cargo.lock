@@ -2018,6 +2018,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "h2",
+ "hashlink",
  "hex",
  "hickory-resolver",
  "http-body-util",

@@ -185,25 +185,34 @@ def main():
                 assert inode(destination) == before
             fixture.read('packed', packed)
 
-            marker = fixture.arm('upload-before-work')
             fixture.put('packed-again', packed)
-            wait(marker.with_suffix('.hit').exists, 'packed reuse did not pause')
-            rows = pending_chunks('packed-again')
-            assert rows
-            originals = {}
+            assert not pending_chunks('packed-again')
+            fixture.read('packed-again', packed)
+
+            marker = fixture.arm('upload-before-work')
+            mixed = packed + os.urandom(8 * 1024 * 1024)
+            fixture.put('mixed', mixed)
+            wait(marker.with_suffix('.hit').exists, 'new pack members did not pause')
+            rows = pending_chunks('mixed')
+            assert rows and all(row['id'] not in originals for row in rows)
+            pending = {}
             for row in rows:
                 value, extension = row['cache_key'].split('.')
-                source = path('pending', 'chunks', value, '.' + extension)
-                originals[row['id']] = source, inode(source), row['file_uuid'], '.' + extension
+                file = path('pending', 'chunks', value, '.' + extension)
+                pending[row['id']] = file, inode(file), row['file_uuid'], '.' + extension
             stop(crash=True)
             start()
-            fixture.read('packed-again', packed)
+            fixture.read('mixed', mixed)
             marker.unlink()
-            wait(lambda: not pending_chunks('packed-again'), 'packed reuse did not finish')
-            for source, before, value, extension in originals.values():
-                wait(lambda: not source.exists(), 'packed reuse file was retained')
+            wait(lambda: not pending_chunks('mixed'), 'new pack members did not publish')
+            for chunk, (file, before, value, extension) in pending.items():
+                wait(lambda: not file.exists(), 'new pack member retained its staging file')
+                locations = database.query("SELECT location_id FROM chunk_encodings WHERE chunk_id=%s AND state='ready'", chunk)
+                destination = locations[0]['location_id'] if locations else value
+                assert inode(path('cache', 'chunks', destination, extension)) == before
+            for _, before, value, extension in originals.values():
                 assert inode(path('cache', 'chunks', value, extension)) == before
-            fixture.read('packed-again', packed)
+            fixture.read('mixed', mixed)
             print('PASS pack publication and reuse retain final logical identities and inodes', flush=True)
 
         if not cross:

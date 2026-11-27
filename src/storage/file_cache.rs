@@ -190,24 +190,26 @@ impl Files<'_> {
     ) -> Result<Option<Reservation>> {
         let directory = path.parent().unwrap();
         tokio::fs::create_dir_all(directory).await?;
-        let mut fifo = self.fifo.lock().await;
         loop {
+            let used = self.disk.used()[1];
             if policy.cold
                 && policy
                     .capacity
-                    .is_some_and(|limit| self.disk.used()[1].saturating_add(size) > limit)
+                    .is_some_and(|limit| used.saturating_add(size) > limit)
             {
                 return Ok(None);
             }
-            if fifo.entries.len() < policy.max_entries
-                && let Ok(ticket) = self.disk.reserve_at(Area::Cache, size, existing, directory)
-            {
-                return Ok(Some(ticket));
+            let has_slot = self.fifo.lock().await.entries.len() < policy.max_entries;
+            if has_slot {
+                if let Ok(ticket) = self.disk.reserve_at(Area::Cache, size, existing, directory) {
+                    return Ok(Some(ticket));
+                }
             }
             if policy.cold {
                 return Ok(None);
             }
-            let capacity = policy.capacity.unwrap_or(self.disk.used()[1].max(size));
+            let capacity = policy.capacity.unwrap_or(used.max(size));
+            let mut fifo = self.fifo.lock().await;
             let Some(victim) = fifo.victim(capacity) else {
                 return Ok(None);
             };
@@ -227,7 +229,9 @@ impl Files<'_> {
                     return Err(e.into());
                 }
             }
-            if let Some(e) = fifo.evict(victim, policy.max_entries) {
+            let evicted = fifo.evict(victim, policy.max_entries);
+            drop(fifo);
+            if let Some(e) = evicted {
                 self.disk.release(Area::Cache, e.size);
             }
             drop(removal);
