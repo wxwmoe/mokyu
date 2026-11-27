@@ -138,6 +138,7 @@ pub(crate) fn error(source: &anyhow::Error) -> Option<crate::model::Error> {
 }
 
 pub(crate) struct Backend {
+    directory_retry: std::sync::Mutex<Option<std::time::Instant>>,
     drain_cursor: tokio::sync::Mutex<uuid::Uuid>,
     read_reports: tokio::sync::Mutex<()>,
     integrity_rates: std::sync::Arc<crate::storage::rate::IntegrityRates>,

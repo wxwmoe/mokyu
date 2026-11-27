@@ -77,13 +77,73 @@ pub(in super::super) fn node_catalog_buckets<'a>(
 ) -> Rows<'a, node_request::Bucket> {
     sqlx::query_as("SELECT b.name,strftime('%Y-%m-%dT%H:%M:%fZ',b.created_at/1000000.0,'unixepoch') AS created_at FROM published_buckets b JOIN s3_credential_grants g ON g.bucket_id=b.id JOIN s3_credentials c ON c.access_key_id=g.access_key WHERE g.access_key=? AND c.enabled AND (c.expires_at IS NULL OR c.expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)) AND c.project_id=b.project_id AND (g.actions&1)<>0 AND substr(b.name,1,length(?))=? AND b.name>? AND (? IS NULL OR ?=?) ORDER BY b.name LIMIT ?").bind(access).bind(prefix).bind(prefix).bind(after).bind(region).bind(region).bind(expected).bind(limit)
 }
-pub(in super::super) fn node_catalog_objects<'a>(
+pub(in super::super) async fn node_catalog_objects(
+    _backend: &super::super::Backend,
+    connection: &mut sqlx::SqliteConnection,
     bucket: Uuid,
-    prefix: &'a str,
-    key: &'a str,
+    prefix: &str,
+    key: &str,
     inclusive: bool,
-) -> Rows<'a, node_request::Object> {
-    sqlx::query_as("SELECT CAST(o.object_key AS TEXT) AS `key`,s.size,s.etag,strftime('%Y-%m-%dT%H:%M:%fZ',s.touched_at/1000000.0,'unixepoch') AS modified_at FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=? AND s.state='ready' AND substr(o.object_key,1,length(?))=? AND (o.object_key>? OR (? AND o.object_key=?)) ORDER BY o.object_key LIMIT 64").bind(bucket).bind(prefix.as_bytes()).bind(prefix.as_bytes()).bind(key.as_bytes()).bind(inclusive).bind(key.as_bytes())
+    limit: i64,
+    delimiter: &str,
+    ready_only: bool,
+) -> anyhow::Result<Vec<crate::model::node_request::Object>> {
+    if let Some(step) = crate::app::listing::successor(delimiter) {
+        const SQL: &str = r#"WITH RECURSIVE params(bucket,start_key,prefix,d,step,skip,cap,ready_only) AS (SELECT ?,?,?,?,?,?,?,?), walk(n,k) AS (
+ SELECT 1,(SELECT o.object_key FROM objects o CROSS JOIN streams r ON r.id=o.stream_id AND (NOT p.ready_only OR r.state='ready') WHERE o.bucket_id=p.bucket AND o.object_key>=p.start_key ORDER BY o.object_key LIMIT 1) FROM params p
+ UNION ALL
+ SELECT w.n+1,(SELECT o.object_key FROM objects o CROSS JOIN streams r ON r.id=o.stream_id AND (NOT p.ready_only OR r.state='ready') WHERE o.bucket_id=p.bucket AND o.object_key>=CAST(CASE WHEN instr(substr(w.k,p.skip+1),p.d)=0 THEN w.k || X'00' ELSE substr(w.k,1,p.skip+instr(substr(w.k,p.skip+1),p.d)-1) || p.step END AS BLOB) ORDER BY o.object_key LIMIT 1)
+ FROM walk w CROSS JOIN params p WHERE w.n<p.cap AND w.k IS NOT NULL AND substr(w.k,1,p.skip)=p.prefix
+)
+SELECT w.k AS object_key,s.size,s.etag,s.touched_at FROM walk w CROSS JOIN params p CROSS JOIN objects o ON o.bucket_id=p.bucket AND o.object_key=w.k CROSS JOIN streams s ON s.id=o.stream_id
+WHERE substr(w.k,1,p.skip)=p.prefix ORDER BY w.n"#;
+        let mut start = key.max(prefix).as_bytes().to_vec();
+        if key >= prefix && !inclusive {
+            start.push(0);
+        }
+        return Ok(sqlx::query(SQL)
+            .bind(bucket)
+            .bind(start)
+            .bind(prefix.as_bytes())
+            .bind(delimiter.as_bytes())
+            .bind(step.into_bytes())
+            .bind(i64::try_from(prefix.len())?)
+            .bind(limit)
+            .bind(ready_only)
+            .try_map(|row| {
+                use sqlx::Row as _;
+                Ok(crate::model::node_request::Object {
+                    key: super::object_key(&row)?,
+                    size: row.try_get("size")?,
+                    etag: row.try_get("etag")?,
+                    modified_at: super::date(&row, "touched_at")?,
+                })
+            })
+            .fetch_all(connection)
+            .await?);
+    }
+    use sqlx::Row as _;
+    let mut query = super::buckets::object_page(
+        "SELECT o.object_key,s.size,s.etag,s.touched_at",
+        bucket,
+        prefix,
+        key,
+        inclusive,
+        ready_only,
+        limit,
+    );
+    Ok(query
+        .build()
+        .try_map(|row| {
+            Ok(crate::model::node_request::Object {
+                key: super::object_key(&row)?,
+                size: row.try_get("size")?,
+                etag: row.try_get("etag")?,
+                modified_at: super::date(&row, "touched_at")?,
+            })
+        })
+        .fetch_all(connection)
+        .await?)
 }
 pub(in super::super) fn node_upload_page<'a>(
     bucket: Uuid,

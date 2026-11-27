@@ -217,6 +217,15 @@ pub(super) async fn open(
         .execute(&mut owner)
         .await?;
     migration::run(&mut owner).await?;
+    // A restricted database account can use ordinary indexed reads without a stored routine.
+    if let Err(error) = sqlx::raw_sql(include_str!("queries/list_prefixes.sql"))
+        .execute(&mut owner)
+        .await
+    {
+        if !routine_unavailable(&error) && mysql_error(&error) != Some(1304) {
+            return Err(error.into());
+        }
+    }
     let database_info = crate::model::runtime::DatabaseInfo {
         program: match server {
             Server::MySql => "MySQL",
@@ -269,6 +278,7 @@ pub(super) async fn open(
         .await
         .map_err(|_| anyhow::anyhow!("cannot open MySQL pool"))?;
     Ok(Backend {
+        directory_retry: Default::default(),
         drain_cursor: Default::default(),
         read_reports: Default::default(),
         integrity_rates: Default::default(),
@@ -325,4 +335,18 @@ mod tests {
         assert!(ssl_mode("allow").is_err());
         assert!(ssl_mode("typo").is_err());
     }
+}
+
+fn mysql_error(error: &sqlx::Error) -> Option<u16> {
+    error
+        .as_database_error()?
+        .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
+        .map(|e| e.number())
+}
+
+pub(super) fn routine_unavailable(error: &sqlx::Error) -> bool {
+    matches!(
+        mysql_error(error),
+        Some(1044 | 1045 | 1142 | 1227 | 1305 | 1370)
+    )
 }

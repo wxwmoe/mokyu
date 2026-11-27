@@ -12,12 +12,42 @@ pub(in super::super) fn credential_buckets<'q>(
         .bind(access).bind(prefix).bind(after).bind(region).bind(expected_region).bind(limit)
 }
 
-pub(in super::super) fn node_catalog_objects<'q>(
+pub(in super::super) async fn node_catalog_objects(
+    _backend: &super::super::Backend,
+    connection: &mut sqlx::PgConnection,
     bucket: Uuid,
-    prefix: &'q str,
-    key: &'q str,
+    prefix: &str,
+    key: &str,
     inclusive: bool,
-) -> Rows<'q, crate::model::node_request::Object> {
+    limit: i64,
+    delimiter: &str,
+    _ready_only: bool,
+) -> anyhow::Result<Vec<crate::model::node_request::Object>> {
+    if let Some(step) = crate::app::listing::successor(delimiter) {
+        const SQL: &str = r#"WITH RECURSIVE params(bucket,start_key,prefix,d,step,skip,cap) AS (SELECT $1::uuid,$2::text COLLATE "C",$3::text COLLATE "C",$4::text,$5::text,$6::int,$7::bigint), walk(n,k) AS (
+ SELECT 1,(SELECT o.object_key FROM objects o WHERE o.bucket_id=p.bucket AND o.stream_id IS NOT NULL AND o.object_key>=p.start_key ORDER BY o.object_key LIMIT 1) FROM params p
+ UNION ALL
+ SELECT w.n+1,(SELECT o.object_key FROM objects o WHERE o.bucket_id=p.bucket AND o.stream_id IS NOT NULL AND o.object_key>=CASE WHEN strpos(substr(w.k,p.skip+1),p.d)=0 THEN w.k || chr(1) ELSE left(w.k,p.skip+strpos(substr(w.k,p.skip+1),p.d)-1) || p.step END ORDER BY o.object_key LIMIT 1)
+ FROM walk w CROSS JOIN params p WHERE w.n<p.cap AND w.k IS NOT NULL AND starts_with(w.k,p.prefix)
+)
+SELECT w.k AS key,s.size,s.etag,s.touched_at AS modified_at FROM walk w CROSS JOIN params p JOIN objects o ON o.bucket_id=p.bucket AND o.object_key=w.k JOIN streams s ON s.id=o.stream_id
+WHERE starts_with(w.k,p.prefix) ORDER BY w.n"#;
+        let start = if key < prefix || inclusive {
+            key.max(prefix).to_owned()
+        } else {
+            format!("{key}\u{1}")
+        };
+        return Ok(sqlx::query_as(SQL)
+            .bind(bucket)
+            .bind(start)
+            .bind(prefix)
+            .bind(delimiter)
+            .bind(step)
+            .bind(i32::try_from(prefix.chars().count())?)
+            .bind(limit)
+            .fetch_all(connection)
+            .await?);
+    }
     let pattern = format!(
         "{}%",
         prefix
@@ -25,7 +55,7 @@ pub(in super::super) fn node_catalog_objects<'q>(
             .replace('%', "\\%")
             .replace('_', "\\_")
     );
-    sqlx::query_as("SELECT o.object_key AS key,s.size,s.etag,s.touched_at AS modified_at FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=$1 AND o.object_key LIKE $2 AND (o.object_key>$3 OR ($4 AND o.object_key=$3)) ORDER BY o.object_key LIMIT 64").bind(bucket).bind(pattern).bind(key).bind(inclusive)
+    Ok(sqlx::query_as("SELECT o.object_key AS key,s.size,s.etag,s.touched_at AS modified_at FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=$1 AND o.object_key LIKE $2 AND (o.object_key>$3 OR ($4 AND o.object_key=$3)) ORDER BY o.object_key LIMIT $5").bind(bucket).bind(pattern).bind(key).bind(inclusive).bind(limit).fetch_all(connection).await?)
 }
 
 pub(in super::super) fn node_object_acl(bucket: Uuid, key: &str) -> Scalar<'_, bool> {

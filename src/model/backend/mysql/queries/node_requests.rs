@@ -74,13 +74,104 @@ pub(in super::super) fn node_catalog_buckets<'a>(
 ) -> Rows<'a, node_request::Bucket> {
     sqlx::query_as("SELECT b.name,b.created_at AS created_at FROM buckets b JOIN s3_credential_grants g ON g.bucket_id=b.id JOIN s3_credentials c ON c.access_key_id=g.access_key WHERE g.access_key=? AND c.enabled AND (c.expires_at IS NULL OR c.expires_at>CURRENT_TIMESTAMP(6)) AND c.project_id=b.project_id AND (g.actions&1)<>0 AND LEFT(b.name,OCTET_LENGTH(?))=? AND b.name>? AND (? IS NULL OR ?=?) ORDER BY b.name LIMIT ?").bind(access).bind(prefix).bind(prefix).bind(after).bind(region).bind(region).bind(expected).bind(limit)
 }
-pub(in super::super) fn node_catalog_objects<'a>(
+pub(in super::super) async fn node_catalog_objects(
+    backend: &super::super::Backend,
+    connection: &mut sqlx::MySqlConnection,
     bucket: Uuid,
-    prefix: &'a str,
-    key: &'a str,
+    prefix: &str,
+    key: &str,
     inclusive: bool,
-) -> Rows<'a, node_request::Object> {
-    sqlx::query_as("SELECT CAST(o.object_key AS CHAR CHARACTER SET utf8mb4) AS `key`,s.size,s.etag,s.touched_at AS modified_at FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=? AND s.state='ready' AND LEFT(o.object_key,OCTET_LENGTH(?))=? AND (o.object_key>? OR (? AND o.object_key=?)) ORDER BY o.object_key LIMIT 64").bind(bucket).bind(prefix.as_bytes()).bind(prefix.as_bytes()).bind(key.as_bytes()).bind(inclusive).bind(key.as_bytes())
+    limit: i64,
+    delimiter: &str,
+    ready_only: bool,
+) -> anyhow::Result<Vec<crate::model::node_request::Object>> {
+    let start = key.max(prefix);
+    let upper = crate::app::listing::successor(prefix).map(String::into_bytes);
+    if let Some(step) = crate::app::listing::successor(delimiter) {
+        let mut lower = start.as_bytes().to_vec();
+        if key >= prefix && !inclusive {
+            lower.push(0);
+        }
+        let call = backend
+            .directory_retry
+            .lock()
+            .unwrap()
+            .is_none_or(|at| std::time::Instant::now() >= at);
+        if call {
+            let result = sqlx::query_as("CALL mokyu_list_prefixes_v1(?,?,?,?,?,?,?,?)")
+                .bind(bucket)
+                .bind(&lower)
+                .bind(&upper)
+                .bind(delimiter.as_bytes())
+                .bind(step.as_bytes())
+                .bind(i64::try_from(prefix.len())? + 1)
+                .bind(ready_only)
+                .bind(limit)
+                .fetch_all(&mut *connection)
+                .await;
+            match result {
+                Ok(rows) => {
+                    *backend.directory_retry.lock().unwrap() = None;
+                    return Ok(rows);
+                }
+                Err(e) if super::super::connection::routine_unavailable(&e) => {
+                    *backend.directory_retry.lock().unwrap() =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(300));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut rows = Vec::new();
+        while rows.len() < usize::try_from(limit)? {
+            let mut seek = sqlx::QueryBuilder::<sqlx::MySql>::new(
+                "SELECT CAST(p.object_key AS CHAR CHARACTER SET utf8mb4) AS `key`,s.size,s.etag,s.touched_at AS modified_at FROM (SELECT o.object_key,o.stream_id FROM objects o WHERE o.bucket_id=",
+            );
+            seek.push_bind(bucket)
+                .push(" AND o.stream_id IS NOT NULL AND o.object_key>=")
+                .push_bind(&lower);
+            if let Some(end) = &upper {
+                seek.push(" AND o.object_key<").push_bind(end);
+            }
+            if ready_only {
+                seek.push(" AND (SELECT r.state FROM streams r WHERE r.id=o.stream_id)='ready'");
+            }
+            seek.push(" ORDER BY o.object_key LIMIT 1) p JOIN streams s ON s.id=p.stream_id");
+            let Some(row) = seek
+                .build_query_as::<crate::model::node_request::Object>()
+                .fetch_optional(&mut *connection)
+                .await?
+            else {
+                break;
+            };
+            lower = if let Some(at) = row.key[prefix.len()..].find(delimiter) {
+                let mut lower = row.key.as_bytes()[..prefix.len() + at].to_vec();
+                lower.extend_from_slice(step.as_bytes());
+                lower
+            } else {
+                let mut lower = row.key.as_bytes().to_vec();
+                lower.push(0);
+                lower
+            };
+            rows.push(row);
+        }
+        return Ok(rows);
+    }
+    let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "SELECT CAST(o.object_key AS CHAR CHARACTER SET utf8mb4) AS `key`,s.size,s.etag,s.touched_at AS modified_at FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=",
+    );
+    query
+        .push_bind(bucket)
+        .push(" AND o.object_key")
+        .push(if key < prefix || inclusive { ">=" } else { ">" })
+        .push_bind(start.as_bytes());
+    if let Some(end) = upper {
+        query.push(" AND o.object_key<").push_bind(end);
+    }
+    if ready_only {
+        query.push(" AND s.state='ready'");
+    }
+    query.push(" ORDER BY o.object_key LIMIT ").push_bind(limit);
+    Ok(query.build_query_as().fetch_all(connection).await?)
 }
 pub(in super::super) fn node_upload_page<'a>(
     bucket: Uuid,

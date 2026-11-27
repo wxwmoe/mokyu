@@ -30,6 +30,23 @@ def run():
     key = 'history/a'
     bucket.put(key, b'baseline')
     mode('Enabled')
+    for n in range(64):
+        bucket.put(f'current/a/{n:02}', b'a')
+    for name_key in ('current/b/0', 'current/b/1', 'current/c/0', 'current/e/0'):
+        bucket.put(name_key, b'b')
+    for name_key in ('current/b/0', 'current/c/0'):
+        client.delete_object(Bucket=name, Key=name_key)
+    for limit in (1, 2, 1000):
+        options = dict(Bucket=name, Prefix='current/', Delimiter='/', MaxKeys=limit)
+        visible = []
+        while True:
+            current = client.list_objects_v2(**options)
+            visible.extend(row['Prefix'] for row in current.get('CommonPrefixes', []))
+            if not current['IsTruncated']:
+                break
+            options['ContinuationToken'] = current['NextContinuationToken']
+        assert visible == ['current/a/', 'current/b/', 'current/e/'], visible
+
     created = [bucket.put(key, bytes([i]))['VersionId'] for i in range(3)]
     deleted = client.delete_object(Bucket=name, Key=key)['VersionId']
     sibling = bucket.put('history/b', b'sibling')['VersionId']

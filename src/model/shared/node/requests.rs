@@ -287,11 +287,19 @@ impl NodeRequests for Backend {
                                 limit,
                             )?;
                             while let Some((key, inclusive)) = page.position() {
-                                let rows =
-                                    q::node_catalog_objects(bucket.id, &prefix, key, inclusive)
-                                        .fetch_all(&mut *tx)
-                                        .await?;
-                                page.append(rows, |row| &row.key)?;
+                                let rows = q::node_catalog_objects(
+                                    self,
+                                    &mut tx,
+                                    bucket.id,
+                                    &prefix,
+                                    key,
+                                    inclusive,
+                                    page.batch_size(),
+                                    page.seek_delimiter(),
+                                    true,
+                                )
+                                .await?;
+                                page.append(rows, page.batch_size(), |row| &row.key)?;
                             }
                             let list = page.finish();
                             Catalog::Objects {

@@ -36,6 +36,8 @@ pub(crate) struct Page<T> {
     after: Option<String>,
     limit: usize,
     done: bool,
+    dense: bool,
+    flat: bool,
     result: Listing<T>,
 }
 
@@ -80,6 +82,8 @@ impl<T> Page<T> {
             after: after.map(str::to_owned),
             limit,
             done: limit == 0,
+            dense: false,
+            flat: false,
             result: Listing {
                 objects: Vec::new(),
                 prefixes: Vec::new(),
@@ -92,8 +96,34 @@ impl<T> Page<T> {
         (!self.done).then_some((&self.cursor.key, self.cursor.inclusive))
     }
 
-    pub(crate) fn append(&mut self, rows: Vec<T>, key: impl Fn(&T) -> &str) -> Result<()> {
-        if rows.is_empty() {
+    pub(crate) fn seek_delimiter(&self) -> &str {
+        if self.dense {
+            &self.cursor.delimiter
+        } else {
+            ""
+        }
+    }
+
+    pub(crate) fn batch_size(&self) -> i64 {
+        let remaining = self.limit - self.result.objects.len() - self.result.prefixes.len() + 1;
+        if self.dense {
+            remaining.min(128) as i64
+        } else if self.flat || self.cursor.delimiter.is_empty() {
+            remaining as i64
+        } else {
+            64
+        }
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        rows: Vec<T>,
+        requested: i64,
+        key: impl Fn(&T) -> &str,
+    ) -> Result<()> {
+        let fetched = rows.len();
+        let previous = self.result.objects.len() + self.result.prefixes.len();
+        if (fetched as i64) < requested {
             self.done = true;
         }
         for row in rows {
@@ -141,6 +171,11 @@ impl<T> Page<T> {
                 self.saved = self.cursor.clone();
             }
         }
+        let produced = self.result.objects.len() + self.result.prefixes.len() - previous;
+        if fetched >= 16 && !self.cursor.delimiter.is_empty() && !self.dense {
+            self.flat = produced == fetched;
+            self.dense = produced <= fetched / 4 && successor(&self.cursor.delimiter).is_some();
+        }
         Ok(())
     }
 
@@ -159,6 +194,33 @@ impl<T> Page<T> {
 }
 
 impl App {
+    pub(crate) async fn list_s3(
+        &self,
+        bucket: Uuid,
+        prefix: &str,
+        delimiter: &str,
+        after: Option<&str>,
+        token: Option<&str>,
+        limit: usize,
+    ) -> Result<Listing<crate::model::node_request::Object>> {
+        let mut page = Page::new(bucket, prefix, delimiter, after, token, limit)?;
+        while let Some((key, inclusive)) = page.position() {
+            let rows = self
+                .buckets
+                .list_s3_objects(
+                    bucket,
+                    prefix,
+                    key,
+                    inclusive,
+                    page.batch_size(),
+                    page.seek_delimiter(),
+                )
+                .await?;
+            page.append(rows, page.batch_size(), |row| &row.key)?;
+        }
+        Ok(page.finish())
+    }
+
     pub async fn list(
         &self,
         bucket: Uuid,
@@ -174,7 +236,7 @@ impl App {
                 .buckets
                 .list_objects(bucket, prefix, key, inclusive)
                 .await?;
-            page.append(rows, |row| &row.object_key)?;
+            page.append(rows, 64, |row| &row.object_key)?;
         }
         Ok(page.finish())
     }
@@ -216,6 +278,14 @@ pub(crate) fn bucket_token(
 ) -> Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(access, prefix, region, last))?))
 }
+pub(crate) fn url_encoding(kind: Option<&s3s::dto::EncodingType>) -> s3s::S3Result<bool> {
+    match kind.map(|value| value.as_str()) {
+        None => Ok(false),
+        Some("url") => Ok(true),
+        Some(_) => Err(s3s::s3_error!(InvalidArgument, "encoding-type must be url")),
+    }
+}
+
 pub fn encode_key(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
