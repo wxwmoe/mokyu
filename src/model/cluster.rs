@@ -68,6 +68,12 @@ pub(crate) trait NodeSessions: Send + Sync {
         report: &super::node::NodeReport,
         sample_interval: u64,
     ) -> Result<bool>;
+    async fn relay_peers(
+        &self,
+        region: &str,
+        sender: Uuid,
+    ) -> Result<Vec<super::session::RelayPeer>>;
+    #[cfg(test)]
     async fn open_session(
         &self,
         node: &NodeState,
@@ -76,7 +82,6 @@ pub(crate) trait NodeSessions: Send + Sync {
     ) -> Result<super::session::Snapshot> {
         self.open_advertised_session(node, key, input, None).await
     }
-
     async fn open_advertised_session(
         &self,
         node: &NodeState,

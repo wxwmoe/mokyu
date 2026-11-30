@@ -617,6 +617,7 @@ export default {
   storeChangedFields: "已修改 {count} 项",
   profile_http_compression_enabled: "HTTP 响应压缩",
   profile_file_delivery: "文件交付",
+  profile_relay_region: 'S3 中转地区',
   profile_file_delivery_prefix: "代理目录前缀",
   storeDelivery_application: "程序流式输出",
   storeDelivery_x_accel_redirect: "Nginx X-Accel-Redirect",

@@ -16,10 +16,13 @@ use std::{sync::Arc, time::Duration};
 
 #[path = "s3_body.rs"]
 mod body;
+mod sealed;
 pub(super) use body::upload_body;
 
 #[derive(Debug, Clone)]
 pub(super) struct Connector {
+    pub(super) route: Option<Arc<super::relay::sender::Route>>,
+    pub(super) retry_window: Duration,
     pub(super) main: reqwest::Client,
     pub(super) ahead: reqwest::Client,
 }
@@ -49,8 +52,37 @@ impl HttpService for Connector {
         } else {
             &self.main
         };
-        HttpService::call(client, request).await
+        if let Some(route) = &self.route {
+            return route.sdk(client, request, self.retry_window).await;
+        }
+        if !tracing::enabled!(target: "mokyu::s3::upload", tracing::Level::DEBUG)
+            || !matches!(
+                *request.method(),
+                reqwest::Method::PUT | reqwest::Method::POST
+            )
+        {
+            return HttpService::call(client, request).await;
+        }
+        let start = tokio::time::Instant::now();
+        let method = request.method().clone();
+        let part = part_number(request.uri().query());
+        let planned_bytes = request.body().content_length();
+        let response = HttpService::call(client, request).await;
+        tracing::debug!(
+            target: "mokyu::s3::upload",
+            route = "direct", transport = "sdk", %method, part, planned_bytes,
+            status = response.as_ref().ok().map(|r| r.status().as_u16()),
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "S3 upload attempt"
+        );
+        response
     }
+}
+
+fn part_number(query: Option<&str>) -> Option<u16> {
+    query?
+        .split('&')
+        .find_map(|field| field.strip_prefix("partNumber=")?.parse().ok())
 }
 
 #[cfg(test)]
@@ -58,6 +90,24 @@ mod tests {
     use super::*;
     use md5::Digest;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn upload_progress_counts_only_consumed_bytes() {
+        let data = Bytes::from(vec![17; 1024 * 1024]);
+        let size = data.len() as u64;
+        let digest = Md5::digest(&data);
+        let input = futures_util::stream::once(async move { Ok(data) }).boxed();
+        let (body, feed, progress) = upload_body::<Md5>(input, size, &digest);
+        let consume = async move {
+            tokio::pin!(body);
+            body.next().await.unwrap().unwrap().len()
+        };
+        let (complete, consumed) = tokio::join!(feed, consume);
+        assert!(!complete.unwrap());
+        assert_eq!(consumed, 256 * 1024);
+        assert_eq!(progress.borrow().bytes, consumed as u64);
+        assert_eq!(part_number(Some("uploadId=a&partNumber=6")), Some(6));
+    }
 
     #[tokio::test]
     async fn uploads_before_source_finishes_and_replays_retryable_parts() {
@@ -156,6 +206,8 @@ mod tests {
             .with_access_key_id("access")
             .with_secret_access_key("secret")
             .with_http_connector(Connector {
+                route: None,
+                retry_window: Duration::from_secs(30),
                 main: client.clone(),
                 ahead: client.clone(),
             })
@@ -163,6 +215,7 @@ mod tests {
             .unwrap();
         let signer = Arc::new(signer);
         let streaming = Streaming {
+            route: None,
             statistics: None,
             signer: signer.clone(),
             bucket_signer: signer,
@@ -229,6 +282,7 @@ mod tests {
 }
 
 pub(crate) struct Streaming {
+    pub(crate) route: Option<Arc<super::relay::sender::Route>>,
     pub(crate) statistics: Option<Arc<crate::status::stats::Counters>>,
     pub signer: Arc<dyn Signer>,
     pub bucket_signer: Arc<dyn Signer>,
@@ -254,6 +308,13 @@ impl UploadedPart {
                 .trim_matches('"')
                 .eq_ignore_ascii_case(&hex::encode(md5))
     }
+}
+
+#[derive(Clone, Copy)]
+enum Proof<'a> {
+    None,
+    Part(&'a str, &'a str, u16),
+    Immutable(uuid::Uuid),
 }
 
 pub(crate) struct Parts {
@@ -284,11 +345,8 @@ impl Streaming {
             )
             .await?;
         let reply = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+            .control_call(reqwest::Method::GET, url, &[], Bytes::new(), true)
+            .await?;
         if reply.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -358,11 +416,8 @@ impl Streaming {
             )
             .await?;
         let reply = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+            .control_call(reqwest::Method::GET, url, &[], Bytes::new(), true)
+            .await?;
         ensure!(
             reply.status().is_success(),
             "S3 multipart listing failed: {}",
@@ -403,8 +458,37 @@ impl Streaming {
             ("partNumber", (number + 1).to_string()),
             ("uploadId", upload.to_owned()),
         ]);
-        self.upload(&self.client, key, length, digest, input, options)
-            .await
+        self.upload(
+            &self.client,
+            key,
+            length,
+            digest,
+            input,
+            options,
+            Proof::None,
+        )
+        .await
+    }
+
+    pub(crate) async fn put_payload(
+        &self,
+        key: &Path,
+        payload: object_store::PutPayload,
+    ) -> Result<()> {
+        let length = payload.content_length() as u64;
+        let (payload, digest) = tokio::task::spawn_blocking(move || {
+            use md5::Digest;
+            let mut hash = Md5::new();
+            for bytes in payload.iter() {
+                hash.update(bytes);
+            }
+            (payload, <[u8; 16]>::from(hash.finalize()))
+        })
+        .await?;
+        self.put(key, length, &digest, || {
+            futures_util::stream::iter(payload.clone().into_iter().map(Ok)).boxed()
+        })
+        .await
     }
 
     pub(crate) async fn put<'a>(
@@ -414,15 +498,21 @@ impl Streaming {
         digest: &[u8; 16],
         input: impl FnMut() -> BoxStream<'a, Result<Bytes>>,
     ) -> Result<()> {
-        self.upload(
-            &self.raw_client,
-            key,
-            length,
-            digest,
-            input,
-            SignedUrlOptions::default(),
-        )
-        .await?;
+        let mut options = SignedUrlOptions::default();
+        let mut proof = Proof::None;
+        if self.route.is_some() {
+            let mut identity = blake3::Hasher::new_derive_key("Mokyu immutable S3 PUT v1");
+            identity.update(key.as_ref().as_bytes());
+            identity.update(&length.to_be_bytes());
+            identity.update(digest);
+            let owner = uuid::Uuid::from_slice(&identity.finalize().as_bytes()[..16])?;
+            options = options
+                .with_signed_header(sealed::OWNER.parse()?, owner.to_string().parse()?)
+                .with_signed_header(reqwest::header::IF_NONE_MATCH, "*".parse()?);
+            proof = Proof::Immutable(owner);
+        }
+        self.upload(&self.raw_client, key, length, digest, input, options, proof)
+            .await?;
         Ok(())
     }
 
@@ -434,10 +524,11 @@ impl Streaming {
         digest: &[u8; 16],
         input: impl FnMut() -> BoxStream<'a, Result<Bytes>>,
         options: SignedUrlOptions,
+        integrity: Proof<'_>,
     ) -> Result<PartId> {
         let mut operation = self.statistics.as_ref().map(|counts| counts.begin());
         let result = self
-            .send_upload(client, key, length, digest, input, options)
+            .send_upload(client, key, length, digest, input, options, integrity)
             .await;
         if let Some(operation) = &mut operation {
             if result.is_ok() {
@@ -456,6 +547,7 @@ impl Streaming {
         digest: &[u8; 16],
         mut input: impl FnMut() -> BoxStream<'a, Result<Bytes>>,
         options: SignedUrlOptions,
+        integrity: Proof<'_>,
     ) -> Result<PartId> {
         let started = tokio::time::Instant::now();
         let checksum = STANDARD.encode(digest);
@@ -474,22 +566,47 @@ impl Streaming {
                     &options,
                 )
                 .await?;
+            let part = part_number(url.query());
+            let attempt_start = tokio::time::Instant::now();
             let (body, feed, mut activity) = upload_body::<Md5>(input(), length, digest);
             let send = async {
-                let request = client
+                let mut request = client
                     .put(url)
                     .header(reqwest::header::CONTENT_LENGTH, length)
-                    .header("content-md5", &checksum)
-                    .body(reqwest::Body::wrap_stream(body))
-                    .send();
+                    .header("content-md5", &checksum);
+                if let Proof::Part(sha, _, _) = integrity {
+                    request = request.header("x-amz-checksum-sha256", sha);
+                }
+                if let Proof::Immutable(owner) = integrity {
+                    request = request
+                        .header(sealed::OWNER, owner.to_string())
+                        .header(reqwest::header::IF_NONE_MATCH, "*");
+                }
+                let request = request.body(reqwest::Body::wrap_stream(body)).build()?;
+                let watched = super::relay::transport::Attempt::default();
+                let request = super::relay::transport::send(
+                    client,
+                    self.route.as_ref(),
+                    request,
+                    length,
+                    self.options.retry_timeout.saturating_sub(started.elapsed()),
+                    Some(&watched),
+                );
                 tokio::pin!(request);
                 let mut ended = false;
                 loop {
-                    let deadline = *activity.borrow() + self.options.request_timeout;
+                    let mut deadline = activity.borrow().at + self.options.request_timeout;
+                    if self.route.is_some()
+                        && crate::storage::resource_gate::PRIORITY
+                            .try_with(|p| *p == crate::storage::resource_gate::FOREGROUND)
+                            .unwrap_or(true)
+                    {
+                        deadline = deadline.min(started + self.options.retry_timeout);
+                    }
                     tokio::select! {
-                        response = &mut request => return response.map_err(|error| anyhow::Error::from(error.without_url())),
+                        response = &mut request => return response,
                         changed = activity.changed(), if !ended => { ended = changed.is_err(); },
-                        _ = tokio::time::sleep_until(deadline) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 upload made no progress").into()),
+                        _ = tokio::time::sleep_until(deadline) => { watched.stalled(self.route.as_ref()); return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 upload made no progress").into()); },
                     }
                 }
             };
@@ -508,6 +625,43 @@ impl Streaming {
                     }
                 }
             };
+            tracing::debug!(
+                target: "mokyu::s3::upload",
+                transport = "stream", method = "PUT", part,
+                attempt = attempt + 1, planned_bytes = length, body_bytes = activity.borrow().bytes,
+                status = response.as_ref().ok().map(|r| r.status().as_u16()),
+                elapsed_us = attempt_start.elapsed().as_micros() as u64,
+                "S3 upload attempt"
+            );
+            if (complete || activity.borrow().bytes == length)
+                && response.is_err()
+                && let Proof::Part(sha, upload, number) = integrity
+                && let Ok(Some(page)) = self.parts(key, upload, number - 1).await
+                && page.sha256.get(&number).is_some_and(|value| value == sha)
+                && let Some(part) = page
+                    .items
+                    .iter()
+                    .find(|p| p.number == number && p.size == length)
+            {
+                return Ok(PartId {
+                    content_id: part.etag.clone(),
+                });
+            }
+            if let Proof::Immutable(owner) = integrity
+                && ((response.is_err() && (complete || activity.borrow().bytes == length))
+                    || response.as_ref().is_ok_and(|reply| {
+                        reply.status() == reqwest::StatusCode::PRECONDITION_FAILED
+                    }))
+            {
+                let remaining = self.options.retry_timeout.saturating_sub(started.elapsed());
+                if tokio::time::timeout(remaining, self.confirm_sealed(key, owner, length))
+                    .await??
+                {
+                    return Ok(PartId {
+                        content_id: String::new(),
+                    });
+                }
+            }
             let retryable = match &response {
                 Ok(response) => {
                     response.status().is_server_error()
@@ -519,15 +673,26 @@ impl Streaming {
                             || error.is_connect()
                             || error.is_request()
                             || error.is_body()
-                    }) || error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+                    }) || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset
+                        )
+                    })
                 }
             };
             if let Ok(response) = &response
                 && response.status().is_success()
             {
                 ensure!(complete, "S3 accepted an incomplete upload request");
+                if let Proof::Part(expected, _, _) = integrity
+                    && let Some(actual) = response.headers().get("x-amz-checksum-sha256")
+                {
+                    ensure!(
+                        actual.as_bytes() == expected.as_bytes(),
+                        "S3 returned a different part checksum"
+                    );
+                }
                 return Ok(PartId {
                     content_id: response
                         .headers()
@@ -537,7 +702,14 @@ impl Streaming {
                         .to_owned(),
                 });
             }
-            let delay = Duration::from_millis(100u64.saturating_mul(1 << (attempt + 1).min(5)));
+            let delay = response
+                .as_ref()
+                .ok()
+                .and_then(|r| super::relay::sender::retry_after(r.headers()))
+                .unwrap_or_default()
+                .max(Duration::from_millis(
+                    100u64.saturating_mul(1 << (attempt + 1).min(5)),
+                ));
             if !retryable
                 || attempt >= self.options.max_retries
                 || started.elapsed().saturating_add(delay) >= self.options.retry_timeout
@@ -757,13 +929,14 @@ impl Streaming {
             )
             .await?;
         let reply = self
-            .client
-            .post(url)
-            .header(reqwest::header::CONTENT_TYPE, "application/xml")
-            .body(body)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)?;
+            .control_call(
+                reqwest::Method::POST,
+                url,
+                &[("content-type", "application/xml")],
+                body.into(),
+                false,
+            )
+            .await?;
         let status = reply.status();
         let mut stream = reply.bytes_stream();
         let mut bytes = Vec::new();

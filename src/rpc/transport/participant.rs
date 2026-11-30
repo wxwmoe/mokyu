@@ -21,6 +21,7 @@ use tonic::Status;
 pub(crate) enum Services {
     None,
     Storage(Arc<crate::node::storage::server::Service>),
+    Data(Arc<crate::storage::relay::receiver::Receiver>),
 }
 
 pub(crate) async fn run(
@@ -119,6 +120,13 @@ pub(crate) async fn handle(services: Services, mut call: Call) {
         (Services::Storage(service), Some(method)) if number >> 8 == 0x0a => {
             return service.handle(method, call).await;
         }
+        (
+            Services::Data(service),
+            Some(
+                method @ (NodeMethod::NodeTransportReserveRelay
+                | NodeMethod::NodeTransportTransferRelay),
+            ),
+        ) => return service.serve(method, call).await,
         _ => Err(Status::unimplemented("unsupported node call")),
     };
     if let Err(error) = result {

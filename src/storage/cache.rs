@@ -56,6 +56,14 @@ impl CacheFile {
         path: std::path::PathBuf,
         disk: &Arc<super::Disk>,
     ) -> std::io::Result<()> {
+        if path.extension().is_none()
+            && path
+                .parent()
+                .and_then(std::path::Path::parent)
+                .is_some_and(|dir| dir == disk.root.join("pending/objects"))
+        {
+            super::resume::forget(&path).await?;
+        }
         if path.extension().is_some_and(|ext| ext == "part") {
             for ext in ["map", "map.tmp"] {
                 if let Err(error) = disk.remove_committed(path.with_extension(ext)).await

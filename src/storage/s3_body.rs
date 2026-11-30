@@ -8,6 +8,12 @@ use tokio::{
     time::Instant,
 };
 
+#[derive(Clone, Copy)]
+pub(in crate::storage) struct Progress {
+    pub at: Instant,
+    pub bytes: u64,
+}
+
 pub(in crate::storage) fn upload_body<'a, D: Digest + Send + 'a>(
     mut source: BoxStream<'a, Result<Bytes>>,
     length: u64,
@@ -15,14 +21,20 @@ pub(in crate::storage) fn upload_body<'a, D: Digest + Send + 'a>(
 ) -> (
     impl Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     impl Future<Output = Result<bool>> + Send + 'a,
-    watch::Receiver<Instant>,
+    watch::Receiver<Progress>,
 ) {
     let (sender, receiver) = mpsc::channel::<Bytes>(2);
-    let (progress, activity) = watch::channel(Instant::now());
+    let (progress, activity) = watch::channel(Progress {
+        at: Instant::now(),
+        bytes: 0,
+    });
     let body =
         futures_util::stream::unfold((receiver, progress), |(mut receiver, progress)| async {
             let bytes = receiver.recv().await?;
-            progress.send_replace(Instant::now());
+            progress.send_modify(|progress| {
+                progress.at = Instant::now();
+                progress.bytes += bytes.len() as u64;
+            });
             Some((Ok(bytes), (receiver, progress)))
         });
     let feed = async move {

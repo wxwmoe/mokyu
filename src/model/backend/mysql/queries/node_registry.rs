@@ -43,6 +43,23 @@ pub(in super::super) fn node(id: Uuid) -> Rows<'static, Node> {
     sqlx::query_as("SELECT n.id,n.role,n.enabled,n.credential_generation,n.credential_encrypted,n.run_state,(SELECT deployment_id FROM mokyu_meta WHERE id=1 LOCK IN SHARE MODE) AS deployment_id FROM nodes n WHERE n.id=? FOR UPDATE").bind(id)
 }
 
+pub(in super::super) fn advertise(
+    id: Uuid,
+    endpoint: Option<crate::model::session::Advertisement<'_>>,
+) -> Statement<'_> {
+    sqlx::query("UPDATE nodes SET data_region=?,data_url=? WHERE id=?")
+        .bind(endpoint.map(|e| e.region))
+        .bind(endpoint.map(|e| e.url))
+        .bind(id)
+}
+
+pub(in super::super) fn relay_peers(
+    region: &str,
+    sender: Uuid,
+) -> Rows<'_, (Uuid, String, Vec<u8>, Json<Lease>)> {
+    sqlx::query_as("SELECT n.id,n.data_url,n.credential_encrypted,n.run_state FROM nodes n LEFT JOIN node_handoffs h ON h.node_id=n.id WHERE n.data_region=BINARY ? AND n.id<>? AND n.enabled AND n.role IN ('data','node') AND n.data_url IS NOT NULL AND n.credential_encrypted IS NOT NULL AND n.run_state IS NOT NULL AND (h.state IS NULL OR h.state='serving') ORDER BY n.id").bind(region).bind(sender)
+}
+
 pub(in super::super) fn named(name: &str) -> Rows<'_, Node> {
     sqlx::query_as("SELECT n.id,n.role,n.enabled,n.credential_generation,n.credential_encrypted,n.run_state,(SELECT deployment_id FROM mokyu_meta WHERE id=1 LOCK IN SHARE MODE) AS deployment_id FROM nodes n WHERE n.name=? FOR UPDATE").bind(name)
 }
@@ -196,15 +213,5 @@ pub(in super::super) fn set_node_key(id: Uuid, generation: i64, public: &str) ->
     sqlx::query("UPDATE nodes SET node_public_key=?,key_generation=? WHERE id=?")
         .bind(public)
         .bind(generation)
-        .bind(id)
-}
-
-pub(in super::super) fn advertise(
-    id: Uuid,
-    endpoint: Option<crate::model::session::Advertisement<'_>>,
-) -> Statement<'_> {
-    sqlx::query("UPDATE nodes SET data_region=?,data_url=? WHERE id=?")
-        .bind(endpoint.map(|e| e.region))
-        .bind(endpoint.map(|e| e.url))
         .bind(id)
 }

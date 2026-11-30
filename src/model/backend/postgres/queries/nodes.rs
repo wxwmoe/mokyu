@@ -382,6 +382,14 @@ impl crate::model::cluster::NodeSessions for Backend {
     ) -> Result<bool> {
         transactions::report_node_session(self, node, key, run, report, sample_interval).await
     }
+    async fn relay_peers(
+        &self,
+        region: &str,
+        sender: Uuid,
+    ) -> Result<Vec<crate::model::session::RelayPeer>> {
+        Ok(sqlx::query_as("SELECT n.id,n.data_url AS url,s.boot_id AS boot,s.fence,s.epoch,n.credential_encrypted AS credential FROM nodes n JOIN node_sessions s ON s.node_id=n.id AND s.credential_generation=n.credential_generation LEFT JOIN node_handoffs h ON h.node_id=n.id WHERE n.data_region=$1 AND n.id<>$2 AND n.enabled AND n.role IN ('data','node') AND n.data_url IS NOT NULL AND n.credential_encrypted IS NOT NULL AND NOT s.draining AND s.expires_at>clock_timestamp() AND (h.state IS NULL OR h.state='serving') ORDER BY n.id LIMIT 16")
+            .bind(region).bind(sender).fetch_all(&self.pool).await?)
+    }
     async fn open_advertised_session(
         &self,
         node: &crate::cluster::NodeState,

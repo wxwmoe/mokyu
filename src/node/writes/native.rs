@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::node_native::{Action, Completion, SourceError, Work};
-use futures_util::stream::BoxStream;
+use futures_util::{TryStreamExt, stream::BoxStream};
 use md5::{Digest, Md5};
 use tokio::io::AsyncReadExt;
 
@@ -585,7 +585,13 @@ impl Writes {
             let completed = operation
                 .guard(node, &grants, async {
                     backend.store.ensure_verified().await?;
-                    match backend.store.backend.head(&path).await {
+                    match crate::storage::relay::verifying(
+                        &plan.upload,
+                        value.size as u64,
+                        backend.store.backend.head(&path),
+                    )
+                    .await
+                    {
                         Ok(meta) => {
                             ensure!(
                                 meta.size == value.size as u64,
@@ -626,7 +632,12 @@ impl Writes {
                         .complete(&path, plan.upload.upstream.as_deref().unwrap(), &parts)
                         .await;
                     if result.is_err()
-                        && let Ok(meta) = backend.store.backend.head(&path).await
+                        && let Ok(meta) = crate::storage::relay::verifying(
+                            &plan.upload,
+                            value.size as u64,
+                            backend.store.backend.head(&path),
+                        )
+                        .await
                     {
                         ensure!(
                             meta.size == value.size as u64,
@@ -648,7 +659,13 @@ impl Writes {
             let (digest, hash, sums, page_tail) = operation
                 .guard(node, &grants, async {
                     let _read = self.reads.reader.acquire(&self.reads.reader.io, 1).await?;
-                    let mut body = backend.store.backend.get(&path).await?.into_stream();
+                    let mut body = crate::storage::relay::verifying(
+                        &plan.upload,
+                        value.size as u64,
+                        backend.store.backend.get(&path),
+                    )
+                    .await?
+                    .into_stream();
                     let mut full =
                         Integrity::new(&hyper::HeaderMap::new(), value.algorithm.as_deref())?;
                     let mut hash = blake3::Hasher::new();
@@ -691,7 +708,10 @@ impl Writes {
                         );
                     }
                     ensure!(
-                        rest.is_empty() && body.next().await.transpose()?.is_none(),
+                        rest.is_empty()
+                            && !(&mut body)
+                                .try_any(|chunk| futures_util::future::ready(!chunk.is_empty()))
+                                .await?,
                         "completed native object exceeds manifest"
                     );
                     let (digest, sums) = full.finish(None)?;

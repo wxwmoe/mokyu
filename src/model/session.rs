@@ -25,6 +25,16 @@ pub(crate) struct Advertisement<'a> {
 }
 
 #[derive(sqlx::FromRow)]
+pub(crate) struct RelayPeer {
+    pub id: Uuid,
+    pub url: String,
+    pub boot: Uuid,
+    pub fence: Uuid,
+    pub epoch: i64,
+    pub credential: Vec<u8>,
+}
+
+#[derive(sqlx::FromRow)]
 pub(crate) struct Session {
     pub credential_generation: i64,
     pub boot_id: Uuid,

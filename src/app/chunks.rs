@@ -154,10 +154,12 @@ impl App {
             && profile.write_durability.as_deref() == Some("buffered")
             && !self.storage.write_overdue(storage_id, &profile)
             && self.storage.is_local(storage_id)?;
-        let cache = self
-            .storage
-            .put_received(&c, encoded, cache, buffered)
-            .await?;
+        let mode = if buffered {
+            crate::storage::ChunkWrite::Buffered
+        } else {
+            crate::storage::ChunkWrite::New
+        };
+        let cache = self.storage.put_chunk(&c, encoded, cache, mode).await?;
         #[cfg(feature = "fault-injection")]
         crate::faults::point("chunk-stored").await;
         self.chunks.complete(stream, offset, &c).await?;
@@ -243,7 +245,15 @@ impl App {
         self.chunks.repair_metadata(&repair).await?;
         #[cfg(feature = "fault-injection")]
         crate::faults::point("repair-uploading").await;
-        let cache = self.storage.put(&repair.chunk, encoded, cache).await?;
+        let cache = self
+            .storage
+            .put_chunk(
+                &repair.chunk,
+                encoded,
+                cache,
+                crate::storage::ChunkWrite::Repair,
+            )
+            .await?;
         #[cfg(feature = "fault-injection")]
         crate::faults::point("repair-stored").await;
         self.storage.verify_chunk(&repair.chunk).await?;

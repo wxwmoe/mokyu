@@ -135,7 +135,34 @@ pub(crate) struct Store {
     verified: Arc<tokio::sync::OnceCell<()>>,
 }
 
+pub(super) async fn put_new(
+    backend: &dyn ObjectStore,
+    streaming: Option<&super::s3::Streaming>,
+    path: &Path,
+    payload: object_store::PutPayload,
+) -> Result<()> {
+    if let Some(upload) = streaming.filter(|upload| upload.route.is_some()) {
+        return upload.put_payload(path, payload).await;
+    }
+    backend.put(path, payload).await?;
+    Ok(())
+}
+
 impl Store {
+    pub(crate) async fn put_new(
+        &self,
+        path: &Path,
+        payload: object_store::PutPayload,
+    ) -> Result<()> {
+        put_new(
+            self.backend.as_ref(),
+            self.streaming.as_ref(),
+            path,
+            payload,
+        )
+        .await
+    }
+
     pub fn build_control(
         row: &Record,
         options: Options,
@@ -218,6 +245,14 @@ impl Store {
     }
 
     pub(crate) fn connect(row: &Connection, options: Options) -> Result<Self> {
+        Self::connect_regional(row, options, None)
+    }
+
+    pub(crate) fn connect_regional(
+        row: &Connection,
+        options: Options,
+        binding: Option<&super::relay::sender::Binding>,
+    ) -> Result<Self> {
         let marker = super::marker::identity(&row.identity_marker)?;
         ensure!(
             marker.storage_id == row.id,
@@ -240,6 +275,9 @@ impl Store {
             "s3" => {
                 let access = row.access.as_deref().context("S3 access key is missing")?;
                 let secret = row.secret.as_deref().context("S3 secret key is missing")?;
+                let route = binding
+                    .map(|b| super::relay::sender::Route::new(b.clone(), row.id, secret))
+                    .transpose()?;
                 let build_client = || {
                     reqwest::Client::builder()
                         .connect_timeout(options.connect_timeout)
@@ -278,6 +316,8 @@ impl Store {
                             ..Default::default()
                         })
                         .with_http_connector(super::s3::Connector {
+                            route: route.clone(),
+                            retry_window: options.retry_timeout,
                             main: client.clone(),
                             ahead: build_client()?,
                         })
@@ -286,6 +326,7 @@ impl Store {
                 let store = Arc::new(PrefixStore::new(remote.as_ref().clone(), prefix.clone()));
                 multipart = Some(store.clone());
                 streaming = Some(super::s3::Streaming {
+                    route,
                     statistics: None,
                     signer: store.clone(),
                     bucket_signer: remote,

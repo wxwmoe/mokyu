@@ -74,7 +74,12 @@ struct Spool<'a> {
 
 enum Destination<'a> {
     Local(Local),
-    Single(Arc<dyn ObjectStore>, Path, Vec<Bytes>),
+    Single(
+        Arc<dyn ObjectStore>,
+        Option<&'a super::s3::Streaming>,
+        Path,
+        Vec<Bytes>,
+    ),
     Multipart(WriteMultipart),
     Spool(Box<Spool<'a>>),
     Stream {
@@ -127,6 +132,7 @@ impl<'a> Writer<'a> {
 
     pub(crate) async fn new(
         backend: Arc<dyn ObjectStore>,
+        streaming: Option<&'a super::s3::Streaming>,
         path: Path,
         root: Option<&FilePath>,
         upper: usize,
@@ -159,7 +165,7 @@ impl<'a> Writer<'a> {
                 permit,
             })
         } else if upper <= SINGLE_PUT {
-            Destination::Single(backend, path, Vec::new())
+            Destination::Single(backend, streaming, path, Vec::new())
         } else {
             Destination::Multipart(WriteMultipart::new_with_chunk_size(
                 backend.put_multipart(&path).await?,
@@ -194,7 +200,7 @@ impl<'a> Writer<'a> {
                 })
                 .await??;
             }
-            Destination::Single(_, _, parts) => parts.push(bytes),
+            Destination::Single(_, _, _, parts) => parts.push(bytes),
             Destination::Multipart(upload) => {
                 upload.wait_for_capacity(1).await?;
                 upload.put(bytes);
@@ -229,8 +235,14 @@ impl<'a> Writer<'a> {
                 )
                 .await?;
             }
-            Destination::Single(backend, path, parts) => {
-                backend.put(&path, parts.into_iter().collect()).await?;
+            Destination::Single(backend, streaming, path, parts) => {
+                super::model::put_new(
+                    backend.as_ref(),
+                    streaming,
+                    &path,
+                    parts.into_iter().collect(),
+                )
+                .await?;
             }
             Destination::Multipart(upload) => {
                 upload.finish().await?;

@@ -209,25 +209,50 @@ async fn process(app: &App, work: &RawUpload) -> Result<()> {
     }
     if work.source.pending_upload {
         app.ensure_mode()?;
-        app.storage
-            .restart_raw_upload(
-                &work.source,
-                work.token.context("raw upload token is missing")?,
-            )
-            .await?;
-        let mut reader = app.storage.raw_reader_uncached(&work.source, false).await?;
-        app.storage
-            .send_raw(
-                work.source.storage_id,
-                work.source.id,
-                work.source.location_id,
-                &mut reader.file,
-                work.source.size as u64,
-                work.source.digest.as_deref().unwrap(),
+        let store = app.storage.store_backend(work.source.storage_id)?;
+        if let Some(s3) = &store.streaming
+            && s3.route.is_some()
+            && crate::storage::resume::needed(work.source.size as u64)
+        {
+            let _permit = store.writes.acquire().await?;
+            let source = &work.source;
+            let path = crate::storage::cache::CacheFile::PendingRaw
+                .path(&app.config.instance.data_path, source.location_id);
+            crate::storage::resume::flush(
+                s3,
+                &path,
+                source.storage_id,
+                source.address(),
+                source.size as u64,
+                source
+                    .digest
+                    .as_deref()
+                    .context("raw digest missing")?
+                    .try_into()?,
                 hash.as_ref(),
-                work.token,
             )
             .await?;
+        } else {
+            app.storage
+                .restart_raw_upload(
+                    &work.source,
+                    work.token.context("raw upload token is missing")?,
+                )
+                .await?;
+            let mut reader = app.storage.raw_reader_uncached(&work.source, false).await?;
+            app.storage
+                .send_raw(
+                    work.source.storage_id,
+                    work.source.id,
+                    work.source.location_id,
+                    &mut reader.file,
+                    work.source.size as u64,
+                    work.source.digest.as_deref().unwrap(),
+                    hash.as_ref(),
+                    work.token,
+                )
+                .await?;
+        }
     }
     #[cfg(feature = "fault-injection")]
     crate::faults::point("raw-upload-before-commit").await;

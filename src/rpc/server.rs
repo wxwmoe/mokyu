@@ -1272,6 +1272,51 @@ impl NodeControl for Service {
         }))
     }
 
+    async fn authorize_relay(
+        &self,
+        request: Request<wire::RelayRequest>,
+    ) -> Result<Response<wire::RelayReply>, Status> {
+        let node = request
+            .extensions()
+            .get::<NodeState>()
+            .cloned()
+            .ok_or_else(|| Status::unauthenticated("node identity required"))?;
+        if !matches!(node.role.as_str(), "data" | "node") {
+            return Err(Status::permission_denied("role cannot send S3 transfers"));
+        }
+        let request = request.into_inner();
+        if request.claim.len() > 16 * 1024 {
+            return Err(Status::resource_exhausted("relay request is too large"));
+        }
+        let run = super::read::run(request.run)?;
+        let app = &self.app;
+        let snapshot = bounded(app.node_sessions.sync_node(
+            &node,
+            &app.secrets.credential_key,
+            run,
+        ))
+        .await?;
+        if snapshot.maintenance || snapshot.storage_closed {
+            return Err(Status::failed_precondition("S3 writes are unavailable"));
+        }
+        let claim = serde_json::from_slice(&request.claim)
+            .map_err(|_| Status::invalid_argument("invalid relay operation"))?;
+        let grant = bounded(crate::storage::relay::issue(
+            app.storage_records.as_ref(),
+            app.storage_profiles.as_ref(),
+            app.node_sessions.as_ref(),
+            app.node_writes.as_ref(),
+            &app.secrets.credential_key,
+            node.deployment_id,
+            node.node_id,
+            claim,
+        ))
+        .await?;
+        Ok(Response::new(wire::RelayReply {
+            grant: serde_json::to_vec(&grant)
+                .map_err(|_| Status::internal("could not encode relay grant"))?,
+        }))
+    }
     async fn probe(
         &self,
         request: Request<wire::LatencyProbe>,

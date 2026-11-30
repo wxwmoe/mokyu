@@ -5180,6 +5180,7 @@ export interface components {
             read_concurrency?: number | null;
             read_integrity?: string;
             read_source_validation?: string;
+            relay_region?: string | null;
             request_timeout: string;
             retry_timeout: string;
             /** Format: int64 */

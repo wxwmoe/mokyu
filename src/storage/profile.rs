@@ -47,6 +47,8 @@ pub(crate) struct StorageProfile {
     pub request_timeout: String,
     pub max_retries: i32,
     pub retry_timeout: String,
+    #[serde(default, deserialize_with = "crate::config::storage::optional_setting")]
+    pub relay_region: Option<String>,
     pub priority_aging: String,
     pub min_storage_duration: String,
     pub unreferenced_grace: String,
@@ -305,6 +307,10 @@ pub(crate) fn validate(profile: &StorageProfile, storage_type: &str) -> anyhow::
 
 fn validate_fields(profile: &StorageProfile, storage_type: &str) -> Result<()> {
     use crate::config::{bytes, cache_bytes, seconds};
+    if let Some(region) = &profile.relay_region {
+        anyhow::ensure!(storage_type == "s3", "relay_region requires an S3 backend");
+        crate::config::storage::label(region, "relay_region")?;
+    }
     anyhow::ensure!(
         matches!(
             profile.file_delivery.as_str(),

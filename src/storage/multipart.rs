@@ -212,7 +212,7 @@ impl Storage {
         let _global = self.controls.acquire().await?;
         let _permit = target.controls.acquire().await?;
         let path = remote_path(upload.source);
-        match target.backend.head(&path).await {
+        match super::relay::verifying(upload, size as u64, target.backend.head(&path)).await {
             Ok(meta) => {
                 ensure!(
                     meta.size == size as u64,
@@ -238,7 +238,9 @@ impl Storage {
             .await;
         if result.is_err() {
             // A lost Complete response is resolved by verifying the immutable final object.
-            if let Ok(meta) = target.backend.head(&path).await {
+            if let Ok(meta) =
+                super::relay::verifying(upload, size as u64, target.backend.head(&path)).await
+            {
                 ensure!(
                     meta.size == size as u64,
                     "completed S3 object length differs"
@@ -251,12 +253,14 @@ impl Storage {
     pub(crate) fn remote_body<'a>(
         &'a self,
         upload: &'a RemoteUpload,
+        size: u64,
     ) -> BoxStream<'a, Result<Bytes>> {
         Box::pin(async_stream::try_stream! {
             let target=self.store_backend(upload.storage)?;
             let _global=self.reads.acquire().await?;
             let _permit=target.reads.acquire().await?;
-            let result=target.backend.get(&remote_path(upload.source)).await?;
+            let path=remote_path(upload.source);
+            let result=super::relay::verifying(upload, size, target.backend.get(&path)).await?;
             self.backend_gets.fetch_add(1,Ordering::Relaxed);
             let mut stream=result.into_stream();
             while let Some(bytes)=stream.next().await {

@@ -561,6 +561,32 @@ impl NodeSessions for Backend {
         tx.commit().await?;
         Ok(())
     }
+    async fn relay_peers(&self, region: &str, sender: Uuid) -> Result<Vec<session::RelayPeer>> {
+        use futures_util::TryStreamExt;
+        let epoch = q::epoch(self)?;
+        let mut tx = q::begin(self).await?;
+        let mut rows = q::relay_peers(region, sender).fetch(&mut *tx);
+        let mut peers = Vec::new();
+        while let Some((id, url, credential, Json(lease))) = rows.try_next().await? {
+            if !lease.draining && lease.storage_run(epoch).is_some() {
+                peers.push(session::RelayPeer {
+                    id,
+                    url,
+                    credential,
+                    boot: lease.boot,
+                    fence: lease.fence,
+                    epoch: lease.epoch,
+                });
+                if peers.len() == 16 {
+                    break;
+                }
+            }
+        }
+        drop(rows);
+        tx.commit().await?;
+        Ok(peers)
+    }
+
     async fn open_advertised_session(
         &self,
         state: &NodeState,
@@ -626,6 +652,9 @@ impl NodeSessions for Backend {
                 .await?;
             super::queries::work::requeue(&mut tx).await?;
         }
+        q::advertise(state.node_id, endpoint)
+            .execute(&mut *tx)
+            .await?;
         let lease = Lease {
             control,
             boot: input.boot,
@@ -662,9 +691,6 @@ impl NodeSessions for Backend {
             .execute(&mut *tx)
             .await?;
         let reply = snapshot(&mut tx, &lease, state.node_id).await?;
-        q::advertise(state.node_id, endpoint)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(reply)
     }

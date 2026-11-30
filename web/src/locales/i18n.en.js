@@ -617,6 +617,7 @@ export default {
   storeChangedFields: "{count} changed",
   profile_http_compression_enabled: "HTTP response compression",
   profile_file_delivery: "File delivery",
+  profile_relay_region: 'S3 relay region',
   profile_file_delivery_prefix: "Proxy directory prefix",
   storeDelivery_application: "Application stream",
   storeDelivery_x_accel_redirect: "Nginx X-Accel-Redirect",

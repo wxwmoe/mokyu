@@ -179,25 +179,38 @@ impl Writes {
             .streaming
             .as_ref()
             .context("S3 streaming upload missing")?;
-        upload
-            .put(
-                &crate::storage::raw::remote_path(source.address()),
+        if upload.route.is_some() && crate::storage::resume::needed(source.size as u64) {
+            crate::storage::resume::flush(
+                upload,
+                &path,
+                source.storage_id,
+                source.address(),
                 source.size as u64,
                 digest,
-                || {
-                    super::native::replay(path.clone(), source.size, hex::encode(digest))
-                        .map_ok(|bytes| {
-                            Bytes::from_owner(Upload {
-                                bytes,
-                                _memory: memory.clone(),
-                                _io: io.clone(),
-                                _grants: grants.clone(),
-                            })
-                        })
-                        .boxed()
-                },
+                None,
             )
             .await?;
+        } else {
+            upload
+                .put(
+                    &crate::storage::raw::remote_path(source.address()),
+                    source.size as u64,
+                    digest,
+                    || {
+                        super::native::replay(path.clone(), source.size, hex::encode(digest))
+                            .map_ok(|bytes| {
+                                Bytes::from_owner(Upload {
+                                    bytes,
+                                    _memory: memory.clone(),
+                                    _io: io.clone(),
+                                    _grants: grants.clone(),
+                                })
+                            })
+                            .boxed()
+                    },
+                )
+                .await?;
+        }
         #[cfg(feature = "fault-injection")]
         crate::faults::point("node-cache-uploaded").await;
         Ok(Outcome::Uploaded)

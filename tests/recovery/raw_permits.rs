@@ -402,7 +402,7 @@ async fn raw_permit_order_cancellation_and_retry() -> Result<()> {
             .complete_remote(&upload, &[(1, tag)], data.len() as i64)
             .await?
     );
-    let mut body = storage.remote_body(&upload);
+    let mut body = storage.remote_body(&upload, data.len() as u64);
     let mut received = Vec::new();
     while let Some(bytes) = body.next().await {
         received.extend_from_slice(&bytes?);

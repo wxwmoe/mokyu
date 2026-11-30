@@ -156,7 +156,13 @@ pub(super) async fn run(
         .map_err(|_| anyhow::anyhow!("node transport already active"))?;
     let mut workers: BoxFuture<'_, Result<()>> = Box::pin(background(node.clone()));
     use crate::rpc::transport::participant::Services;
-    let inbound = Services::None;
+    let inbound = if matches!(role, Role::Data | Role::Node) {
+        Services::Data(crate::storage::relay::receiver::Receiver::new(
+            node.clone(),
+        )?)
+    } else {
+        Services::None
+    };
     let result = tokio::select! {
         result = crate::rpc::transport::participant::run(&node.config.instance, identity, pool, incoming, &start_budget,node.client.clone(),inbound) => result,
         result = &mut status => { status = Box::pin(std::future::pending()); result },

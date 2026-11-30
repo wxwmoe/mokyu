@@ -163,7 +163,7 @@ impl NodeContext {
                 .with_region(config.instance.region.clone())
                 .with_node_url(config.instance.node_url.clone()),
         );
-        Ok(Arc::new(Self {
+        let node = Arc::new(Self {
             config,
             budget: OnceLock::new(),
             body: Mutex::new(None),
@@ -203,7 +203,14 @@ impl NodeContext {
             mode: watch::channel(Mode::Running).0,
             started: AtomicBool::new(false),
             _file_lock: lock,
-        }))
+        });
+        let _ = node
+            .io
+            .relay
+            .set(crate::storage::relay::sender::Origin::Node(Arc::downgrade(
+                &node,
+            )));
+        Ok(node)
     }
 
     pub(crate) fn subscribe(&self) -> watch::Receiver<State> {

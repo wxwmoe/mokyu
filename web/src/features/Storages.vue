@@ -57,13 +57,14 @@ const profileFields: ProfileField[] = [
 const ioFields: ProfileField[] = [
   { key: 'public_cache_validation', valueType: 'text' }, { key: 'cors_cache_enabled', valueType: 'boolean' }, { key: 'public_cache_refresh_interval', valueType: 'text' }, { key: 'public_cache_max_age', valueType: 'text' },
   { key: 'read_source_validation', valueType: 'text' }, { key: 'source_validation_max_age', valueType: 'text' }, { key: 'read_integrity', valueType: 'text' },
+  { key: 'relay_region', valueType: 'text' },
   { key: 'file_delivery', valueType: 'text' }, { key: 'file_delivery_prefix', valueType: 'text' }, { key: 'http_compression_enabled', valueType: 'boolean' },
   { key: 'write_processing', valueType: 'text' }, { key: 'write_durability', valueType: 'text' }, { key: 'upload_cache', valueType: 'boolean' }, { key: 'upload_cache_overflow', valueType: 'text' },
   { key: 'write_flush_interval', valueType: 'text' }, { key: 'write_backlog_max_age', valueType: 'text' }, { key: 'background_scheduling', valueType: 'text' },
 ]
 const ioKeys = new Set(ioFields.map(field => field.key))
 const profileGroups = computed(() => [
-  { title: 'storeGroupIo', fields: ioFields.filter(field => (field.key !== 'write_durability' || single.value) && (field.key !== 'file_delivery_prefix' || profileDraft.value?.file_delivery !== 'application')) },
+  { title: 'storeGroupIo', fields: ioFields.filter(field => (field.key !== 'relay_region' || (draft.type === 's3' && !single.value)) && (field.key !== 'write_durability' || single.value) && (field.key !== 'file_delivery_prefix' || profileDraft.value?.file_delivery !== 'application')) },
   { title: 'storeGroupLifecycle', fields: profileFields.slice(0, 11) },
   { title: 'storeGroupCache', fields: profileFields.slice(11, 23).filter(field => !ioKeys.has(field.key)) },
   { title: 'storeGroupPacking', fields: profileFields.slice(23, 41) },
@@ -105,7 +106,7 @@ function profileDefaults(type: string): Record<ProfileKey, string | number | boo
     cdc_enabled: true, deduplication_enabled: false, write_processing: 'inline', write_durability: status.data.value?.deployment_mode === 'single' ? 'durable' : null,
     public_cache_validation: 'strict', cors_cache_enabled: false, public_cache_refresh_interval: '1s', public_cache_max_age: '5s', read_source_validation: 'strict', source_validation_max_age: '5s', read_integrity: 'inline', file_delivery: 'application', file_delivery_prefix: null, http_compression_enabled: true,
     write_flush_interval: '0s', write_backlog_max_age: '300s', background_scheduling: 'balanced',
-    connect_timeout: '5s', request_timeout: '30s', max_retries: 3, retry_timeout: '120s', priority_aging: '30s',
+    connect_timeout: '5s', request_timeout: '30s', max_retries: 3, retry_timeout: '120s', relay_region: null, priority_aging: '30s',
     min_storage_duration: '0s', unreferenced_grace: '48h', deleted_chunk_retention: '7d', upload_retention: '24h', multipart_idle_timeout: '24h', min_free_space: s3 ? null : '1GiB', cache_enabled: s3,
     cache_soft_limit: null, cache_entries: null, upload_cache: s3, upload_cache_size: null, upload_cache_overflow: 'fallback', compression_enabled: s3,
     compression_strategy: 'always', compression_level: 6, compression_sample_level: 3, compression_min_savings_percent: 2,
@@ -147,6 +148,7 @@ watch(() => draft.type, value => {
   }
   else {
     profileDraft.value.min_free_space = value === 'local' ? profileDraft.value.min_free_space || '1GiB' : null
+    if (value !== 's3') profileDraft.value.relay_region = null
     if (value !== 'local' && profileDraft.value.file_delivery === 'x_sendfile') setDelivery('application')
     if (value === 'local') Object.assign(profileDraft.value, { cache_enabled: false, upload_cache: false })
     if (!canBufferInMemory.value && profileDraft.value.write_durability === 'volatile') profileDraft.value.write_durability = 'durable'
@@ -168,6 +170,10 @@ function input() {
 function profileInput(field: ProfileField, event: Event) {
   if (!profileDraft.value) return
   const target = event.target as HTMLInputElement
+  if (field.key === 'relay_region') {
+    profileDraft.value.relay_region = target.value.trim() || null
+    return
+  }
   profileDraft.value[field.key] = field.valueType === 'boolean' ? target.checked : field.valueType === 'number' ? (target.value ? Number(target.value) : null) : target.value
 }
 function setDelivery(value: string) {

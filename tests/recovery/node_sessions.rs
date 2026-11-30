@@ -119,7 +119,20 @@ async fn postgres_node_sessions_recover_across_controls_and_fence_old_runs() -> 
         connection: Uuid::new_v4(),
         previous_epoch: 0,
     };
-    let initial = first.open_session(&node, &key, hello).await?;
+    let sender = Uuid::new_v4();
+    let endpoint = crate::model::session::Advertisement {
+        region: "jp",
+        url: "tcp://data-a.test:9003",
+    };
+    let initial = first
+        .open_advertised_session(&node, &key, hello, Some(endpoint))
+        .await?;
+    let peers = second.relay_peers("jp", sender).await?;
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].url, endpoint.url);
+    assert_eq!(peers[0].boot, hello.boot);
+    assert!(second.relay_peers("jp", node.node_id).await?.is_empty());
+    assert!(second.relay_peers("hk", sender).await?.is_empty());
     assert_eq!(initial.epoch, 1);
     assert!(initial.valid_for_ms > 85_000 && initial.valid_for_ms <= 90_000);
     assert_eq!(initial.settings.len(), 5);
@@ -164,6 +177,7 @@ async fn postgres_node_sessions_recover_across_controls_and_fence_old_runs() -> 
             .is_err()
     );
     let replayed = second.open_session(&node, &key, hello).await?;
+    assert!(first.relay_peers("jp", sender).await?.is_empty());
     assert_eq!(initial.run.fence, replayed.run.fence);
     assert_eq!(initial.epoch + 1, replayed.epoch);
     assert!(
@@ -180,7 +194,16 @@ async fn postgres_node_sessions_recover_across_controls_and_fence_old_runs() -> 
         previous_epoch: replayed.epoch,
         ..hello
     };
-    let connected = second.open_session(&node, &key, reconnect).await?;
+    let changed = crate::model::session::Advertisement {
+        url: "tcp://data-b.test:9003",
+        ..endpoint
+    };
+    let connected = second
+        .open_advertised_session(&node, &key, reconnect, Some(changed))
+        .await?;
+    let peers = first.relay_peers("jp", sender).await?;
+    assert_eq!(peers[0].url, changed.url);
+    assert_eq!(peers[0].epoch, connected.epoch);
     assert_eq!(connected.epoch, replayed.epoch + 1);
     assert_eq!(connected.run.fence, initial.run.fence);
     assert!(first.open_session(&node, &key, hello).await.is_err());

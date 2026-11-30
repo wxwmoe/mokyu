@@ -158,21 +158,7 @@ impl File {
         &self,
         span: std::ops::Range<u64>,
     ) -> futures_util::stream::BoxStream<'_, Result<bytes::Bytes>> {
-        use tokio::io::AsyncReadExt;
-        Box::pin(async_stream::try_stream! {
-            if span.start > span.end || span.end > self.bytes {
-                Err(anyhow::anyhow!("raw replay range is invalid"))?;
-            }
-            let mut file = tokio::fs::File::open(&self.path).await?;
-            file.seek(std::io::SeekFrom::Start(span.start)).await?;
-            let mut left = span.end - span.start;
-            while left > 0 {
-                let mut bytes = vec![0; left.min(256 * 1024) as usize];
-                file.read_exact(&mut bytes).await?;
-                left -= bytes.len() as u64;
-                yield bytes::Bytes::from(bytes);
-            }
-        })
+        file_range(&self.path, self.bytes, span)
     }
 
     pub async fn publish(
@@ -401,4 +387,26 @@ impl Drop for File {
             }
         });
     }
+}
+
+pub(crate) fn file_range(
+    path: &std::path::Path,
+    bytes: u64,
+    span: std::ops::Range<u64>,
+) -> futures_util::stream::BoxStream<'_, Result<bytes::Bytes>> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(async_stream::try_stream! {
+        if span.start > span.end || span.end > bytes {
+            Err(anyhow::anyhow!("raw replay range is invalid"))?;
+        }
+        let mut file = tokio::fs::File::open(path).await?;
+        file.seek(std::io::SeekFrom::Start(span.start)).await?;
+        let mut left = span.end - span.start;
+        while left > 0 {
+            let mut bytes = vec![0; left.min(256 * 1024) as usize];
+            file.read_exact(&mut bytes).await?;
+            left -= bytes.len() as u64;
+            yield bytes::Bytes::from(bytes);
+        }
+    })
 }

@@ -528,6 +528,12 @@ impl App {
         });
         compression::Observations::start(Arc::downgrade(&app), compression_receiver);
         credential_activity::Activity::start(Arc::downgrade(&app), credential_receiver);
+        let _ = app
+            .storage
+            .relay
+            .set(crate::storage::relay::sender::Origin::Embedded(
+                Arc::downgrade(&app),
+            ));
         app.read_checks.bind(Arc::downgrade(&app));
         tokio::spawn(public_reads::run(Arc::downgrade(&app), public_receiver));
         tokio::spawn(crate::http::cors::run(Arc::downgrade(&app), cors_receiver));

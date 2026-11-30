@@ -12,6 +12,7 @@ use std::{ops::Range, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct Io {
+    pub(super) relay: crate::storage::relay::sender::Binding,
     pub(super) read: Arc<Counters>,
     pub(super) write: Arc<Counters>,
     delete: Arc<Counters>,

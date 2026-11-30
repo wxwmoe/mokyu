@@ -67,7 +67,11 @@ impl Backend {
                 None,
             )?
         } else {
-            Store::connect(&value.connection, options)?
+            Store::connect_regional(
+                &value.connection,
+                options,
+                value.profile.relay_region.as_ref().map(|_| &io.relay),
+            )?
         };
         store.backend = io.observe(store.backend);
         store.multipart = store.multipart.map(|store| io.multipart(store));

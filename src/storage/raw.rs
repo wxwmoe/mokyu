@@ -1341,22 +1341,39 @@ impl RawWriter<'_> {
                         )
                         .await?;
                 } else {
-                    writer
-                        .target
-                        .backend
-                        .put_opts(
-                            &writer.key,
-                            Bytes::from(writer.buffer).into(),
-                            PutOptions {
-                                mode: if writer.upload_token.is_some() {
-                                    PutMode::Overwrite
-                                } else {
-                                    PutMode::Create
+                    let body = Bytes::from(writer.buffer);
+                    if writer.upload_token.is_none()
+                        && let Some(streaming) = writer
+                            .target
+                            .streaming
+                            .as_ref()
+                            .filter(|s| s.route.is_some())
+                    {
+                        let md5 = digest.try_into().context("invalid raw MD5 length")?;
+                        streaming
+                            .put(&writer.key, expected, md5, || {
+                                futures_util::stream::iter([Ok(body.clone())]).boxed()
+                            })
+                            .await?;
+                    } else {
+                        let mode = if writer.upload_token.is_some() {
+                            PutMode::Overwrite
+                        } else {
+                            PutMode::Create
+                        };
+                        writer
+                            .target
+                            .backend
+                            .put_opts(
+                                &writer.key,
+                                body.into(),
+                                PutOptions {
+                                    mode,
+                                    ..Default::default()
                                 },
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
+                            )
+                            .await?;
+                    }
                     writer.storage.backend_puts.fetch_add(1, Ordering::Relaxed);
                     writer
                         .storage

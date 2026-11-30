@@ -5,6 +5,7 @@ package mokyu.node.v1;
 enum NodeMethod {
   NODE_METHOD_UNSPECIFIED = 0;
   NODE_METHOD_NODE_CONTROL_PROBE = 257;
+  NODE_METHOD_NODE_CONTROL_AUTHORIZE_RELAY = 258;
   NODE_METHOD_NODE_CONTROL_PREPARE_REQUEST = 259;
   NODE_METHOD_NODE_CONTROL_SYNC_NODE = 260;
   NODE_METHOD_NODE_CONTROL_REPORT_NODE = 261;
@@ -80,6 +81,8 @@ enum NodeMethod {
   NODE_METHOD_NODE_IDENTITY_ROTATION = 3074;
   NODE_METHOD_NODE_IDENTITY_CONFIRM = 3075;
   NODE_METHOD_NODE_TRANSPORT_ECHO = 3329;
+  NODE_METHOD_NODE_TRANSPORT_RESERVE_RELAY = 3330;
+  NODE_METHOD_NODE_TRANSPORT_TRANSFER_RELAY = 3331;
 }
 
 service StorageControl {
@@ -238,12 +241,15 @@ message StorageOutput {
 
 message LatencyProbe { bytes ticket = 1; }
 message LatencyReply {}
+message RelayRequest { Run run = 1; bytes claim = 2; }
+message RelayReply { bytes grant = 1; }
 
 message PeerQuery { string node_id = 1; bytes certificate_json = 2; }
 message PeerReply { bytes endpoint_json = 1; }
 service NodeControl {
   rpc ResolvePeer(PeerQuery) returns (PeerReply);
   rpc Probe(LatencyProbe) returns (LatencyReply);
+  rpc AuthorizeRelay(RelayRequest) returns (RelayReply);
   rpc PrepareRequest(PrepareRequestInput) returns (RequestReply);
   rpc SyncNode(SyncRequest) returns (SyncReply);
   rpc ReportNode(NodeReportRequest) returns (NodeReportReply);
@@ -1214,7 +1220,12 @@ message NodeFailure {
   optional string retry_reason = 5;
 }
 
+message RelayOpen { string ticket = 1; uint64 length = 2; }
+message RelayStatus { uint32 status = 1; map<string, bytes> headers = 2; }
+message RelayFrame { oneof frame { RelayOpen open = 1; bytes body = 2; RelayStatus status = 3; } }
 service NodeTransport {
+  rpc ReserveRelay(RelayOpen) returns (RelayStatus);
+  rpc TransferRelay(stream RelayFrame) returns (stream RelayFrame);
   rpc Echo(NodeEcho) returns (NodeEcho);
 }
 

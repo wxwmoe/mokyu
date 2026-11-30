@@ -341,6 +341,7 @@ impl Reader {
                 } else {
                     crate::storage::pack_writer::Writer::new(
                         backend.store.backend.clone(),
+                        backend.store.streaming.as_ref(),
                         path,
                         None,
                         upper,
@@ -443,8 +444,7 @@ impl Reader {
                 } else if target.ready.is_none() {
                     backend
                         .store
-                        .backend
-                        .put(
+                        .put_new(
                             &crate::storage::location::Layout::S3.chunk(target.location),
                             file.into(),
                         )

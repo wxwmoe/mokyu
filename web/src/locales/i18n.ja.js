@@ -617,6 +617,7 @@ export default {
   storeChangedFields: "{count} 項目を変更",
   profile_http_compression_enabled: "HTTP 応答圧縮",
   profile_file_delivery: "ファイル配信",
+  profile_relay_region: 'S3 中継リージョン',
   profile_file_delivery_prefix: "プロキシディレクトリ接頭辞",
   storeDelivery_application: "アプリのストリーム",
   storeDelivery_x_accel_redirect: "Nginx X-Accel-Redirect",

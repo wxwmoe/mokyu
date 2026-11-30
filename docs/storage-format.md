@@ -153,11 +153,13 @@ S3 写缓存接收新块时先持久保存已校验的原始字节，不提前�
 <data_path>/cache/objects/<末三位倒序>/<UUID>{|.map|.part}
 <data_path>/cache/chunks/<末三位倒序>/<UUID>{.zst|.raw}
 <data_path>/cache/images/<前三位正序>/<派生键>{|.meta}
-<data_path>/pending/objects/<末三位倒序>/<UUID>{|.part}
+<data_path>/pending/objects/<末三位倒序>/<UUID>{|.part|.upload}
 <data_path>/pending/chunks/<末三位倒序>/<UUID>{.zst|.raw}
 <data_path>/pending/multipart/fragment/<UUID>
 <data_path>/pending/multipart/candidate/<UUID>
 ```
+
+受管理 S3 启用中转地区时，大型待传完整对象在同一目录保留 `.upload`，记录不可变来源、上游 Multipart 上传 ID 和逐片回执。节点重启后用 S3 的分片清单核对回执，完成发布或释放来源时清理此文件。
 
 Multipart 暂存配额按文件实际分配的磁盘块计量，稀疏空洞和已回收区间不继续占用配额；不支持物理块查询的平台保守按文件长度计量。同一文件系统上的暂存、缓存和目标后端写入共享进行中的空间预留，已落盘的部分由文件系统可用空间反映。
 

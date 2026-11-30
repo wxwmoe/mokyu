@@ -36,7 +36,9 @@ pub(crate) mod raw_segments;
 pub(crate) mod raw_upload;
 pub(crate) mod read_buffer;
 pub(crate) mod read_retry;
+pub(crate) mod relay;
 pub(crate) mod resource_gate;
+pub(crate) mod resume;
 mod s3;
 mod sources;
 mod sync;
@@ -95,8 +97,15 @@ pub(crate) fn is_fragment_key(key: &str) -> bool {
     })
 }
 
+pub(crate) enum ChunkWrite {
+    New,
+    Buffered,
+    Repair,
+}
+
 pub struct Storage {
     pub(crate) native_control: Arc<native::control::Control>,
+    pub(crate) relay: relay::sender::Binding,
     region: Option<String>,
     local_memory: Mutex<HashMap<Uuid, local_memory::Body>>,
     write_backlog: Mutex<backlog::Backlog>,
@@ -178,6 +187,7 @@ async fn build_store(
     options: StoreOptions,
     secrets: &Secrets,
     native_control: Arc<native::control::Control>,
+    relay: Option<&relay::sender::Binding>,
     region: Option<String>,
     shared_permits: &Option<Arc<dyn crate::model::cluster::StoragePermits>>,
     row: crate::model::StorageRecord,
@@ -194,7 +204,15 @@ async fn build_store(
     let prefix = record.prefix.clone();
     let identity_marker = record.identity_marker.clone();
     let is_local = record.r#type == "local";
-    let target = VerifiedStore::build_control(&record, options, secrets, native_control, region)?;
+    let target = if record.r#type == "s3"
+        && profile.relay_region.is_some()
+        && let Some(binding) = relay
+    {
+        let connection = model::Connection::unprotect(&record, &secrets.credential_key)?;
+        VerifiedStore::connect_regional(&connection, options, Some(binding))?
+    } else {
+        VerifiedStore::build_control(&record, options, secrets, native_control, region)?
+    };
     let raw_root = record.path.as_ref().map(|path| {
         PathBuf::from(path)
             .join(prefix.trim_matches('/'))
@@ -424,6 +442,7 @@ impl Storage {
         );
         let storage_id = rows.first().map(|row| row.id);
         let permit_holder = Uuid::new_v4();
+        let relay = relay::sender::Binding::default();
         let mut targets = HashMap::with_capacity(rows.len());
         let mut store_gates = GateRegistry::new();
         for row in rows {
@@ -436,6 +455,7 @@ impl Storage {
                 StoreOptions::from_profile(&profile)?,
                 &secrets,
                 native_control.clone(),
+                shared_permits.is_some().then_some(&relay),
                 c.instance.region.clone(),
                 &shared_permits,
                 row,
@@ -452,6 +472,7 @@ impl Storage {
         }
         let s = Self {
             native_control,
+            relay,
             region: c.instance.region.clone(),
             write_backlog: Mutex::new(backlog::Backlog::new(physical.write_backlog().await?)),
             maintenance,
@@ -651,10 +672,15 @@ impl Storage {
         &self,
         target: &StoreBackend,
         backend: Arc<dyn ObjectStore>,
+        streaming: Option<&s3::Streaming>,
         path: Path,
         bytes: Bytes,
         permit: StorePermit,
     ) -> Result<()> {
+        if let Some(upload) = streaming.filter(|upload| upload.route.is_some()) {
+            let _permit = permit;
+            return upload.put_payload(&path, bytes.into()).await;
+        }
         let mut space = self.local_space(target, bytes.len() as u64)?;
         if let Some(space) = &mut space {
             let root = target.raw_root.as_ref().and_then(|p| p.parent()).unwrap();
@@ -828,6 +854,7 @@ impl Storage {
                     StoreOptions::from_profile(&profile)?,
                     &self.secrets,
                     self.native_control.clone(),
+                    self.shared_permits.is_some().then_some(&self.relay),
                     self.region.clone(),
                     &self.shared_permits,
                     row,
@@ -1840,20 +1867,12 @@ impl Storage {
         })
         .await?
     }
-    pub async fn put(
+    pub(crate) async fn put_chunk(
         self: &Arc<Self>,
         c: &Chunk,
         encoded: Vec<u8>,
         cache: Bytes,
-    ) -> Result<Option<tokio::sync::oneshot::Sender<()>>> {
-        self.put_received(c, encoded, cache, false).await
-    }
-    pub(crate) async fn put_received(
-        self: &Arc<Self>,
-        c: &Chunk,
-        encoded: Vec<u8>,
-        cache: Bytes,
-        buffered: bool,
+        mode: ChunkWrite,
     ) -> Result<Option<tokio::sync::oneshot::Sender<()>>> {
         let storage_id = c.storage_id.context("chunk has no store")?;
         self.ensure_storage_verified(storage_id).await?;
@@ -1865,7 +1884,7 @@ impl Storage {
         let size = encoded.len();
         #[cfg(feature = "fault-injection")]
         crate::faults::point("storage-put-permitted").await;
-        let backend = if buffered {
+        let backend = if matches!(mode, ChunkWrite::Buffered) {
             self.physical.buffer_chunk(c, None).await?;
             self.buffered_writes.store(true, Ordering::Release);
             target
@@ -1879,6 +1898,11 @@ impl Storage {
             .put_bytes(
                 &target,
                 backend.clone(),
+                if matches!(mode, ChunkWrite::New) {
+                    target.streaming.as_ref()
+                } else {
+                    None
+                },
                 self.path_for(storage_id, c.address())?,
                 Bytes::from(encoded),
                 permit,
@@ -2636,6 +2660,7 @@ impl Storage {
             } else {
                 pack_writer::Writer::new(
                     target.backend.clone(),
+                    target.streaming.as_ref(),
                     path,
                     target.raw_root.as_ref().and_then(|p| p.parent()),
                     upper,
@@ -2713,6 +2738,7 @@ impl Storage {
             .put_bytes(
                 &target,
                 target.backend.clone(),
+                target.streaming.as_ref(),
                 path.clone(),
                 Bytes::from(data),
                 _permit,

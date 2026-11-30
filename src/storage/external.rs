@@ -420,7 +420,7 @@ impl Client {
             tokio::pin!(request);
             let mut ended = false;
             loop {
-                let deadline = *activity.borrow() + self.timeout;
+                let deadline = activity.borrow().at + self.timeout;
                 tokio::select! {
                     reply = &mut request => return reply.map_err(anyhow::Error::from),
                     changed = activity.changed(), if !ended => { ended = changed.is_err(); },

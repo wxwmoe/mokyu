@@ -370,6 +370,22 @@ impl Client {
         Ok(())
     }
 
+    pub(crate) async fn authorize_relay(
+        &self,
+        run: wire::Run,
+        claim: &crate::storage::relay::Claim,
+    ) -> Result<Option<crate::storage::relay::Grant>> {
+        let reply: wire::RelayReply = self
+            .unary(
+                wire::RelayRequest {
+                    run: Some(run),
+                    claim: serde_json::to_vec(claim)?,
+                },
+                wire::NodeMethod::NodeControlAuthorizeRelay,
+            )
+            .await?;
+        Ok(serde_json::from_slice(&reply.grant)?)
+    }
 
     pub(crate) async fn storage_read_renewal(
         &self,

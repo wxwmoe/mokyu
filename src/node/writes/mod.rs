@@ -1442,19 +1442,15 @@ impl Writes {
                                         ))
                                     })
                                     .await??;
+                                let path = crate::storage::location::Layout::S3.chunk(location);
+                                let payload = Bytes::from_owner(body).into();
                                 if repair {
                                     backend.store.verify().await?;
+                                    backend.store.backend.put(&path, payload).await?;
                                 } else {
                                     backend.store.ensure_verified().await?;
+                                    backend.store.put_new(&path, payload).await?;
                                 }
-                                backend
-                                    .store
-                                    .backend
-                                    .put(
-                                        &crate::storage::location::Layout::S3.chunk(location),
-                                        Bytes::from_owner(body).into(),
-                                    )
-                                    .await?;
                                 Ok::<_, anyhow::Error>((
                                     wire::EncodedChunk {
                                         chunk_id: id.to_string(),

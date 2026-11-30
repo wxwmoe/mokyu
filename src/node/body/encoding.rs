@@ -110,6 +110,7 @@ impl Reader {
             } else {
                 pack_writer::Writer::new(
                     backend.store.backend.clone(),
+                    backend.store.streaming.as_ref(),
                     output_path,
                     None,
                     usize::try_from(upper)?,
@@ -212,8 +213,7 @@ impl Reader {
         .await??;
         backend
             .store
-            .backend
-            .put(&output_path, Bytes::from(encoded).into())
+            .put_new(&output_path, Bytes::from(encoded).into())
             .await?;
         Ok((outcome, fills))
     }

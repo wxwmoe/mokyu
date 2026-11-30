@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use md5::{Digest, Md5};
 use s3s::dto::{CompleteMultipartUploadInput, CompleteMultipartUploadOutput};
 use std::time::Duration;
@@ -325,7 +325,7 @@ impl App {
         let slot = self.slots.clone().acquire_owned().await?;
         let mut full = Integrity::new(&hyper::HeaderMap::new(), u.checksum_algorithm.as_deref())?;
         let mut content = blake3::Hasher::new();
-        let mut body = self.storage.remote_body(&remote);
+        let mut body = self.storage.remote_body(&remote, total as u64);
         let mut rest = Bytes::new();
         let mut renew = tokio::time::Instant::now();
         for part in parts {
@@ -357,7 +357,10 @@ impl App {
             );
         }
         ensure!(
-            rest.is_empty() && body.next().await.transpose()?.is_none(),
+            rest.is_empty()
+                && !(&mut body)
+                    .try_any(|chunk| futures_util::future::ready(!chunk.is_empty()))
+                    .await?,
             "completed S3 object exceeds its selected parts"
         );
         drop(body);
