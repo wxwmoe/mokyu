@@ -82,8 +82,12 @@ pub(super) async fn manage(
             } else {
                 q::insert(node, operation, next).execute(&mut *tx).await?;
             }
-            if next == "preparing" && !matches!(role.as_str(), "control" | "storage") {
-                q::tails(node).execute(&mut *tx).await?;
+            if !matches!(role.as_str(), "control" | "storage") {
+                if next == "preparing" {
+                    q::tails(node).execute(&mut *tx).await?;
+                } else if current == "preparing" {
+                    q::cancel_tails(node).execute(&mut *tx).await?;
+                }
             }
             row = q::row(node).fetch_optional(&mut *tx).await?;
         }

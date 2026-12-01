@@ -212,12 +212,6 @@ pub(crate) trait MultipartStore: Send + Sync {
         token: Uuid,
         result: &super::node_native::ResultValue,
     ) -> Result<()>;
-    async fn request_tails(
-        &self,
-        upload: Uuid,
-        local: Option<Uuid>,
-        numbers: &[i32],
-    ) -> Result<Vec<Uuid>>;
     async fn file(&self, upload: Uuid, node: Option<Uuid>) -> Result<Uuid>;
     async fn seal_files(&self, upload: Uuid) -> Result<()>;
     async fn local_ranges(&self, stream: Id, after: i64) -> Result<Vec<LocalPartRange>>;

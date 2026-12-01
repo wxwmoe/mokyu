@@ -36,6 +36,7 @@ pub(crate) enum Action {
         fragment: super::Id,
         size: i32,
         hash: Vec<u8>,
+        handoff_revision: Option<i64>,
     },
     Abort,
 }

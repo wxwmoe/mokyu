@@ -414,7 +414,6 @@ impl Default for RequestSettings {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UploadSettings {
-    pub staging_storage_id: Option<uuid::Uuid>,
     pub staging_bytes_limit: Option<String>,
     pub tail_upload: String,
     pub tail_upload_timeout: String,
@@ -425,9 +424,8 @@ pub struct UploadSettings {
 impl Default for UploadSettings {
     fn default() -> Self {
         Self {
-            staging_storage_id: None,
             staging_bytes_limit: None,
-            tail_upload: "immediate".into(),
+            tail_upload: "on_demand_timeout".into(),
             tail_upload_timeout: "600s".into(),
             sweep_interval: "5m".into(),
             client_idle_timeout: "120s".into(),

@@ -257,11 +257,6 @@ pub(super) async fn prepare_node_completion(
             .fetch_all(&mut **tx)
             .await?;
         let summary = manifest.select(&upload, &selected)?;
-        let owners =
-            super::super::upload_staging::request(tx, upload.id, Some(node), &numbers).await?;
-        if !owners.is_empty() {
-            return Err(crate::model::node_tail::Pending(owners).into());
-        }
         let conditions = Conditions {
             if_match: manifest.if_match.clone(),
             if_none: manifest.if_none.clone(),

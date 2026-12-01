@@ -20,7 +20,6 @@ current_config = original_config
 data = Path(os.environ['MOKYU_TEST_DATA'])
 pid_file = Path(os.environ['MOKYU_TEST_PID_FILE'])
 faults = Path(os.environ['MOKYU_TEST_FAULT_DIR'])
-storage = os.environ['MOKYU_TEST_STORAGE']
 url = os.environ['MOKYU_TEST_WEB']
 admin = requests.Session()
 reply = admin.post(url + '/api/v1/auth/login', headers={'Origin': url},
@@ -110,12 +109,6 @@ try:
     for policy in ('pack', 'reuse', 'reclaim', 'repack', 'range', 'gc', 'cleanup'):
         cli('maintenance', 'pause', policy)
     wait(drained)
-    record = cli('storage', 'show', storage)
-    uploads = cli('settings', 'get', 'uploads')
-    uploads['staging_storage_id'] = record['id']
-    settings_file = data / 'mode-uploads.json'
-    settings_file.write_text(json.dumps(uploads))
-    cli('settings', 'set', 'uploads', str(settings_file))
     raw = os.urandom(1024 * 1024 + 17)
     s3.put_object(Bucket=bucket, Key='mode-source', Body=raw)
     wait(drained)

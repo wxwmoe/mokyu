@@ -79,7 +79,6 @@ pub fn runtime_defaults(configured: &Config) -> Vec<(&'static str, Value)> {
                 "sweep_interval": configured.uploads.sweep_interval.clone(),
                 "client_idle_timeout": configured.uploads.client_idle_timeout.clone(),
                 "max_active_uploads": configured.uploads.max_active_uploads,
-                "staging_storage_id": configured.uploads.staging_storage_id,
                 "staging_bytes_limit": configured.uploads.staging_bytes_limit.clone(),
             }),
         ),

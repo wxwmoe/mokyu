@@ -106,8 +106,6 @@ pub(super) async fn check(
             .is_err()
     );
 
-    sqlx::query("UPDATE runtime_settings SET value=jsonb_set(value,'{staging_storage_id}',to_jsonb($1::text)) WHERE section='uploads'")
-        .bind(storage.to_string()).execute(pool).await?;
     sqlx::query("UPDATE storage_profiles SET upload_concurrency=1 WHERE storage_id=$1")
         .bind(storage)
         .execute(pool)

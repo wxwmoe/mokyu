@@ -99,20 +99,6 @@ pub(in super::super) async fn change_mode(
                 "local storages exist; migrate or remove every local storage before changing deployment mode"
             )
         );
-        ensure!(
-            queries::configured_stage()
-                .fetch_one(&mut **tx)
-                .await?
-                .is_none()
-                || queries::active_staging()
-                    .fetch_optional(&mut **tx)
-                    .await?
-                    .is_some()
-                || queries::empty_storage_bootstrap()
-                    .fetch_one(&mut **tx)
-                    .await?,
-            ModeConflict("configured staging storage must be enabled or awaiting bootstrap")
-        );
     }
     if mode == "single" {
         ensure!(

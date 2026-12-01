@@ -320,19 +320,6 @@ pub(in super::super) fn cluster_local_storages() -> Scalar<'static, bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM storages WHERE type='local')")
 }
 
-pub(in super::super) fn cluster_staging_id() -> Scalar<'static, Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT NULLIF(value->>'staging_storage_id','')::uuid FROM runtime_settings WHERE section='uploads'",
-    )
-}
-
-pub(in super::super) fn cluster_staging_valid(id: Option<Uuid>) -> Scalar<'static, bool> {
-    sqlx::query_scalar(
-        "SELECT $1::uuid IS NULL OR EXISTS(SELECT 1 FROM storages WHERE id=$1 AND enabled AND type IN ('s3','mokyu'))",
-    )
-    .bind(id)
-}
-
 pub(in super::super) fn cluster_other_nodes(
     id: Option<Uuid>,
     controls_only: bool,
@@ -511,20 +498,8 @@ pub(in super::super) fn retire_hashes() -> Statement<'static> {
     )
 }
 
-pub(in super::super) fn empty_storage_bootstrap() -> Scalar<'static, bool> {
-    sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM storages WHERE type<>'mokyu') AND NOT EXISTS(SELECT 1 FROM buckets) AND NOT EXISTS(SELECT 1 FROM streams)",
-    )
-}
-
 pub(in super::super) fn has_storage_clusters() -> Scalar<'static, bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM storage_clusters) OR EXISTS(SELECT 1 FROM storages WHERE type='mokyu')",
     )
-}
-
-pub(in super::super) fn staging_bootstrap_candidate(
-    storage: Option<Uuid>,
-) -> Scalar<'static, bool> {
-    sqlx::query_scalar("SELECT maintenance AND NOT EXISTS(SELECT 1 FROM streams) AND NOT EXISTS(SELECT 1 FROM buckets) AND ($1::uuid IS NULL OR EXISTS(SELECT 1 FROM storages WHERE id=$1 AND type='mokyu')) FROM mokyu_meta").bind(storage)
 }

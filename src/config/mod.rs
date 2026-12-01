@@ -423,20 +423,28 @@ mod tests {
                 .find(|(section, _)| *section == "uploads")
                 .unwrap()
                 .1;
-            assert!(uploads.get("staging_storage_id").is_some());
+            assert!(uploads.get("staging_storage_id").is_none());
             assert!(uploads.get("staging_bytes_limit").is_some());
             let mut restored = config.clone();
             for (section, value) in defaults {
                 crate::model::apply_runtime_section(&mut restored, section, value).unwrap();
             }
-            for key in ["staging_storage_id", "staging_bytes_limit"] {
-                let result = crate::model::apply_runtime_section(
+            assert!(
+                crate::model::apply_runtime_section(
                     &mut restored,
                     "uploads",
-                    serde_json::json!({key: null}),
-                );
-                assert!(result.is_ok());
-            }
+                    serde_json::json!({"staging_storage_id":null})
+                )
+                .is_err()
+            );
+            assert!(
+                crate::model::apply_runtime_section(
+                    &mut restored,
+                    "uploads",
+                    serde_json::json!({"staging_bytes_limit":null})
+                )
+                .is_ok()
+            );
             restored.uploads.staging_bytes_limit = Some("1GiB".into());
             assert!(restored.validate().is_ok());
             for mode in ["immediate", "on_demand_timeout", "on_demand"] {

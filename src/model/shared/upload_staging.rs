@@ -9,7 +9,7 @@ mod tests;
 
 pub(super) async fn pin(tx: &mut Tx<'_>, upload: Uuid, bucket: Uuid) -> Result<()> {
     let (mode, settings, revision, backend) = q::configuration(bucket).fetch_one(&mut **tx).await?;
-    let storage = (mode != "single").then(|| settings.staging_storage_id.unwrap_or(backend));
+    let storage = (mode != "single").then_some(backend);
     if let Some(id) = storage {
         ensure!(
             q::valid(id).fetch_one(&mut **tx).await?,
@@ -36,7 +36,7 @@ pub(super) async fn claim_tail(
     token: Uuid,
 ) -> Result<Option<crate::model::node_native::Work>> {
     use crate::model::node_native::{Action, Target, Work};
-    let Some((fragment, upload, storage, source, size, hash)) =
+    let Some((fragment, upload, storage, source, size, hash, handoff_revision)) =
         q::due(node, chrono::Utc::now().timestamp_micros())
             .fetch_optional(&mut **tx)
             .await?
@@ -66,6 +66,7 @@ pub(super) async fn claim_tail(
             fragment,
             size,
             hash,
+            handoff_revision,
         },
     }))
 }
@@ -93,20 +94,6 @@ pub(super) async fn record_owner(
         .await?;
     }
     Ok(())
-}
-
-pub(super) async fn request(
-    tx: &mut Tx<'_>,
-    upload: Uuid,
-    local: Option<Uuid>,
-    parts: &[i32],
-) -> Result<Vec<Uuid>> {
-    let mut owners = std::collections::BTreeSet::new();
-    for (id, node) in q::owners(upload, local, parts).fetch_all(&mut **tx).await? {
-        q::request(id).execute(&mut **tx).await?;
-        owners.insert(node);
-    }
-    Ok(owners.into_iter().collect())
 }
 
 pub(super) async fn finish_tail(

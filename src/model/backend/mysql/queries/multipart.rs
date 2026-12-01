@@ -312,17 +312,6 @@ impl MultipartStore for Backend {
         tx.commit().await?;
         Ok(())
     }
-    async fn request_tails(
-        &self,
-        upload: Uuid,
-        local: Option<Uuid>,
-        numbers: &[i32],
-    ) -> Result<Vec<Uuid>> {
-        let mut tx = super::storage_payload::begin(self).await?;
-        let owners = super::super::upload_staging::request(&mut tx, upload, local, numbers).await?;
-        tx.commit().await?;
-        Ok(owners)
-    }
     async fn staging(&self, upload: Uuid) -> Result<crate::model::multipart::Staging> {
         Ok(super::upload_staging::load(upload)
             .fetch_one(&self.pool)

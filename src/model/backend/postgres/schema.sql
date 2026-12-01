@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261201045554.
+-- Generated from the complete postgres migration chain through 20261202044500.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -3810,7 +3810,7 @@ INSERT INTO "redundancy_catalog" ("singleton") VALUES ('true');
 INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('maintenance', '{"interval": "30m", "batch_size": 1000, "max_duration": "5s", "task_retention": "30d", "audit_retention": "90d"}', '1', now(), NULL);
 INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('metrics', '{"scope_limit": 64, "query_timeout": "2m", "access_retention": "14d", "refresh_interval": "15m", "runtime_interval": "1m", "storage_interval": "15m", "runtime_retention": "24h", "storage_retention": "7d", "access_flush_interval": "1m"}', '1', now(), NULL);
 INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('requests', '{"s3_domain": null, "s3_region": "us-east-1", "s3_chunk_limit": "8MiB", "read_idle_timeout": "120s", "upload_idle_timeout": "120s"}', '1', now(), NULL);
-INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('uploads', '{"sweep_interval": "5m", "max_active_uploads": null, "staging_storage_id": null, "client_idle_timeout": "120s", "staging_bytes_limit": null}', '2', now(), NULL);
+INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('uploads', '{"sweep_interval": "5m", "max_active_uploads": null, "client_idle_timeout": "120s", "staging_bytes_limit": null}', '2', now(), NULL);
 INSERT INTO "runtime_settings" ("section", "value", "revision", "updated_at", "updated_by_user_id") VALUES ('web', '{"origin": "http://localhost:9002", "secure_cookie": true, "session_lifetime": "12h", "gravatar_base_url": "https://www.gravatar.com/avatar/"}', '1', now(), NULL);
 INSERT INTO "storage_cluster_lock" ("id") VALUES ('1');
 INSERT INTO "usage_summary" ("id", "bucket_ids", "requested_at", "as_of", "data") VALUES ('global', NULL, now(), NULL, NULL);

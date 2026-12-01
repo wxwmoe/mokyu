@@ -120,10 +120,6 @@ async fn completion(
             .fetch_all(&mut **tx)
             .await?;
         let summary = manifest.select(&upload, &selected)?;
-        let owners = super::upload_staging::request(tx, upload.id, Some(node), &numbers).await?;
-        if !owners.is_empty() {
-            return Err(crate::model::node_tail::Pending(owners).into());
-        }
         let conditions = complete::Conditions {
             if_match: manifest.if_match.clone(),
             if_none: manifest.if_none.clone(),
@@ -1579,7 +1575,7 @@ impl NodeWrites for Backend {
         let mut public = input.intent.public;
         let mut object_completion = None;
         if let Some(manifest) = &input.intent.completion {
-            let result = completion(
+            let (upload, summary, live) = completion(
                 &mut tx,
                 node.node_id,
                 &input,
@@ -1587,15 +1583,7 @@ impl NodeWrites for Backend {
                 &authority,
                 manifest,
             )
-            .await;
-            if result
-                .as_ref()
-                .is_err_and(|e| e.is::<crate::model::node_tail::Pending>())
-            {
-                tx.commit().await?;
-                return Err(result.err().unwrap());
-            }
-            let (upload, summary, live) = result?;
+            .await?;
             if live || upload.state == "completed" {
                 let reply = write::Reply {
                     operation: input.operation,

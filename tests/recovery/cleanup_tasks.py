@@ -101,7 +101,7 @@ if mode == 'single':
     directory.mkdir(parents=True, exist_ok=True)
 else:
     assert mode == 'cluster', mode
-    staging_id = uuid.UUID(scalar("SELECT value->>'staging_storage_id' FROM runtime_settings WHERE section='uploads'"))
+    staging_id = storage_id
     settings = json.loads(Path(os.environ['MOKYU_TEST_BACKEND']).read_text())
     remote_bucket, staging_prefix = db.execute('SELECT remote_bucket_name,prefix FROM storages WHERE id=%s AND type=\'s3\'', (staging_id,)).fetchone()
     assert remote_bucket == settings['bucket'] and staging_id in storages

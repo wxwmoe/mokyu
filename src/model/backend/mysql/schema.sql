@@ -1,4 +1,4 @@
--- Generated from the complete mysql migration chain through 20261201045554.
+-- Generated from the complete mysql migration chain through 20261202044500.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET @mokyu_schema_foreign_keys=@@foreign_key_checks;

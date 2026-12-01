@@ -220,16 +220,6 @@ impl StorageUpdate for StorageModification {
                     record.r#type != "local",
                     crate::model::runtime::ModeConflict("local storage requires single mode")
                 );
-                ensure!(
-                    queries::configured_stage()
-                        .fetch_optional(&mut *tx)
-                        .await?
-                        .flatten()
-                        != Some(record.id),
-                    crate::model::runtime::ModeConflict(
-                        "select another shared staging storage before disabling it"
-                    )
-                );
             }
         }
         validate_block_key(&mut tx, key).await?;

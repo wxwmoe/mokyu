@@ -540,28 +540,6 @@ impl App {
                 })
                 .collect();
             let summary = specification.select(&u, &selected_metadata)?;
-            if self.deployment_mode() != "single"
-                && self.multipart.staging(u.id).await?.tail_upload != "immediate"
-            {
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-                loop {
-                    let owners = self
-                        .multipart
-                        .request_tails(u.id, self.node.get().map(|n| n.node_id), &numbers)
-                        .await?;
-                    if owners.is_empty() {
-                        break;
-                    }
-                    for owner in owners {
-                        self.notifications
-                            .hint(&crate::model::notification::Signal::OwnerReady(owner));
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(tail_pending().into());
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
-            }
             let total = summary.size;
             let etag = summary.etag;
             self.multipart.seal_files(u.id).await?;
@@ -708,7 +686,7 @@ impl App {
         }))
     }
     async fn wait_complete_sources(&self, streams: &[Id], writing: Option<Id>) -> Result<()> {
-        if self.role == "single" {
+        if matches!(self.deployment_mode(), "single" | "single_control") {
             return Ok(());
         }
         let cluster = self.cluster()?;
@@ -1247,13 +1225,6 @@ pub(crate) fn completion_busy() -> s3s::S3Error {
     retry_in_one_minute(s3_error!(
         SlowDown,
         "multipart completion capacity is full; retry later"
-    ))
-}
-
-pub(crate) fn tail_pending() -> s3s::S3Error {
-    retry_in_one_minute(s3_error!(
-        ServiceUnavailable,
-        "A selected part is waiting for its node; retry or upload that part again."
     ))
 }
 

@@ -377,6 +377,15 @@ impl Writes {
         let mut events = node.subscribe();
         let result = loop {
             snapshot.lease.check()?;
+            if let Action::Tail {
+                handoff_revision: Some(revision),
+                ..
+            } = &work.action
+            {
+                if events.borrow().handoff_revision > *revision as u64 {
+                    break Err(crate::model::Error::OperationAborted.into());
+                }
+            }
             for grant in &grants {
                 grant.check()?;
             }

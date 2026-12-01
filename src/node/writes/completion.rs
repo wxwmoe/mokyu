@@ -60,25 +60,8 @@ impl Writes {
             manifest_json: serde_json::to_vec(&manifest)?,
             cached: reads::cached(&held),
         };
-        let deadline = started + Duration::from_secs(3);
-        let reply = loop {
-            request.run.check()?;
-            match self.reads.node.client.begin_complete(input.clone()).await {
-                Ok(reply) => break reply,
-                Err(status)
-                    if status
-                        .metadata()
-                        .get("mokyu-retryable")
-                        .is_some_and(|v| v == "multipart-tail") =>
-                {
-                    if Instant::now() >= deadline {
-                        return Err(multipart::tail_pending().into());
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Err(status) => return Err(status.into()),
-            }
-        };
+        request.run.check()?;
+        let reply = self.reads.node.client.begin_complete(input).await?;
         ensure!(reply.operation_id == id, "invalid completion identity");
         let value = summary(&reply)?;
         ensure!(

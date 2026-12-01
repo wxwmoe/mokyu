@@ -26,17 +26,6 @@ pub(in super::super) async fn set_deployment_mode(
                 "local storages exist; migrate or remove every local storage before changing deployment mode"
             )
         );
-        let staging: Option<uuid::Uuid> = queries::cluster_staging_id().fetch_one(&mut *tx).await?;
-        let valid_staging: bool = queries::cluster_staging_valid(staging)
-            .fetch_one(&mut *tx)
-            .await?;
-        ensure!(
-            valid_staging
-                || queries::empty_storage_bootstrap()
-                    .fetch_one(&mut *tx)
-                    .await?,
-            ModeConflict("configured staging storage must be enabled or awaiting bootstrap")
-        );
     }
     if mode == "single" {
         ensure!(

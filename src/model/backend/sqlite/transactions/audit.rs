@@ -99,7 +99,6 @@ pub(in super::super) async fn save_runtime_settings(
     value: Value,
 ) -> Result<RuntimeSettingsRow> {
     let mut tx = admin_transaction(pool, principal).await?;
-    check_upload_stage(&mut tx, section, &value).await?;
     if section == "io" && matches!(value["sqlite_synchronous"].as_str(), Some("off" | "normal")) {
         ensure!(
             queries::replication::mode().fetch_one(&mut *tx).await? != "single_control",
@@ -156,7 +155,6 @@ pub(in super::super) async fn reset_runtime_settings(
     value: Value,
 ) -> Result<RuntimeSettingsRow> {
     let mut tx = admin_transaction(pool, principal).await?;
-    check_upload_stage(&mut tx, section, &value).await?;
     let changed = queries::reset_runtime_settings(section, value, principal.user_id().is_none())
         .execute(&mut *tx)
         .await?
@@ -174,25 +172,4 @@ pub(in super::super) async fn reset_runtime_settings(
     .await?;
     tx.commit().await?;
     Ok(row)
-}
-
-async fn check_upload_stage(
-    tx: &mut Transaction<'_, Sqlite>,
-    section: &str,
-    value: &Value,
-) -> Result<()> {
-    if section == "uploads" && queries::guard_stage_mode().fetch_one(&mut **tx).await? != "single" {
-        let stage = value
-            .get("staging_storage_id")
-            .and_then(Value::as_str)
-            .and_then(|v| Uuid::parse_str(v).ok());
-        ensure!(
-            queries::valid_stage(stage).fetch_one(&mut **tx).await?
-                || queries::staging_bootstrap_candidate(stage)
-                    .fetch_one(&mut **tx)
-                    .await?,
-            crate::model::runtime::ModeConflict("configured staging storage must be enabled")
-        );
-    }
-    Ok(())
 }

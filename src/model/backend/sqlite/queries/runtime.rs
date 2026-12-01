@@ -169,12 +169,6 @@ pub(in super::super) fn local_storages() -> Scalar<'static, bool> {
     sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM storages WHERE type='local')")
 }
 
-pub(in super::super) fn active_staging() -> Scalar<'static, Uuid> {
-    sqlx::query_scalar(
-        "SELECT s.id FROM storages s JOIN runtime_settings r ON r.section='uploads' WHERE s.enabled AND s.type IN ('s3','mokyu') AND lower(hex(s.id))=replace(lower(json_extract(r.value,'$.staging_storage_id')),'-','') LIMIT 1",
-    )
-}
-
 pub(in super::super) fn set_deployment_mode(mode: &str) -> Statement<'_> {
     sqlx::query("UPDATE mokyu_meta SET remote_work=FALSE,deployment_mode=?,deployment_mode_revision=deployment_mode_revision+1 WHERE id=1").bind(mode)
 }
@@ -185,20 +179,6 @@ pub(in super::super) fn preserve_task_mode(mode: &str) -> Statement<'_> {
 
 pub(in super::super) fn guard_stage_mode() -> Scalar<'static, String> {
     sqlx::query_scalar("SELECT deployment_mode FROM mokyu_meta WHERE id=1")
-}
-
-pub(in super::super) fn configured_stage() -> Scalar<'static, Option<Uuid>> {
-    sqlx::query_scalar(
-        "SELECT unhex(replace(json_extract(value,'$.staging_storage_id'),'-','')) FROM runtime_settings WHERE section='uploads'",
-    )
-}
-
-pub(in super::super) fn valid_stage(id: Option<Uuid>) -> Scalar<'static, bool> {
-    sqlx::query_scalar(
-        "SELECT ? IS NULL OR EXISTS(SELECT 1 FROM storages WHERE id=? AND type IN ('s3','mokyu') AND enabled)",
-    )
-    .bind(id)
-    .bind(id)
 }
 
 #[async_trait::async_trait]
@@ -260,20 +240,8 @@ impl RuntimeStore for Backend {
     }
 }
 
-pub(in super::super) fn empty_storage_bootstrap() -> Scalar<'static, bool> {
-    sqlx::query_scalar(
-        "SELECT NOT EXISTS(SELECT 1 FROM storages WHERE type<>'mokyu') AND NOT EXISTS(SELECT 1 FROM published_buckets) AND NOT EXISTS(SELECT 1 FROM streams)",
-    )
-}
-
 pub(in super::super) fn has_storage_clusters() -> Scalar<'static, bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM storage_clusters) OR EXISTS(SELECT 1 FROM storages WHERE type='mokyu')",
     )
-}
-
-pub(in super::super) fn staging_bootstrap_candidate(
-    storage: Option<Uuid>,
-) -> Scalar<'static, bool> {
-    sqlx::query_scalar("SELECT maintenance AND NOT EXISTS(SELECT 1 FROM streams) AND NOT EXISTS(SELECT 1 FROM published_buckets) AND (? IS NULL OR EXISTS(SELECT 1 FROM storages WHERE id=? AND type='mokyu')) FROM mokyu_meta").bind(storage).bind(storage)
 }

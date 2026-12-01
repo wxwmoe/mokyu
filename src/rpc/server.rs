@@ -552,13 +552,6 @@ pub(super) fn failure(error: anyhow::Error) -> Status {
                 .insert("mokyu-retryable", "read-capacity".parse().unwrap());
             status
         }
-        _ if error.is::<crate::model::node_tail::Pending>() => {
-            let mut status = Status::failed_precondition("multipart tail is not shared yet");
-            status
-                .metadata_mut()
-                .insert("mokyu-retryable", "multipart-tail".parse().unwrap());
-            status
-        }
         _ if error.downcast_ref::<s3s::S3Error>().is_some() => {
             let code = error.downcast_ref::<s3s::S3Error>().unwrap().code();
             match code {
@@ -1850,23 +1843,11 @@ impl NodeMultipart for Service {
     ) -> Result<Response<wire::WriteReply>, Status> {
         let node = data_identity(&request)?;
         let input = super::multipart::begin_complete(request.into_inner())?;
-        let reply = bounded(async {
-            let result = self
-                .app
-                .node_writes
-                .begin_write(&node, &self.app.secrets.credential_key, input)
-                .await;
-            if let Err(error) = &result
-                && let Some(pending) = error.downcast_ref::<crate::model::node_tail::Pending>()
-            {
-                for &owner in &pending.0 {
-                    self.app
-                        .notifications
-                        .hint(&crate::model::notification::Signal::OwnerReady(owner));
-                }
-            }
-            result
-        })
+        let reply = bounded(self.app.node_writes.begin_write(
+            &node,
+            &self.app.secrets.credential_key,
+            input,
+        ))
         .await?;
         #[cfg(feature = "fault-injection")]
         crate::faults::point("node-completion-started").await;

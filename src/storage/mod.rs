@@ -145,7 +145,6 @@ pub struct Storage {
     permit_holder: Uuid,
     pub storage_id: Option<Uuid>,
     pub disk: Arc<Disk>,
-    staging_storage_id: Option<Uuid>,
     staging_bytes_limit: Option<u64>,
     cluster_mode: bool,
     node_id: std::sync::OnceLock<Uuid>,
@@ -522,7 +521,6 @@ impl Storage {
             permit_holder,
             storage_id,
             disk,
-            staging_storage_id: c.uploads.staging_storage_id,
             staging_bytes_limit: c
                 .uploads
                 .staging_bytes_limit
@@ -1399,10 +1397,7 @@ impl Storage {
             self.staging_bytes_limit.is_none_or(|n| n > 0),
             "uploads.staging_bytes_limit must be positive"
         );
-        let ids = match self.staging_storage_id {
-            Some(id) => vec![id],
-            None => self.targets.read().unwrap().keys().copied().collect(),
-        };
+        let ids: Vec<_> = self.targets.read().unwrap().keys().copied().collect();
         for id in ids {
             let target = self.store_backend(id)?;
             ensure!(

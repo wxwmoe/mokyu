@@ -126,9 +126,9 @@ CORS 策略在节点内按内容共享，额度在运行设置中配置，确认
 
 ## Multipart 暂存
 
-单容器模式可使用本地存储。`single_control`、`cluster` 模式使用桶绑定的 S3 或 Mokyu 存储群集；`uploads.staging_storage_id` 可留空，或指定另一个启用的共享后端来保存 CDC Multipart 尾块。每个上传会话在创建时固定暂存目标和尾块策略。以后更改设置只影响新会话。
+单容器模式可使用本地存储。`single_control`、`cluster` 模式将 CDC Multipart 尾块转存到创建上传时桶绑定的 S3 或 Mokyu 存储群集。每个上传会话在创建时固定暂存目标和尾块策略。以后更改设置只影响新会话。
 
-`uploads.tail_upload` 默认为 `immediate`，尾块在后端持久保存后才确认 Part。`on_demand_timeout` 允许尾块先在所属节点落盘，其他节点实际需要时立即转存；没有活跃 Part 上传时，达到 `uploads.tail_upload_timeout`（默认 `600s`）也会转存。`on_demand` 只在实际需要或准备下线时转存。后两种模式下，未转存的尾块只有一份；节点离线时，依赖它的请求返回 `503` 和 `Retry-After: 60`。节点磁盘丢失后可重传对应 Part。完整对象仍需满足最终后端的持久确认条件。
+群集的 `uploads.tail_upload` 默认为 `on_demand_timeout`。Part 尾块先在持有节点落盘，其他节点凭 control 授权从 9003 读取。尾块达到 `uploads.tail_upload_timeout`（默认 `600s`）且该会话没有正在上传的 Part 时，后台会将它转存到创建上传时绑定的桶后端。`on_demand` 允许长期保留在持有节点，主动准备下线时同样转存。`immediate` 在桶后端持久保存尾块后才确认。单容器按本地持久写入处理。唯一持有者暂时离线时，依赖该尾块的请求会返回 `503`、`Retry-After: 60` 和 `Cache-Control: no-store`。节点磁盘丢失后可重新上传对应的 Part。
 
 ## runtime 设置
 
@@ -138,7 +138,7 @@ runtime 设置保存在 `runtime_settings`。Web 使用固定表单，不提供�
 | --- | --- | --- |
 | `web` | origin、cookie、session、Gravatar | 部署共享 |
 | `requests` | 读写空闲超时、请求行为 | 部署共享，重启提示按字段显示 |
-| `uploads` | staging storage、共享 staging 字节上限、客户端空闲超时与活动上传限制 | 部署共享；群集 storage 共享 |
+| `uploads` | 桶后端暂存字节上限、尾块落盘策略与等待时间、客户端空闲超时及活动上传限制 | 部署共享；群集 storage 共享 |
 | `metrics` | storage/runtime/access 采样间隔、保留期和查询超时 | 部署共享 |
 | `maintenance` | GC、清理、任务保留、审计保留和批量大小 | 部署共享 |
 | `io` | `shutdown_flush_timeout`；SQLite 另有 `sqlite_synchronous` | 部署共享，重启生效；SQLite 同步设置作用于整个元数据库 |

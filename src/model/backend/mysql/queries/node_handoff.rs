@@ -63,9 +63,13 @@ pub(in super::super) fn advance(id: Uuid, revision: i64, state: &str) -> Stateme
     .bind(revision)
 }
 pub(in super::super) fn tails(id: Uuid) -> Statement<'static> {
-    sqlx::query("UPDATE multipart_tails SET requested=TRUE WHERE node_id=? AND NOT requested")
-        .bind(id)
+    sqlx::query("UPDATE multipart_tails SET requested=TRUE WHERE node_id=? AND NOT requested AND (token IS NULL OR retry_at<=?)")
+        .bind(id).bind(chrono::Utc::now().timestamp_micros())
 }
+pub(in super::super) fn cancel_tails(id: Uuid) -> Statement<'static> {
+    sqlx::query("UPDATE multipart_tails SET requested=FALSE,token=NULL,retry_at=0 WHERE node_id=? AND requested").bind(id)
+}
+
 pub(in super::super) fn blockers(id: Uuid) -> Rows<'static, (i64, i64)> {
     sqlx::query_as("SELECT (SELECT count(*) FROM multipart_tails t JOIN uploads u ON u.id=t.upload_id WHERE t.node_id=? AND u.state IN ('active','completing') AND EXISTS(SELECT 1 FROM extents e JOIN parts p ON p.stream_id=e.stream_id WHERE p.upload_id=t.upload_id AND e.fragment_id=t.fragment_id)),(SELECT count(*) FROM tasks t WHERE (t.source_node=? AND t.state IN ('queued','running','paused','failed')) OR (t.state='running' AND EXISTS(SELECT 1 FROM node_work w WHERE w.node_id=? AND w.task_id=t.id AND w.result_hash IS NULL AND w.expires_at>UTC_TIMESTAMP(6))))").bind(id).bind(id).bind(id)
 }

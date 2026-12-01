@@ -144,7 +144,7 @@ pub(in super::super) async fn begin_node_write(
     authority.lock(&mut tx).await?;
     let mut completion = None;
     let upload = if let Some(manifest) = &input.intent.completion {
-        let result = prepare_node_completion(
+        let (upload, summary, live) = prepare_node_completion(
             &mut tx,
             state.node_id,
             &input,
@@ -152,15 +152,7 @@ pub(in super::super) async fn begin_node_write(
             &authority,
             manifest,
         )
-        .await;
-        if result
-            .as_ref()
-            .is_err_and(|e| e.is::<crate::model::node_tail::Pending>())
-        {
-            tx.commit().await?;
-            return Err(result.err().unwrap());
-        }
-        let (upload, summary, live) = result?;
+        .await?;
         if live || upload.state == "completed" {
             let reply = write::Reply {
                 operation: input.operation,
@@ -1669,7 +1661,7 @@ pub(in super::super) async fn prepare_node_tail(
         let local = staging.tail_upload != "immediate";
         let storage = staging.storage_id.ok_or(Error::SourceUnavailable)?;
         ensure!(
-            queries::cluster_staging_valid(Some(storage))
+            queries::upload_staging::valid(storage)
                 .fetch_one(&mut *tx)
                 .await?,
             Error::SourceUnavailable

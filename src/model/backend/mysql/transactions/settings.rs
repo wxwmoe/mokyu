@@ -21,7 +21,6 @@ pub(in super::super) async fn save_runtime_settings(
     value: Value,
 ) -> Result<RuntimeSettingsRow> {
     let mut tx = admin_transaction(pool, principal).await?;
-    check_upload_stage(&mut tx, section, &value).await?;
     let revision = match revision {
         Some(revision) => revision,
         None => {
@@ -63,7 +62,6 @@ pub(in super::super) async fn reset_runtime_settings(
     value: Value,
 ) -> Result<RuntimeSettingsRow> {
     let mut tx = admin_transaction(pool, principal).await?;
-    check_upload_stage(&mut tx, section, &value).await?;
     let changed = queries::reset_runtime_settings(section, value, principal.user_id().is_none())
         .execute(&mut *tx)
         .await?
@@ -171,20 +169,6 @@ pub(in super::super) async fn change_mode(
                 "local storages exist; migrate or remove every local storage before changing deployment mode"
             )
         );
-        ensure!(
-            queries::configured_stage()
-                .fetch_one(&mut **tx)
-                .await?
-                .is_none()
-                || queries::active_staging()
-                    .fetch_optional(&mut **tx)
-                    .await?
-                    .is_some()
-                || queries::empty_storage_bootstrap()
-                    .fetch_one(&mut **tx)
-                    .await?,
-            ModeConflict("configured staging storage must be enabled or awaiting bootstrap")
-        );
     }
     if mode == "single" {
         ensure!(
@@ -204,26 +188,5 @@ pub(in super::super) async fn change_mode(
     queries::set_deployment_mode(mode)
         .execute(&mut **tx)
         .await?;
-    Ok(())
-}
-
-async fn check_upload_stage(
-    tx: &mut Transaction<'_, MySql>,
-    section: &str,
-    value: &Value,
-) -> Result<()> {
-    if section == "uploads" && queries::guard_stage_mode().fetch_one(&mut **tx).await? != "single" {
-        let stage = value
-            .get("staging_storage_id")
-            .and_then(Value::as_str)
-            .and_then(|v| Uuid::parse_str(v).ok());
-        ensure!(
-            queries::valid_stage(stage).fetch_one(&mut **tx).await?
-                || queries::staging_bootstrap_candidate(stage)
-                    .fetch_one(&mut **tx)
-                    .await?,
-            crate::model::runtime::ModeConflict("configured staging storage must be enabled")
-        );
-    }
     Ok(())
 }

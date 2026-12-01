@@ -2,15 +2,6 @@ use super::{node_read, session::Run};
 use anyhow::{Result, ensure};
 use uuid::Uuid;
 
-#[derive(Debug)]
-pub(crate) struct Pending(pub Vec<Uuid>);
-impl std::fmt::Display for Pending {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("multipart tails are waiting for their owner")
-    }
-}
-impl std::error::Error for Pending {}
-
 pub(crate) struct Prepare {
     pub run: Run,
     pub operation: Uuid,

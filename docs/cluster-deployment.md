@@ -20,7 +20,7 @@ Mokyu 可部署一个主容器，或在 PostgreSQL 上部署多个平等的 cont
 
 ### 切入与回切
 
-1. 将本地正式存储上的对象迁到可用的共享后端。移除所有 local 后端定义，包括已停用的定义。排空活动读写、分片和未完成任务。新上传默认使用桶后端暂存尾块，需要单独暂存时才设置 `uploads.staging_storage_id`。
+1. 将本地正式存储上的对象迁到可用的共享后端。移除所有 local 后端定义，包括已停用的定义。排空活动读写、分片和未完成任务。新建的 Multipart 上传使用目标桶绑定的后端转存尾块。
 2. 在主容器通过本机 CLI 执行 `mokyu cli maintenance enable` 和 `mokyu cli cluster mode single_control`。随后重启同一个 `mokyu` 主容器，保留数据库、持久目录和部署密钥。用 `mokyu cli status` 核对模式和修订，再执行 `mokyu cli maintenance disable`。
 3. 通过本机 CLI 执行 `mokyu cli cluster create worker-1 worker`，将输出仅保存到该节点的 `node.json`。配置 `instance.control_url` 后启动 `mokyu worker`。data 与 node 使用对应角色。Web 服务页可查看主容器职责、远端登记数、就绪能力和最近报告。`cluster status`、`cluster nodes` 提供相同部署的命令行视图。
 4. 退役节点时先转移流量并排空唯一文件、写入及受保护读取，停止节点，执行 `mokyu cli cluster release worker-1 --confirm`。离线时若仍有唯一副本，恢复原身份和目录以完成排空。回切时先释放全部远端，开启维护，执行 `mokyu cli cluster mode single`，重启主容器，退出维护并读回已有对象。
@@ -47,6 +47,7 @@ Management -> control.example.com -> control:9002
 | `mokyu data` | control_url、本机预算和数据目录、预创建 node.json | 提供 S3/公共读、正文传输并执行依赖本机文件的后台工作；本机 status |
 | `mokyu worker` | control_url、本机预算和数据目录、预创建 node.json | 执行来源已在共享后端就绪的后台工作；本机 status |
 | `mokyu node` | control_url、本机预算和数据目录、预创建 node.json | node (data + worker)：同时提供 data 与 worker 的能力，共用一份身份、会话、目录与资源预算；本机 status |
+| `mokyu storage` | control_url、storage_group、数据目录和预创建的 node.json | 向 control 宣告介质和容量，在节点端口按授权接收或读取物理分片 |
 
 每个进程使用独立配置和持久 data 目录。control 使用 [`config.example.toml`](../config.example.toml)，data/worker/node 使用 [`config.node.example.toml`](../config.node.example.toml)，storage 使用 [`config.storage.example.toml`](../config.storage.example.toml)。节点禁止配置 database、replica_database、deployment_key 和数据库连接预算；名称由预创建身份确定。数据库只需允许 control 访问。后端 S3 或原生 storage 应允许相应节点直接访问。
 
@@ -79,9 +80,9 @@ Nginx 可为管理、S3、公共读取以及只读宣告终止 TLS。示例使�
 
 ## 安装与启动
 
-1. 准备 PostgreSQL、单容器/control 的配置和固定部署密钥，先按[部署与恢复](deployment-and-recovery.md)完成管理员初始化，配置共享后端（S3 或 Mokyu 存储群集）及存储桶。群集禁止 local 后端，专用 Multipart 暂存可留空。
+1. 准备 PostgreSQL、单容器/control 的配置和固定部署密钥，先按[部署与恢复](deployment-and-recovery.md)完成管理员初始化，配置共享后端（S3 或 Mokyu 存储群集）及存储桶。群集禁止 local 后端，Multipart 尾块按创建上传时的桶后端转存。
 2. 在单容器上进入维护模式并排空工作，执行 `mokyu cli cluster mode cluster`，随后停止该进程。使用有唯一名称的配置启动 `mokyu control`；其他 control 使用同一数据库和部署密钥、各自的名称与目录。
-3. 配置 TLS 代理和 control 域名，在 control 上预创建 data/worker/node。命令只在创建或轮换时返回完整凭据，将输出直接保存到对应节点目录，不发布到日志或共享位置：
+3. 配置管理域名的 HTTPS 代理和节点间可达的 TCP 9003，在 control 为每个远端节点签发身份。创建或强制重发时，直接将输出保存到该节点的私有数据目录。
 
    ```sh
    umask 077
@@ -123,15 +124,14 @@ Nginx 可为管理、S3、公共读取以及只读宣告终止 TLS。示例使�
 
 在主容器或最后一个 control 上运行 `cluster mode MODE`。PostgreSQL 支持 `single`、`single_control` 和 `cluster`。MySQL、MariaDB 和 SQLite 支持前两项。切换前先进入维护并排空工作。
 
-1. 暂停定时维护，完成或中止上传与任务，使用 `cache flush` 排空唯一暂存。进入群集前迁移并移除 local 存储；如果选择了专用暂存，确认其可用；回到单容器前释放其他启用节点。
+1. 暂停定时维护，完成或中止上传与任务，使用 `cache flush` 排空唯一暂存。进入群集前迁移并移除 local 存储，检查各桶后端可写。回到单容器前释放其他启用节点。
 2. 停止其他进程，包括已释放但仍运行的进程；只保留执行切换的单容器/control。执行 `maintenance enable`，等待活动读写、读取租约和后台工作排空。
 3. 执行模式切换。服务在数据库独占运行权下更新部署模式，当前进程进入需要重启的状态；停止它，再按目标模式启动。
 4. 核对状态和配置，执行 `maintenance disable`，恢复维护计划并检查 `status --ready`。
 
-重复设置相同模式不重复切换。未完成 Multipart、唯一来源或任务会阻止切换；失败任务历史保留，不自动转换任务树。请求中断或结果未知时先查询部署模式再重启。节点收到模式、凭据或运行权失效后停止相应工作；配置同步与续租确认不能由缓存或仅 HTTP/2 PING 替代。
+重复设置相同模式不重复切换。未完成 Multipart、唯一来源或任务会阻止切换；失败任务历史保留，不自动转换任务树。请求中断或结果未知时先查询部署模式再重启。节点收到模式、凭据或运行权失效后停止相应工作；配置同步和续租分别以 control 的业务回执为准。
 
 ## 存储限制与迁移
-
 
 群集模式禁用 local 存储。单容器模式切换到群集模式时，Mokyu 会检查存储和运行状态，不会替部署管理员上传文件：
 
@@ -151,7 +151,7 @@ control 主库池至少五个连接，另有池外运行权连接；从库预算
 
 ## 备份与故障边界
 
-重启后，未完成的 Multipart 保留原上传 ID。节点本地的分片文件由所属节点读取。control 启动时检查本机和共享暂存，只有确认来源缺失或内容损坏才终止对应上传。共享存储暂时不可达时，待服务恢复后可继续使用原上传 ID。
+重启后，未完成的 Multipart 保留原上传 ID。其他节点使用 control 签发的范围许可从持有节点读取本地数据。超时转存和主动下线均使用该上传绑定的桶后端，后端可以是 S3 或原生存储群集。持有节点暂时断线时，依赖本机唯一来源的操作提示稍后重试；确认介质丢失时可重传对应 Part。 准备下线期间可以取消交接。已提交的后端位置继续有效；只为这次下线启动的尾块传输停止，迟到的回执无法切换位置。
 
 备份所用元数据库及其恢复日志、部署密钥、各节点持久目录及后端载荷，参见[部署与恢复](deployment-and-recovery.md)。元数据和正文必须属于一致的恢复边界，单独的对象存储副本不能恢复数据库、权限或密钥。
 
@@ -162,7 +162,6 @@ control 主库池至少五个连接，另有池外运行权连接；从库预算
 已初始化节点在一次 OpenRead 中取得首窗口的对象映射、缺失的存储与解密材料、相交的 raw 页摘要及本次获授的读取名额，随后直接访问后端存储。`include` 选择所需材料，`cached` 声明仍持有的修订。超出消息预算时，ReadWindow 取得后续窗口；多个区块和 raw 段在现有名额内并发。控制节点切换或重试继续核对读取身份、来源版本和期限。[节点 RPC](node-rpc.md)
 
 ## 节点观测
-
 
 群集的节点报告独立于心跳和请求执行，每约十秒保存一次本地资源、缓存、请求和队列快照。页面查询数据库中的报告，不逐台连接节点。联系状态（在线、失联、尚未报告、已释放）、工作状态、报告新鲜度和配置状态分别显示；最近心跳或报告超过三十秒即不作为当前生效证明。没有注册身份的失败容器只能通过本机状态和日志诊断。
 

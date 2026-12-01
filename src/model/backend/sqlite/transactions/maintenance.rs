@@ -124,20 +124,7 @@ pub(in super::super) async fn cleanup_history(
 
 pub(in super::super) async fn maintenance_mode(pool: &SqlitePool, enabled: bool) -> Result<()> {
     let mut tx = pool.begin_with(queries::BEGIN_WRITE).await?;
-    let (_, mode) = queries::storage_deployment().fetch_one(&mut *tx).await?;
-    if !enabled && mode != "single" {
-        ensure!(
-            queries::configured_stage()
-                .fetch_one(&mut *tx)
-                .await?
-                .is_none()
-                || queries::active_staging()
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .is_some(),
-            "configured staging storage must be enabled"
-        );
-    }
+    queries::storage_deployment().fetch_one(&mut *tx).await?;
     queries::set_maintenance_mode(enabled)
         .execute(&mut *tx)
         .await?;

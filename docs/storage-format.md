@@ -47,7 +47,7 @@ S3 raw 开启 `upload_cache` 后，在 `<data_path>/pending/objects/<末三位�
 
 待上传记录按物理来源保存，原对象删除但 Copy 仍引用时继续排空。文件由 pin 保护，关闭缓存、缩小额度或重启均不会淘汰唯一副本；最终上传或引用切换后，原文件可作为普通读缓存回收，无需另行复制。单容器 S3 Multipart 的组装检查点位于节点 `pending/objects` 目录，其分片引用释放前仍受保护；已发布文件与检查点共用 inode 时只计一份缓存长度。启动发现唯一副本缺失或长度不符会中止恢复，不静默丢弃记录。
 
-群集 raw 和 chunks 的写缓存保存在所属节点的 `instance.data_path`，上传完成后释放写入额度并保留普通读缓存，仍受现有 reader/Multipart pin 和淘汰规则管理。原节点携同数据目录重启可继续上传；其他节点不会接管无法访问的本地文件，节点永久丢失不由共享暂存恢复。跨节点 GET 在需要待上传来源时最多等待约 3 秒，超时返回 `503 SlowDown`、`Retry-After: 60` 和 `Cache-Control: no-store`；HEAD 和列表不等待正文，完整内存响应缓存命中也不等待。
+群集 raw 和 chunks 的写缓存保存在所属节点的 `instance.data_path`。上传后释放写入额度，保留的读缓存依照读取保护和淘汰规则管理。其他 data 或单主控可凭 control 签发的范围许可直接读取该节点的 9003 端口。raw 按原校验页验证，区块和 Multipart 尾块按原哈希验证。HEAD 和条件请求可直接使用已发布的元数据。唯一持有者离线时，需要正文的请求返回 `503 SlowDown`、`Retry-After: 60` 和 `Cache-Control: no-store`。准备下线会先将仍需保护的文件写入桶后端。
 
 `mokyu cli cache status` 的 `raw_processing` 显示可选去重工作，`raw_uploads` 显示必须排空的来源及群集原生 Multipart 待传分片，两者均提供 `pending`、`bytes` 和 `failed`。`cache flush` 支持维护模式，只等待任务创建前的待上传来源与缓冲文件。后台失败保留来源与重试记录，不将未通过长度和摘要复核的来源登记为共享文件，也不保证整体处理吞吐提升。
 

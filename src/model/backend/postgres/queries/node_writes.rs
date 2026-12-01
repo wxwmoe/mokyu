@@ -445,7 +445,7 @@ pub(in super::super) fn node_completion(upload: Uuid) -> Rows<'static, NodeCompl
 
 pub(in super::super) fn node_completion_summary(
     upload: Uuid,
-    node: Uuid,
+    _node: Uuid,
 ) -> Rows<
     'static,
     (
@@ -458,12 +458,8 @@ pub(in super::super) fn node_completion_summary(
             EXISTS(SELECT 1 FROM node_completion_parts n JOIN parts p ON p.upload_id=n.upload_id AND p.part_number=n.part_number AND p.stream_id=n.stream_id
                 WHERE n.upload_id=c.upload_id AND u.raw_source_id IS NOT NULL AND p.remote_etag IS NULL
                 AND coalesce(p.remote_error NOT IN ('local_source_missing','local_source_corrupt'),true))
-            OR EXISTS(SELECT 1 FROM node_completion_parts n JOIN raw_ranges e ON e.stream_id=n.stream_id
-                JOIN raw_sources r ON r.id=e.source_id JOIN raw_uploads a ON a.source_id=r.id
-                WHERE n.upload_id=c.upload_id AND r.medium='local' AND r.pending_upload AND r.state='ready'
-                AND r.quarantine_code IS NULL AND a.node_id<>$2)
         )),u.result FROM node_completions c JOIN uploads u ON u.id=c.upload_id WHERE c.upload_id=$1
-    "#).bind(upload).bind(node)
+    "#).bind(upload)
 }
 
 pub(in super::super) fn node_selected_parts<'q>(

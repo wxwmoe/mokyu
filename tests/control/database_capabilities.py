@@ -31,15 +31,13 @@ assert cli('status')['role'] == 'single'
 uploads = admin.get(url + '/api/v1/runtime-settings/uploads').json()
 fields = {row['key'] for row in admin.get(url + '/api/v1/system/config').json()}
 cli_uploads = cli('settings', 'get', 'uploads')
-for key in ['staging_storage_id', 'staging_bytes_limit']:
-    assert (key in uploads['value']) == cluster
-    assert (key in cli_uploads) == cluster
-    assert ('uploads.' + key in fields) == cluster
-    if not cluster:
-        reply = admin.put(url + '/api/v1/runtime-settings/uploads',
-                          json={'value': {key: None}, 'revision': uploads['revision']})
-        assert reply.status_code == 400 and reply.json()['code'] == 'InvalidArgument'
-        assert admin.get(url + '/api/v1/runtime-settings/uploads').json()['revision'] == uploads['revision']
+assert 'staging_storage_id' not in uploads['value'] and 'staging_storage_id' not in cli_uploads
+assert 'uploads.staging_storage_id' not in fields
+assert 'staging_bytes_limit' in uploads['value'] and 'staging_bytes_limit' in cli_uploads
+reply = admin.put(url + '/api/v1/runtime-settings/uploads',
+                  json={'value': {'staging_storage_id': None}, 'revision': uploads['revision']})
+assert reply.status_code == 400 and reply.json()['code'] == 'InvalidArgument'
+assert admin.get(url + '/api/v1/runtime-settings/uploads').json()['revision'] == uploads['revision']
 
 for path in ['status', 'nodes']:
     reply = admin.get(url + '/api/v1/cluster/' + path)

@@ -50,10 +50,10 @@ storage 在直连端口提供以下物理操作。节点身份和操作授权分
 | `NodeControl/ReportNode` | Unary；上报当前运行权绑定的递增序号、状态及可选配置快照，重复或过时序号不覆盖已保存报告 |
 | `NodeControl/CloseNode` | Unary；结束当前 boot/fence，重复关闭安全；正常退出在排空后调用，旧运行权不能关闭新实例 |
 | `NodeControl/PrepareRequest` | Unary；按 `include` 和 `cached` 准备签名凭据、桶和策略，可同时查询桶信息、桶列表或对象列表；仅允许 data |
-| `NodeReads/RenewPending` | 按现有读取保护与窗口续签指定来源的范围授权 |
 | `NodeReads/OpenRead` | Unary；按路由、身份、条件、`include` 与 `cached` 返回对象结果及首个读取窗口，仅允许 data |
 | `NodeReads/RefreshReads` | Unary；data/node 批量确认最多 32 个匿名公共读取快照及已有完整正文证明，返回分项结果和去重材料，不申请读取保护 |
 | `NodeControl/ReportObservations` | Unary；批量上报 HTTP 压缩收益、已通过签名校验的凭据活动及区块/区块包访问统计，仅允许 data |
+| `NodeReads/RenewPending` | 按现有读取保护与窗口续签指定来源的范围授权 |
 | `NodeReads/ReadWindow` | Unary；沿当前读取游标取下一窗口，校验运行权、读取保护和载荷修订 |
 | `NodeReads/ReportRead` | Unary；报告当前读取窗口内最多 16 个来源段，请求持久后端复核，仅允许 data |
 | `NodeSessions/NodeSession` | 双向流；首条必须为 Hello，Welcome 包含 control 实例 ID；Ping/Pong 检查连接，Pulse 维护运行权和资源，Notice 传递提示或缓存失效批次，Receipt 确认已应用的失效 |
@@ -70,7 +70,7 @@ storage 在直连端口提供以下物理操作。节点身份和操作授权分
 | `NodeWork/CheckpointTransfer` | Unary；持久化 raw 传输的上传与分片回执，核对当前节点运行权、任务、来源与目标许可 |
 | `NodeWork/ReadMigration` | Unary；取得任务绑定源版本的首个读取窗口，只允许候选所属节点和有效任务执行权 |
 | `NodeWork/ReadTransfer` | Unary；worker/node 取得当前导出来源或导入对比目标的窗口、缺少的材料和读取保护；raw 附带持久化分段证明，响应窗口可短于请求长度 |
-| `NodeWrites/PrepareTail` | Unary；为 chunks 分片的未闭合尾部预留共享 staging、配额和上传许可 |
+| `NodeWrites/PrepareTail` | Unary；固定未闭合尾块的持有者、桶后端和空间预留 |
 | `NodeWrites/CommitTail` | Unary；确认尾部持久化并建立片段映射，重复确认复用同一结果 |
 | `NodeWrites/PublishWrite` | Unary；可携带 `raw_source_id` 一并确认已准备的来源，核对完整性、条件和配额，原子发布对象并保存终态回执 |
 | `NodeWrites/WriteStatus` | Unary；按节点与操作身份查询写入状态，不返回存储凭据 |
@@ -120,7 +120,7 @@ control 状态中的 `notifications` 提供订阅状态、重连次数、会话�
 
 访问统计通过独立批次携带 `access_json`，聚合区块逻辑读取、Range、区块包实际下载、有效字节和成员访问；完整正文缓存命中与后台读取不登记用户访问。每节点最多 8192 项、一个在途请求，请求上限 2 MiB，客户端及服务端处理期限均为两秒；按 `metrics.access_flush_interval` 或容量唤醒发送，前台读取不等待统计。control 校验当前 data 运行权、数量和时间范围，只更新仍存在的来源。每个 boot 的递增序号和请求摘要防止重复加算；丢批、跳号和重启重置完整覆盖起点。所有启用 data 节点均有有效会话及新鲜报告时才推进群集覆盖时间，失联节点不能被其他节点的报告掩盖。统计属于性能观测，不作为授权、发布或损坏判断的依据。
 
-窗口默认最多 1024 段、目标响应 1 MiB；调用方可降低 `max_items` 和 `max_bytes`。每个节点最多 256 个有效读取，每个读取最多保留两个窗口，可在处理当前窗口时预取下一窗口。来源包括独立区块、区块包、raw 和共享暂存；本机唯一来源仅交给所属节点，其他节点得到待就绪结果。
+窗口默认最多 1024 段、目标响应 1 MiB；调用方可降低 `max_items` 和 `max_bytes`。每个节点最多 256 个有效读取，每个读取最多保留两个窗口，可在处理当前窗口时预取下一窗口。读取窗口可以指向独立区块、区块包、完整对象、桶后端中的尾块，以及持有节点的待上传来源。跨节点读取使用绑定读窗口、身份、载荷修订和验证边界的短期授权。raw 按来源记录的页长校验，已确认的响应按对象范围裁切。
 
 OpenRead 使用稳定 `operation_id`；同一运行权下重放同一请求会复用已提交的保护和窗口，参数变化则拒绝。ReadWindow 以读取身份和偏移重放已保存窗口。响应丢失不会分配第二份同操作读取；HEAD、条件未满足、空对象、权限拒绝及正文缓存命中均不获取正文 I/O 许可。
 
@@ -174,7 +174,7 @@ ListMultipartUploads 和 ListParts 与当前凭据、桶材料合并为一次 Pr
 
 UploadPart 通过 BeginWrite 的 `part={upload_id,number,algorithm}` 绑定上传所有者及分片代次，使用上传的元数据和 checksum 算法；每片最多 5 GiB。分片配额归属上传，替换中的分片保留原先成功的版本。写租约和上传许可续期同时检查当前分片代次与上传状态；被替换、取消或已开始完成的写入不能继续提交。
 
-inline chunks 分片复用批量 PrepareChunks/CommitChunks，只有小于 4 MiB 的未闭合 CDC 尾部进入共享 staging。PrepareTail 绑定偏移、长度和 BLAKE3，先保存唯一位置及空间预留，再返回存储材料与许可；CommitTail 原子建立映射并保存确认状态。节点校验完整正文后才发布分片，PublishWrite 将分片引用与回执一起提交；失败的替换不撤销原分片，重放不会重复引用或扣配额。
+inline chunks 分片复用批量 PrepareChunks/CommitChunks。PrepareTail 绑定未闭合 CDC 尾块的偏移、长度和 BLAKE3，并按会话冻结的策略选择节点本地或桶后端。CommitTail 原子建立映射并保存确认状态。需要异地尾块时，control 把签名许可绑定到读者、持有节点、源文件、流修订和读取窗口；读者在 9003 取回所需范围并核对内容。文件已排空时，读者在同一受保护修订重新解析位置。PublishWrite 将分片引用与回执一起提交。
 
 UploadPart 开启写缓存时可以在所属节点持久确认后响应。raw 保留原生 Multipart 的本机分片文件，后台上传到对应远端分片；chunks 保存本机 raw，再按接受时的策略转换为最终区块和共享尾块。关闭缓存或容量不足而选择 fallback 时，raw 等待远端分片确认，chunks 直接完成流式分块；background 不额外上传整个 chunks 分片作为远端 raw。
 
