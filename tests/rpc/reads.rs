@@ -505,6 +505,7 @@ async fn node_read_plans_reuse_materials_fetch_s3_and_survive_lost_replies() -> 
         };
         let next = client
             .read_window(wire::ReadWindowRequest {
+                replace_window: None,
                 run: Some(run.clone()),
                 cursor: Some(cursor),
                 cached: held.values().map(|(version, _)| version.clone()).collect(),

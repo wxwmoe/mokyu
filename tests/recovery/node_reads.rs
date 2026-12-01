@@ -480,6 +480,7 @@ async fn postgres_node_reads_close_dependencies_bound_windows_and_protect_source
     ));
 
     let window = |run: Run, cursor: read::Cursor| read::Window {
+        replace_window: None,
         run,
         cursor,
         cached: Vec::new(),
@@ -764,7 +765,7 @@ async fn postgres_node_reads_close_dependencies_bound_windows_and_protect_source
     let mapping: read::Mapping = material(&raw_reply, read::MaterialType::Mapping)?;
     assert!(matches!(
         &mapping.segments[0].source,
-        read::Source::Raw { source } if source.storage_id == cold && source.address() == address
+        read::Source::Raw { source, .. } if source.storage_id == cold && source.address() == address
     ));
     let scopes = mapping.report_scopes(&[0])?;
     let scope = scopes.values().next().unwrap();
@@ -1213,6 +1214,7 @@ async fn postgres_node_reads_close_dependencies_bound_windows_and_protect_source
                 &node,
                 &key,
                 read::Window {
+                    replace_window: None,
                     run: session.run,
                     cursor,
                     cached: vec![],

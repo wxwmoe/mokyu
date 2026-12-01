@@ -8753,6 +8753,7 @@ async fn read_access(
             length: 1,
             source_offset: page + 31,
             source: read::Source::Raw {
+                owner: None,
                 source: crate::model::raw::RawSource {
                     page_size: Default::default(),
                     id: stream,

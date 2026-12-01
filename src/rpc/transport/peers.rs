@@ -40,13 +40,33 @@ impl Contacts {
         url: &'a str,
         lane: Lane,
     ) -> futures_util::future::BoxFuture<'a, Result<Connection>> {
+        self.lookup(id, Some(url), lane)
+    }
+    pub(crate) fn by_id(
+        &self,
+        id: Uuid,
+        lane: Lane,
+    ) -> futures_util::future::BoxFuture<'_, Result<Connection>> {
+        self.lookup(id, None, lane)
+    }
+    fn lookup<'a>(
+        &'a self,
+        id: Uuid,
+        url: Option<&'a str>,
+        lane: Lane,
+    ) -> futures_util::future::BoxFuture<'a, Result<Connection>> {
         Box::pin(async move {
             let routes = self.routes.get();
             #[cfg(test)]
             if matches!(routes, None | Some(Routes::Fixture))
                 || matches!(routes,Some(Routes::Control(local)) if local.get().is_none())
             {
-                return crate::node::storage::server::tests::connection(id, url, lane).await;
+                return crate::node::storage::server::tests::connection(
+                    id,
+                    url.context("fixture peer requires a URL")?,
+                    lane,
+                )
+                .await;
             }
             let routes = routes.context("node transport is not configured")?;
             let cached = self
@@ -54,7 +74,9 @@ impl Contacts {
                 .lock()
                 .unwrap()
                 .get(&id)
-                .filter(|(seen, e)| seen.elapsed() < Duration::from_secs(15) && e.url == url)
+                .filter(|(seen, e)| {
+                    seen.elapsed() < Duration::from_secs(15) && url.is_none_or(|u| e.url == u)
+                })
                 .map(|(_, e)| e.clone());
             let node;
             let (file, pool, endpoint) = match routes {
@@ -85,7 +107,7 @@ impl Contacts {
                 Routes::Fixture => unreachable!(),
             };
             ensure!(
-                endpoint.certificate.claims.node_id == id && endpoint.url == url,
+                endpoint.certificate.claims.node_id == id && url.is_none_or(|u| endpoint.url == u),
                 "peer address differs from its authorization"
             );
             endpoint.validate(&file.authority, file.certificate.claims.deployment_id)?;

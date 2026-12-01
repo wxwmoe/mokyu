@@ -375,3 +375,16 @@ pub(in super::super) async fn touch_credentials(tx: &mut Tx<'_>, keys: &[String]
     query.build().execute(&mut **tx).await?;
     Ok(())
 }
+
+pub(in super::super) async fn discard_window(
+    db: &mut Connection,
+    read: Uuid,
+    window: Uuid,
+) -> Result<()> {
+    sqlx::query("DELETE FROM node_read_windows WHERE read_id=? AND id=?")
+        .bind(read)
+        .bind(window)
+        .execute(db)
+        .await?;
+    Ok(())
+}

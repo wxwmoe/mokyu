@@ -157,9 +157,15 @@ pub(super) async fn run(
     let mut workers: BoxFuture<'_, Result<()>> = Box::pin(background(node.clone()));
     use crate::rpc::transport::participant::Services;
     let inbound = if matches!(role, Role::Data | Role::Node) {
-        Services::Data(crate::storage::relay::receiver::Receiver::new(
-            node.clone(),
-        )?)
+        Services::Data {
+            relay: crate::storage::relay::receiver::Receiver::new(node.clone())?,
+            pending: Arc::new(crate::cluster::pending::io::Serving::new(
+                identity.clone(),
+                node.config.instance.data_path.clone(),
+                Arc::new(Semaphore::new(start_budget.read_concurrency)),
+            )),
+            node: node.clone(),
+        }
     } else {
         Services::None
     };

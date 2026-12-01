@@ -21,7 +21,11 @@ use tonic::Status;
 pub(crate) enum Services {
     None,
     Storage(Arc<crate::node::storage::server::Service>),
-    Data(Arc<crate::storage::relay::receiver::Receiver>),
+    Data {
+        relay: Arc<crate::storage::relay::receiver::Receiver>,
+        pending: Arc<crate::cluster::pending::io::Serving>,
+        node: Arc<crate::node::NodeContext>,
+    },
 }
 
 pub(crate) async fn run(
@@ -117,11 +121,17 @@ pub(crate) async fn handle(services: Services, mut call: Call) {
                 .await
                 .unwrap_or_else(|_| Err(Status::deadline_exceeded("node echo timed out")))
         }
+        (Services::Data { pending, node, .. }, Some(NodeMethod::NodeTransportReadPending)) => {
+            let peer = call.peer.clone();
+            return pending
+                .serve(call, crate::cluster::pending::io::node_admits(&node, peer))
+                .await;
+        }
         (Services::Storage(service), Some(method)) if number >> 8 == 0x0a => {
             return service.handle(method, call).await;
         }
         (
-            Services::Data(service),
+            Services::Data { relay: service, .. },
             Some(
                 method @ (NodeMethod::NodeTransportReserveRelay
                 | NodeMethod::NodeTransportTransferRelay),

@@ -284,6 +284,7 @@ pub(crate) struct Cursor {
 }
 
 pub(crate) struct Window {
+    pub(crate) replace_window: Option<Uuid>,
     pub(crate) run: Run,
     pub(crate) cursor: Cursor,
     pub(crate) cached: Vec<Version>,
@@ -365,6 +366,7 @@ pub(crate) struct Reply {
     pub(crate) representation: String,
     pub(crate) etag: String,
     pub(crate) body_reused: bool,
+    pub(crate) pending: Vec<Vec<u8>>,
     pub(crate) origin_work: Option<Vec<u8>>,
     pub(crate) origin_range: Option<Vec<u8>>,
 }
@@ -419,6 +421,7 @@ impl Reply {
             representation: "identity".into(),
             etag: String::new(),
             body_reused: false,
+            pending: Vec::new(),
             origin_work: None,
             origin_range: None,
         }
@@ -438,6 +441,7 @@ impl Reply {
     pub(crate) fn bytes(&self) -> usize {
         // Reserve protobuf envelopes, references, grants and the continuation cursor.
         4096 + self.grants.len() * 128
+            + self.pending.iter().map(|p| p.len() + 4).sum::<usize>()
             + self
                 .materials
                 .iter()
@@ -597,6 +601,8 @@ pub(crate) enum Source {
         offset: u64,
     },
     Raw {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<Uuid>,
         source: RawSource,
     },
     Staged {
@@ -623,7 +629,7 @@ impl Source {
             Self::Chunk { chunk } | Self::Pack { chunk, .. } => {
                 Some(CachedSource::Chunk(chunk.uuid))
             }
-            Self::Raw { source } => Some(CachedSource::Raw(source.location_id)),
+            Self::Raw { source, .. } => Some(CachedSource::Raw(source.location_id)),
             _ => None,
         }
     }
@@ -635,7 +641,7 @@ impl Source {
                 pack: pack.location_id,
                 member: chunk.uuid,
             }),
-            Self::Raw { source } => Some(Demand::Raw(source.location_id)),
+            Self::Raw { source, .. } => Some(Demand::Raw(source.location_id)),
             _ => None,
         }
     }
@@ -643,7 +649,7 @@ impl Source {
         Ok(match self {
             Self::Chunk { chunk } => ("chunk", chunk.address()),
             Self::Pack { pack, .. } => ("pack", pack.address()),
-            Self::Raw { source } => ("raw", source.address()),
+            Self::Raw { source, .. } => ("raw", source.address()),
             Self::Staged { fragment, .. } => ("fragment", *fragment),
             Self::Local { chunk, .. } => (
                 "chunk",
@@ -659,7 +665,7 @@ impl Source {
         Ok(match self {
             Self::Chunk { chunk } => Some(chunk.storage_id.context("chunk storage is missing")?),
             Self::Pack { pack, .. } => Some(pack.storage_id.context("pack storage is missing")?),
-            Self::Raw { source } => (!source.pending_upload).then_some(source.storage_id),
+            Self::Raw { source, .. } => (!source.pending_upload).then_some(source.storage_id),
             Self::Staged { storage, .. } => Some(*storage),
             Self::Local { .. } | Self::Fragment { .. } => None,
         })
@@ -723,7 +729,9 @@ impl Mapping {
                     SourceType::Pack,
                     pack.id,
                 ),
-                Source::Raw { source } if !source.pending_upload && source.medium == "shared" => {
+                Source::Raw { source, .. }
+                    if !source.pending_upload && source.medium == "shared" =>
+                {
                     (source.home_storage(), SourceType::Raw, source.id)
                 }
                 _ => return Err(s3s::s3_error!(InvalidArgument).into()),
@@ -755,7 +763,7 @@ impl Mapping {
         let Some(part) = self.segments.first() else {
             return false;
         };
-        let Source::Raw { source } = &part.source else {
+        let Source::Raw { source, .. } = &part.source else {
             return false;
         };
         let page = source.page_size as i64;

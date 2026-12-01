@@ -1161,6 +1161,42 @@ impl NodeReads for Service {
         Ok(Response::new(reply))
     }
 
+    async fn renew_pending(
+        &self,
+        request: Request<wire::PendingRenewal>,
+    ) -> Result<Response<wire::PendingPermit>, Status> {
+        let node = request
+            .extensions()
+            .get::<NodeState>()
+            .cloned()
+            .ok_or_else(|| Status::unauthenticated("missing node identity"))?;
+        if !matches!(node.role.as_str(), "data" | "node" | "worker") {
+            return Err(Status::permission_denied("a read-capable node is required"));
+        }
+        let r = request.into_inner();
+        let uuid = |s: &str| {
+            uuid::Uuid::parse_str(s)
+                .map_err(|_| Status::invalid_argument("invalid pending source identity"))
+        };
+        let end = r
+            .offset
+            .checked_add(r.length)
+            .filter(|v| *v > r.offset)
+            .ok_or_else(|| Status::invalid_argument("invalid pending range"))?;
+        let permit = bounded(self.app.node_reads.renew_pending(
+            &node,
+            &self.app.secrets.credential_key,
+            super::read::run(r.run)?,
+            uuid(&r.lease)?,
+            uuid(&r.window)?,
+            r.window_start,
+            uuid(&r.source)?,
+            r.offset..end,
+        ))
+        .await?;
+        Ok(Response::new(wire::PendingPermit { permit }))
+    }
+
     async fn read_window(
         &self,
         request: Request<wire::ReadWindowRequest>,

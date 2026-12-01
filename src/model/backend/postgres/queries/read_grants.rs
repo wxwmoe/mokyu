@@ -173,3 +173,16 @@ pub(in super::super) async fn observations(
 ) -> Result<Vec<bool>> {
     transactions::report_node_observations(b, node, key, input).await
 }
+
+pub(in super::super) async fn discard_window(
+    db: &mut Connection,
+    read: Uuid,
+    window: Uuid,
+) -> Result<()> {
+    sqlx::query("DELETE FROM node_read_windows WHERE read_id=$1 AND id=$2")
+        .bind(read)
+        .bind(window)
+        .execute(db)
+        .await?;
+    Ok(())
+}

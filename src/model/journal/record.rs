@@ -88,7 +88,7 @@ impl Material {
             Self::Chunk { chunk } => (Kind::Chunk, chunk.address(), None),
             Self::Member { pack, chunk, .. } => (Kind::Member, *pack, Some(chunk.uuid)),
             Self::Pack { pack } => (Kind::Pack, pack.address(), None),
-            Self::Raw { source } => (Kind::Raw, source.address(), None),
+            Self::Raw { source, .. } => (Kind::Raw, source.address(), None),
             Self::Fragment { id, .. } => (Kind::Fragment, *id, None),
         };
         Reference { kind, id, member }
@@ -108,7 +108,7 @@ impl Material {
                 pack.address(),
                 pack.block_key_id,
             ),
-            Self::Raw { source } => {
+            Self::Raw { source, .. } => {
                 source.validate()?;
                 ensure!(
                     matches!(source.medium.as_str(), "shared" | "local") && !source.pending_upload,
@@ -152,7 +152,7 @@ impl Material {
         match self {
             Self::Chunk { chunk } | Self::Member { chunk, .. } => i64::from(chunk.raw_size),
             Self::Pack { pack } => pack.raw_size,
-            Self::Raw { source } => source.size,
+            Self::Raw { source, .. } => source.size,
             Self::Fragment { size, .. } => *size,
         }
     }
@@ -435,7 +435,7 @@ pub(crate) fn add_segment(
                 offset,
             }
         }
-        Source::Raw { mut source } => {
+        Source::Raw { mut source, .. } => {
             source.id = source.location_id.into();
             source.revision = 1;
             Material::Raw { source }

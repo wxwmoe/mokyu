@@ -329,7 +329,7 @@ impl Read {
                         position.range(chunk.raw_size, size, pack.member_count)?,
                     )
                 }
-                Source::Raw { source } => {
+                Source::Raw { source, .. } => {
                     let start = u64::try_from(segment.source_offset)?;
                     let end = start
                         .checked_add(u64::try_from(segment.length)?)
@@ -551,7 +551,10 @@ mod tests {
                 offset: 0,
                 length: 1,
                 source_offset: crate::content::raw_pages::Size::KiB256 as i64 + 31,
-                source: Source::Raw { source },
+                source: Source::Raw {
+                    source,
+                    owner: None,
+                },
             }],
         };
         let mut ranges = Vec::new();

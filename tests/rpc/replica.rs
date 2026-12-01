@@ -64,6 +64,7 @@ async fn node_read_replicas_validate_markers_and_fall_back() -> Result<()> {
                 break;
             };
             let input = wire::ReadWindowRequest {
+                replace_window: None,
                 run: Some(run.clone()),
                 cursor: Some(cursor),
                 cached: held.values().map(|(version, _)| version.clone()).collect(),

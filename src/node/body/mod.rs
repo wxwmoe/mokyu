@@ -334,13 +334,7 @@ impl Reader {
     ) -> Result<(Bytes, bool)> {
         let (chunk, local) = match source {
             read::Source::Chunk { chunk } | read::Source::Pack { chunk, .. } => (chunk, false),
-            read::Source::Local { node: owner, chunk } => {
-                ensure!(
-                    *owner == node.client.identity.node_id,
-                    "local source belongs to another node"
-                );
-                (chunk, true)
-            }
+            read::Source::Local { chunk, .. } => (chunk, true),
             _ => anyhow::bail!("invalid chunk source"),
         };
         ensure!(
@@ -448,7 +442,20 @@ impl Reader {
             .await?;
         }
         let mut compressed = false;
-        let encoded = if local {
+        let encoded = if let read::Source::Local { node: owner, .. } = source
+            && *owner != node.client.identity.node_id
+        {
+            let _io = self.io(&prepared, None).await?;
+            let id = if chunk.location_id.is_nil() {
+                chunk.uuid
+            } else {
+                chunk.location_id
+            };
+            let remote = prepared.pending(*owner, id, 0..raw as u64)?;
+            let (data, packed) = remote.read(0..raw as u64).await?;
+            compressed = packed;
+            data.to_vec()
+        } else if local {
             let _io = self.io(&prepared, None).await?;
             let id = if chunk.location_id.is_nil() {
                 chunk.uuid
@@ -535,6 +542,16 @@ impl Reader {
             read::Source::Fragment {
                 node: owner,
                 source,
+            } if *owner != node.client.identity.node_id => {
+                let _io = self.io(&prepared, None).await?;
+                let n = u64::try_from(source.size)?;
+                let remote = prepared.pending(*owner, source.location_id, 0..n)?;
+                let (bytes, _) = remote.read(0..n).await?;
+                (bytes.to_vec(), i64::from(source.size), &source.hash)
+            }
+            read::Source::Fragment {
+                node: owner,
+                source,
             } => {
                 ensure!(
                     *owner == node.client.identity.node_id
@@ -602,9 +619,18 @@ impl Reader {
         node: &NodeContext,
         prepared: &Arc<Prepared>,
         source: &crate::model::raw::RawSource,
+        holder: Option<Uuid>,
+        span: std::ops::Range<u64>,
         verify_backend: bool,
     ) -> Result<(RawFile, Io)> {
         source.validate()?;
+        if source.pending_upload
+            && let Some(owner) = holder.filter(|n| *n != node.client.identity.node_id)
+        {
+            let io = self.io(prepared, None).await?;
+            let remote = prepared.pending(owner, source.location_id, span)?;
+            return Ok((RawFile::Peer { remote, offset: 0 }, io));
+        }
         ensure!(
             !verify_backend || !source.pending_upload,
             codec::IntegrityError::RawMetadata
@@ -757,12 +783,23 @@ impl Reads {
             let plan = mapping(&held, object.id, object.revision, position, end)?;
             let mut verified = std::collections::HashSet::new();
             for (index, segment) in plan.segments.iter().enumerate() {
-                let read::Source::Raw { source } = &segment.source else {
+                let read::Source::Raw { source, owner } = &segment.source else {
                     anyhow::bail!("copy source is not raw");
                 };
                 if verified.insert(source.id) {
                     let result = held
-                        .guard(&self.node, self.reader.raw(&self.node, &held, source, true))
+                        .guard(
+                            &self.node,
+                            self.reader.raw(
+                                &self.node,
+                                &held,
+                                source,
+                                *owner,
+                                segment.source_offset as u64
+                                    ..(segment.source_offset + segment.length) as u64,
+                                true,
+                            ),
+                        )
                         .await;
                     if let Err(error) = &result {
                         self.report_error(held.clone(), index, &segment.source, error)
@@ -849,7 +886,7 @@ fn validate_mapping(
             read::Source::Chunk { chunk }
             | read::Source::Pack { chunk, .. }
             | read::Source::Local { chunk, .. } => i64::from(chunk.raw_size),
-            read::Source::Raw { source } => source.size,
+            read::Source::Raw { source, .. } => source.size,
             read::Source::Staged { size, .. } => *size,
             read::Source::Fragment { source, .. } => i64::from(source.size),
         };
@@ -872,6 +909,45 @@ fn validate_mapping(
 }
 
 pub(super) fn stream(
+    reads: Arc<Reads>,
+    prepared: Prepared,
+    ranges: Option<Vec<std::ops::Range<u64>>>,
+) -> BoxStream<'static, Result<Bytes>> {
+    Box::pin(async_stream::try_stream! {
+        let context=Arc::new(prepared.recovery_context());
+        let start=prepared.reply.offset;
+        let end=start.checked_add(prepared.reply.length).context("object range overflow")?;
+        let mut original=stream_once(reads.clone(),prepared,ranges.clone());
+        let mut delivered=0u64;
+        let window=loop{
+            match original.next().await {
+                Some(Ok(bytes))=>{delivered+=bytes.len() as u64;yield bytes;}
+                Some(Err(e))=>{
+                    if let Some(p)=e.downcast_ref::<crate::cluster::pending::Unavailable>(){break p.window;}
+                    Err(e)?;
+                }
+                None=>return,
+            }
+        };
+        drop(original);
+        let mut remaining=Vec::new();
+        for span in ranges.unwrap_or_else(||vec![start..end]){
+            let len=span.end-span.start;
+            if delivered>=len {delivered-=len;continue;}
+            remaining.push((span.start+delivered)..span.end);delivered=0;
+        }
+        let at=remaining.first().context("pending source failed after the last byte")?.start;
+        let source:read::Object=context.material(context.reply.object.as_ref().context("missing protected object")?)?;
+        let lease=context.grants.iter().find(|g|g.reference.r#type==wire::GrantType::ReadProtection as i32).context("missing read protection")?;
+        let cursor=wire::ReadCursor{lease_id:lease.reference.id.clone(),stream_id:source.id.to_string(),payload_revision:source.revision.try_into()?,offset:at,end};
+        let mut fresh=reads.request_window(context,cursor,None,Some(window)).await.map_err(|e|e.context(crate::cluster::pending::Unavailable{window}))?;
+        fresh.reply.offset=at;fresh.reply.length=end-at;
+        let mut resumed=stream_once(reads,fresh,Some(remaining));
+        while let Some(bytes)=resumed.next().await {yield bytes?;}
+    })
+}
+
+fn stream_once(
     reads: Arc<Reads>,
     prepared: Prepared,
     ranges: Option<Vec<std::ops::Range<u64>>>,
@@ -969,11 +1045,11 @@ pub(super) fn stream(
                 if let Some(capture)=&current.capture && let Some(source)=segment.source.cached_source(){
                     capture.lock().unwrap().demand(begin as i64,begin as i64+length,source);
                 }
-                if let read::Source::Raw { source } = &segment.source {
+                if let read::Source::Raw { source,owner } = &segment.source {
                     use crate::storage::raw_segments as segments;
                     let strict=source.pending_upload || (!source.pending_upload && crate::storage::ReadContext::integrity(&current.backend(source.storage_id)?.profile.read_integrity)=="inline");
                     let audit_whole=current.verify && !strict && !source.pending_upload;
-                    let opened=current.guard(&reads.node,reads.reader.raw(&reads.node,&current,source,audit_whole)).await;
+                    let opened=current.guard(&reads.node,reads.reader.raw(&reads.node,&current,source,*owner,source_offset as u64..(source_offset+length) as u64,audit_whole)).await;
                     if let Err(error)=&opened {reads.report_error(current.clone(),index,&segment.source,error).await;}
                     let (mut file,io)=opened?;
                     let mut remote=file.remote_source();
@@ -1041,7 +1117,7 @@ pub(super) fn stream(
                     }
                 } else {
                     if let Err(error) = &result { reads.report_error(current.clone(), index, &segment.source, error).await; }
-                    let (bytes,origin)=result.map_err(|e|Arc::try_unwrap(e).unwrap_or_else(|e|anyhow::anyhow!("{e:#}")))?;
+                    let (bytes,origin)=result.map_err(|e|Arc::try_unwrap(e).unwrap_or_else(|e|match e.downcast_ref::<crate::cluster::pending::Unavailable>(){Some(reason)=>anyhow::Error::new(*reason),None=>anyhow::anyhow!("{e:#}")}))?;
                     reads.check_chunk(current.clone(), index, &segment.source, bytes.clone())?;
                     if begin + length as u64 == end { current.finish_source(); }
                     if !reads.reader.background && !current.verify {

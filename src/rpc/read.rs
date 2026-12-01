@@ -503,6 +503,11 @@ pub(super) fn window(input: wire::ReadWindowRequest) -> Result<read::Window, Sta
     }
     let (max_items, max_bytes) = limits(input.max_items, input.max_bytes)?;
     Ok(read::Window {
+        replace_window: input
+            .replace_window
+            .as_deref()
+            .map(super::uuid)
+            .transpose()?,
         run: run(input.run)?,
         cursor: read::Cursor {
             lease: super::uuid(&cursor.lease_id)?,
@@ -552,6 +557,7 @@ pub(crate) fn reply(input: read::Reply) -> wire::ReadReply {
         read::Outcome::NotAcceptable => wire::ReadOutcome::NotAcceptable,
     };
     wire::ReadReply {
+        pending: input.pending,
         outcome: outcome as i32,
         materials: input.materials.into_iter().map(material).collect(),
         bucket: input.bucket.map(version),

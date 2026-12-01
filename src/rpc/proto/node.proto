@@ -25,6 +25,7 @@ enum NodeMethod {
   NODE_METHOD_NODE_READS_REPORT_ORIGIN = 1027;
   NODE_METHOD_NODE_READS_REFRESH_READS = 1028;
   NODE_METHOD_NODE_READS_READ_WINDOW = 1029;
+  NODE_METHOD_NODE_READS_RENEW_PENDING = 1031;
   NODE_METHOD_NODE_READS_REPORT_READ = 1030;
   NODE_METHOD_NODE_WRITES_BEGIN_WRITE = 1281;
   NODE_METHOD_NODE_WRITES_WRITE_STATUS = 1282;
@@ -85,6 +86,7 @@ enum NodeMethod {
   NODE_METHOD_NODE_TRANSPORT_ECHO = 3329;
   NODE_METHOD_NODE_TRANSPORT_RESERVE_RELAY = 3330;
   NODE_METHOD_NODE_TRANSPORT_TRANSFER_RELAY = 3331;
+  NODE_METHOD_NODE_TRANSPORT_READ_PENDING = 3332;
 }
 
 service StorageControl {
@@ -390,6 +392,7 @@ service NodeReads {
   rpc ReportOrigin(OriginReport) returns (OriginReported);
   rpc RefreshReads(RefreshReadsRequest) returns (RefreshReadsReply);
   rpc ReadWindow(ReadWindowRequest) returns (ReadReply);
+  rpc RenewPending(PendingRenewal) returns (PendingPermit);
   rpc ReportRead(ReadReportRequest) returns (ReadReportReply);
 }
 
@@ -1148,6 +1151,7 @@ message ReadWindowRequest {
   uint32 max_bytes = 6;
   uint32 read_lanes = 7;
   ReadPermits permits = 8;
+  optional string replace_window = 9;
 }
 
 enum ReadOutcome {
@@ -1216,6 +1220,7 @@ message ReadReply {
   optional string version_id = 21;
   optional int64 delete_marker_us = 22;
   bool alias_matched = 23;
+  repeated bytes pending = 24;
 }
 
 message NodeEcho { fixed64 nonce = 1; }
@@ -1231,7 +1236,10 @@ message NodeFailure {
 message RelayOpen { string ticket = 1; uint64 length = 2; }
 message RelayStatus { uint32 status = 1; map<string, bytes> headers = 2; }
 message RelayFrame { oneof frame { RelayOpen open = 1; bytes body = 2; RelayStatus status = 3; } }
+message PendingRead { bytes permit = 1; uint64 offset = 2; uint32 length = 3; }
+message PendingData { bytes data = 1; bool compressed = 2; }
 service NodeTransport {
+  rpc ReadPending(PendingRead) returns (stream PendingData);
   rpc ReserveRelay(RelayOpen) returns (RelayStatus);
   rpc TransferRelay(stream RelayFrame) returns (stream RelayFrame);
   rpc Echo(NodeEcho) returns (NodeEcho);
@@ -1268,3 +1276,14 @@ message KeyRotationReply {
   optional int64 retry_at = 5;
   optional string credential = 6;
 }
+
+message PendingRenewal {
+  Run run = 1;
+  string lease = 2;
+  string window = 3;
+  int64 window_start = 4;
+  string source = 5;
+  uint64 offset = 6;
+  uint64 length = 7;
+}
+message PendingPermit { bytes permit = 1; }

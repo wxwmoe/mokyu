@@ -1,0 +1,323 @@
+use super::{File, Permit};
+use crate::{
+    cluster::{IdentityFile, certificate::Certificate},
+    content::codec,
+    rpc::{
+        transport::{
+            channel, control, message,
+            noise::Lane,
+            peers::{Contacts, Routes},
+            pool::Call,
+        },
+        wire,
+    },
+    storage::cache::CacheFile,
+};
+use anyhow::{Context, Result, ensure};
+use bytes::{Bytes, BytesMut};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt},
+    sync::Semaphore,
+};
+use tonic::Status;
+
+pub(crate) struct Serving {
+    file: IdentityFile,
+    root: PathBuf,
+    slots: Arc<Semaphore>,
+}
+impl Serving {
+    pub fn new(file: IdentityFile, root: PathBuf, slots: Arc<Semaphore>) -> Self {
+        Self { file, root, slots }
+    }
+    pub async fn serve(
+        &self,
+        mut call: Call,
+        admit: impl std::future::Future<Output = Result<(), Status>>,
+    ) {
+        let outcome = async {
+            if call.lane != Lane::Data {
+                return Err(Status::permission_denied(
+                    "pending reads require a data connection",
+                ));
+            }
+            let _slot = self
+                .slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Status::resource_exhausted("pending reads are busy"))?;
+            let request: wire::PendingRead = tokio::time::timeout(
+                Duration::from_secs(10),
+                control::input(&mut call.stream, 8192),
+            )
+            .await
+            .map_err(|_| Status::deadline_exceeded("pending request stalled"))??;
+            let end = request
+                .offset
+                .checked_add(u64::from(request.length))
+                .ok_or_else(|| Status::invalid_argument("invalid pending range"))?;
+            let range = request.offset..end;
+            let permit: Permit = serde_json::from_slice(&request.permit)
+                .map_err(|_| Status::invalid_argument("invalid pending permit"))?;
+            permit
+                .check(
+                    &self.file.authority,
+                    &call.peer.claims,
+                    &self.file.certificate.claims,
+                    &range,
+                )
+                .map_err(|_| Status::permission_denied("invalid pending read authorization"))?;
+            admit.await?;
+            let (data, compressed) =
+                read(&self.root, &permit.grant.file, range)
+                    .await
+                    .map_err(|e| {
+                        tracing::debug!(error=%e,"pending source could not be read");
+                        if e.is::<codec::IntegrityError>() {
+                            Status::data_loss("pending source length changed")
+                        } else {
+                            Status::unavailable("pending source unavailable")
+                        }
+                    })?;
+            message::accept(&mut call.stream).await?;
+            for part in data.chunks(crate::content::fragment::UNIT) {
+                message::send_message(
+                    &mut call.stream,
+                    &wire::PendingData {
+                        data: part.to_vec(),
+                        compressed,
+                    },
+                    crate::content::fragment::UNIT + 32,
+                )
+                .await
+                .map_err(|_| Status::unavailable("pending reader disconnected"))?;
+            }
+            message::finish(&mut call.stream)
+                .await
+                .map_err(|_| Status::unavailable("pending reader disconnected"))
+        };
+        let result = tokio::time::timeout(Duration::from_secs(45), outcome)
+            .await
+            .unwrap_or_else(|_| Err(Status::deadline_exceeded("pending read expired")));
+        if let Err(status) = result {
+            let _ = message::status(&mut call.stream, &status).await;
+        }
+    }
+}
+async fn open(path: PathBuf) -> Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = options.open(path).await?;
+    ensure!(
+        file.metadata().await?.is_file(),
+        "pending source is not a regular file"
+    );
+    Ok(file)
+}
+async fn read(root: &Path, source: &File, range: Range<u64>) -> Result<(Vec<u8>, bool)> {
+    let (mut file, at, length, compressed) = match source {
+        File::Chunk { id, size } => {
+            let mut found = None;
+            for (kind, compressed) in [
+                (CacheFile::PendingChunk(false), false),
+                (CacheFile::PendingChunk(true), true),
+                (CacheFile::Chunk(false), false),
+                (CacheFile::Chunk(true), true),
+            ] {
+                match open(kind.path(root, *id)).await {
+                    Ok(file) => {
+                        found = Some((file, compressed));
+                        break;
+                    }
+                    Err(e)
+                        if e.downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let (file, compressed) = found.context("pending chunk is no longer on this node")?;
+            let len = file.metadata().await?.len();
+            ensure!(
+                len > 0 && len <= *size && (compressed || len == *size),
+                codec::IntegrityError::Length
+            );
+            (file, 0, len, compressed)
+        }
+        File::Raw { id, size, .. } => {
+            let f = match open(CacheFile::PendingRaw.path(root, *id)).await {
+                Ok(file) => file,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    open(CacheFile::Raw.path(root, *id)).await?
+                }
+                Err(e) => return Err(e),
+            };
+            ensure!(
+                f.metadata().await?.len() == *size,
+                codec::IntegrityError::Length
+            );
+            (f, range.start, range.end - range.start, false)
+        }
+        File::Fragment {
+            id,
+            size,
+            candidate,
+            raw_part,
+            at,
+        } => {
+            let path = if let Some(raw) = raw_part {
+                CacheFile::PendingRaw
+                    .path(root, *raw)
+                    .with_extension("part")
+            } else if let Some(file) = candidate {
+                root.join("pending/multipart/candidate")
+                    .join(file.simple().to_string())
+            } else {
+                root.join("pending/multipart/fragment")
+                    .join(id.simple().to_string())
+            };
+            let file = open(path).await?;
+            let limit = file.metadata().await?.len();
+            ensure!(
+                at.checked_add(*size).is_some_and(|end| end <= limit)
+                    && (candidate.is_some() || raw_part.is_some() || (*at == 0 && *size == limit)),
+                codec::IntegrityError::Length
+            );
+            (file, *at, *size, false)
+        }
+    };
+    file.seek(std::io::SeekFrom::Start(at)).await?;
+    let mut bytes = vec![0; usize::try_from(length)?];
+    file.read_exact(&mut bytes).await?;
+    Ok((bytes, compressed))
+}
+pub(crate) type Renew =
+    Arc<dyn Fn(Permit) -> futures_util::future::BoxFuture<'static, Result<Permit>> + Send + Sync>;
+#[derive(Clone)]
+pub(crate) struct Remote {
+    contacts: Arc<Contacts>,
+    pub permit: Permit,
+    current: Arc<tokio::sync::Mutex<(i64, Vec<u8>)>>,
+    renew: Renew,
+}
+impl Remote {
+    pub fn new(routes: Routes, permit: Permit, renew: Renew) -> Result<Self> {
+        let contacts = Arc::new(Contacts::default());
+        contacts.bind(routes);
+        let encoded = serde_json::to_vec(&permit)?;
+        let current = Arc::new(tokio::sync::Mutex::new((permit.grant.expires, encoded)));
+        Ok(Self {
+            contacts,
+            permit,
+            current,
+            renew,
+        })
+    }
+    pub async fn read(&self, range: Range<u64>) -> Result<(Bytes, bool)> {
+        self.fetch(range).await.map_err(|cause| {
+            if cause.is::<codec::IntegrityError>() {
+                return cause;
+            }
+            match cause.downcast_ref::<Status>().map(Status::code) {
+                Some(tonic::Code::DataLoss) => cause.context(codec::IntegrityError::Length),
+                Some(
+                    tonic::Code::PermissionDenied
+                    | tonic::Code::Unauthenticated
+                    | tonic::Code::InvalidArgument
+                    | tonic::Code::OutOfRange,
+                ) => cause,
+                _ => cause.context(super::Unavailable {
+                    window: self.permit.grant.window,
+                }),
+            }
+        })
+    }
+    async fn fetch(&self, range: Range<u64>) -> Result<(Bytes, bool)> {
+        ensure!(
+            range.start >= self.permit.grant.range.start
+                && range.end <= self.permit.grant.range.end
+                && range.start < range.end,
+            "pending read outside the window"
+        );
+        let length = range.end - range.start;
+        let encoded = {
+            let mut current = self.current.lock().await;
+            if current.0 <= chrono::Utc::now().timestamp() + 3 {
+                let new = (self.renew)(self.permit.clone()).await?;
+                let old = &self.permit.grant;
+                let g = &new.grant;
+                ensure!(
+                    old.file == g.file
+                        && old.reader == g.reader
+                        && old.generation == g.generation
+                        && old.holder == g.holder
+                        && old.stream == g.stream
+                        && old.revision == g.revision
+                        && old.range == g.range
+                        && g.expires > chrono::Utc::now().timestamp(),
+                    "pending source changed during renewal"
+                );
+                *current = (g.expires, serde_json::to_vec(&new)?);
+            }
+            current.1.clone()
+        };
+        let request = wire::PendingRead {
+            permit: encoded,
+            offset: range.start,
+            length: length.try_into()?,
+        };
+        let conn = self
+            .contacts
+            .by_id(self.permit.grant.holder, Lane::Data)
+            .await?;
+        let mut input = channel::exchange::<_, wire::PendingData>(
+            &conn,
+            wire::NodeMethod::NodeTransportReadPending,
+            futures_util::stream::once(async move { request }),
+            crate::content::fragment::UNIT + 32,
+            8192,
+            Duration::from_secs(8),
+        )
+        .await?;
+        let mut result = BytesMut::new();
+        let mut compressed = None;
+        while let Some(piece) =
+            tokio::time::timeout(Duration::from_secs(12), input.message()).await??
+        {
+            ensure!(
+                !piece.data.is_empty()
+                    && piece.data.len() <= crate::content::fragment::UNIT
+                    && result.len() + piece.data.len() <= length as usize
+                    && compressed
+                        .replace(piece.compressed)
+                        .is_none_or(|v| v == piece.compressed),
+                codec::IntegrityError::Metadata
+            );
+            result.extend_from_slice(&piece.data);
+        }
+        let compressed = compressed.ok_or(codec::IntegrityError::Length)?;
+        ensure!(
+            (compressed && matches!(self.permit.grant.file, File::Chunk { .. }))
+                || (!compressed && result.len() == length as usize),
+            codec::IntegrityError::Length
+        );
+        Ok((result.freeze(), compressed))
+    }
+}
+pub async fn node_admits(node: &crate::node::NodeContext, peer: Certificate) -> Result<(), Status> {
+    node.background_snapshot()?;
+    node.client
+        .resolve_peer(peer.claims.node_id, Some(&peer))
+        .await?;
+    Ok(())
+}

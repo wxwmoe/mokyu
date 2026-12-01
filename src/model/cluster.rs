@@ -228,6 +228,27 @@ pub(crate) trait NodeRequests: Send + Sync {
 
 #[async_trait]
 pub(crate) trait NodeReads: Send + Sync {
+    async fn renew_pending(
+        &self,
+        state: &NodeState,
+        key: &Key,
+        run: super::session::Run,
+        lease: Uuid,
+        window: Uuid,
+        start: i64,
+        file: Uuid,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>>;
+    async fn embedded_source(
+        &self,
+        state: &NodeState,
+        key: &Key,
+        stream: Id,
+        revision: Option<i64>,
+        span: std::ops::Range<i64>,
+        location: Uuid,
+    ) -> Result<Option<crate::cluster::pending::Permit>>;
+
     async fn report_origin(
         &self,
         node: &NodeState,

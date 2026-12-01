@@ -119,7 +119,7 @@ pub(super) async fn node_read_materials(
     let mut remaining = (max_bytes / HASH).clamp(1, 16384) as i64;
     let mut end = mapping.end;
     for segment in &mut mapping.segments {
-        let read::Source::Raw { source } = &segment.source else {
+        let read::Source::Raw { source, .. } = &segment.source else {
             continue;
         };
         if !source.pending_upload

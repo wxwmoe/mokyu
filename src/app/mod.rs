@@ -796,6 +796,9 @@ impl App {
     }
 }
 pub fn internal(error: anyhow::Error) -> s3s::S3Error {
+    if error.is::<crate::cluster::pending::Unavailable>() {
+        return crate::cluster::pending::unavailable_response();
+    }
     if let Some(error) = crate::app::quota::database_error(&error) {
         return error;
     }

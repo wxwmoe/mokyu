@@ -235,7 +235,9 @@ impl Storage {
                 sync_directory(root.parent().context("raw root has no parent")?).await?;
             }
             RawFile::Remote(_) => {}
-            RawFile::Memory { .. } => anyhow::bail!("write memory is not durable"),
+            RawFile::Memory { .. } | RawFile::Peer { .. } => {
+                anyhow::bail!("a local durable file is required")
+            }
         }
         Ok(())
     }
@@ -553,6 +555,21 @@ impl Storage {
         self.raw_cached_reader(source, verify)
             .await
             .inspect_err(|error| self.diagnostics.content(error))
+    }
+
+    pub(crate) async fn peer_raw_reader(
+        &self,
+        source: &RawSource,
+        remote: crate::cluster::pending::io::Remote,
+    ) -> Result<RawReader> {
+        source.validate()?;
+        let _gate = self.source_gate.read().await;
+        Ok(RawReader {
+            file: RawFile::Peer { remote, offset: 0 },
+            _pin: self.physical_pin(source.address()),
+            _global: None,
+            _permit: None,
+        })
     }
 
     pub(crate) async fn raw_reader_for_check(
@@ -1481,6 +1498,10 @@ pub(crate) enum RawFile {
         file: tokio::fs::File,
         _pin: CachePin,
     },
+    Peer {
+        remote: crate::cluster::pending::io::Remote,
+        offset: u64,
+    },
     Remote(RemoteReader),
 }
 
@@ -1577,6 +1598,17 @@ impl RawFile {
     pub async fn seek(&mut self, position: std::io::SeekFrom) -> Result<u64> {
         match self {
             Self::Local(file) | Self::Cached { file, .. } => Ok(file.seek(position).await?),
+            Self::Peer { remote, offset } => {
+                let std::io::SeekFrom::Start(pos) = position else {
+                    anyhow::bail!("peer reads require an absolute offset");
+                };
+                ensure!(
+                    pos <= remote.permit.grant.file.size(),
+                    IntegrityError::Length
+                );
+                *offset = pos;
+                Ok(pos)
+            }
             Self::Memory { data, offset } => {
                 let std::io::SeekFrom::Start(position) = position else {
                     anyhow::bail!("raw reads require an absolute offset");
@@ -1624,6 +1656,19 @@ impl RawFile {
     pub async fn read(&mut self, output: &mut [u8]) -> Result<usize> {
         let reader = match self {
             Self::Local(file) | Self::Cached { file, .. } => return Ok(file.read(output).await?),
+            Self::Peer { remote, offset } => {
+                let limit = remote.permit.grant.range.end;
+                let count = (output.len() as u64)
+                    .min(1024 * 1024)
+                    .min(limit.saturating_sub(*offset));
+                if count == 0 {
+                    return Ok(0);
+                }
+                let (bytes, _) = remote.read(*offset..*offset + count).await?;
+                output[..bytes.len()].copy_from_slice(&bytes);
+                *offset += bytes.len() as u64;
+                return Ok(bytes.len());
+            }
             Self::Memory { data, offset } => {
                 let count = output.len().min(data.len() - *offset);
                 output[..count].copy_from_slice(&data[*offset..*offset + count]);

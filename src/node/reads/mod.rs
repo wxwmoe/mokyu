@@ -304,6 +304,7 @@ pub(crate) struct Reads {
         Mutex<Option<tokio::sync::mpsc::Receiver<crate::app::public_reads::Work>>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Prepared {
     node: Arc<NodeContext>,
     pub(crate) reply: wire::ReadReply,
@@ -324,6 +325,59 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn recovery_context(&self) -> Self {
+        let mut held = self.clone();
+        held.grants
+            .retain(|g| g.reference.r#type == wire::GrantType::ReadProtection as i32);
+        if let Some(object) = &self.reply.object {
+            held.materials
+                .retain(|k, _| k.0 == object.r#type && k.1 == object.id);
+        }
+        held.reply.pending.clear();
+        held
+    }
+
+    pub(super) fn pending(
+        &self,
+        holder: Uuid,
+        id: Uuid,
+        range: std::ops::Range<u64>,
+    ) -> Result<crate::cluster::pending::io::Remote> {
+        use crate::{
+            cluster::pending::{Permit, io::Remote},
+            rpc::transport::peers::Routes,
+        };
+        self.run.check()?;
+        for bytes in &self.reply.pending {
+            let permit: Permit = serde_json::from_slice(bytes)?;
+            let g = &permit.grant;
+            if g.holder == holder
+                && g.file.id() == id
+                && g.range.start <= range.start
+                && range.end <= g.range.end
+                && self.grants.iter().any(|p| {
+                    p.reference.r#type == wire::GrantType::ReadWindow as i32
+                        && p.reference.id == g.window.to_string()
+                })
+            {
+                let client = self.node.client.clone();
+                let run = self.run.clone();
+                return Remote::new(
+                    Routes::Node(Arc::downgrade(&client)),
+                    permit,
+                    Arc::new(move |p| {
+                        let client = client.clone();
+                        let run = run.clone();
+                        Box::pin(async move {
+                            run.check()?;
+                            client.renew_pending(run.run.clone(), &p.grant).await
+                        })
+                    }),
+                );
+            }
+        }
+        Err(crate::model::Error::SourceUnavailable.into())
+    }
     pub(crate) fn image_state(&self, route: &crate::model::ReadRoute) -> Result<Vec<u8>> {
         let bucket = super::delivery::bucket(self)?.context("image bucket missing")?;
         let object: read::Object =
@@ -473,7 +527,7 @@ impl Prepared {
         let Some(revision) = segment.page_revision else {
             return Ok(None);
         };
-        let read::Source::Raw { source } = &segment.source else {
+        let read::Source::Raw { source, .. } = &segment.source else {
             anyhow::bail!("page proof requires a raw source")
         };
         let page = source.page_size as i64;
@@ -734,6 +788,16 @@ impl Reads {
         cursor: wire::ReadCursor,
         retired: Option<Uuid>,
     ) -> Result<Prepared> {
+        self.request_window(previous, cursor, retired, None).await
+    }
+
+    pub(super) async fn request_window(
+        &self,
+        previous: Arc<Prepared>,
+        cursor: wire::ReadCursor,
+        retired: Option<Uuid>,
+        replace: Option<Uuid>,
+    ) -> Result<Prepared> {
         previous
             .guard(&self.node, async {
                 let mut events = self.node.subscribe();
@@ -747,6 +811,7 @@ impl Reads {
                     .node
                     .client
                     .read_window(wire::ReadWindowRequest {
+                        replace_window: replace.map(|id| id.to_string()),
                         run: Some(previous.run.run.clone()),
                         cursor: Some(cursor),
                         permits: offer.permits.take(),

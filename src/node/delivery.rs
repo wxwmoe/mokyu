@@ -28,6 +28,12 @@ pub(crate) fn bucket(prepared: &Prepared) -> Result<Option<Bucket>> {
 }
 
 pub(crate) fn error(error: anyhow::Error) -> s3s::S3Error {
+    if error.is::<crate::cluster::pending::Unavailable>() {
+        return crate::cluster::pending::unavailable_response();
+    }
+    if error.is::<s3s::S3Error>() {
+        return error.downcast::<s3s::S3Error>().expect("checked S3 error");
+    }
     if let Some(status) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<tonic::Status>())
@@ -217,7 +223,7 @@ pub(crate) async fn response(
             && segment.offset == 0
             && segment.source_offset == 0
             && segment.length == object.size
-            && let read::Source::Raw { source } = &segment.source
+            && let read::Source::Raw { source, .. } = &segment.source
             && source.size == object.size
             && !source.pending_upload
             && source.medium == "shared"
@@ -397,9 +403,10 @@ pub(crate) async fn response(
                 .transpose()?
                 .is_some_and(|backend| backend.store.native.is_some());
             prepared.capture = builder.as_ref().map(|builder| builder.capture.clone());
+            let preflight = native || !prepared.reply.pending.is_empty();
             let mut body = super::body::stream(reads.clone(), prepared, ranges);
             // A disconnected primary must fail before HTTP commits a successful Range response.
-            let first = if native && size > 0 {
+            let first = if preflight && size > 0 {
                 tokio::time::timeout(idle, body.next())
                     .await
                     .map_err(|_| s3s::s3_error!(ServiceUnavailable, "storage read timed out"))?

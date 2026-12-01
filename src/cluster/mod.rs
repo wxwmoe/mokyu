@@ -3,6 +3,7 @@ pub(crate) mod directory;
 pub(crate) mod handoff;
 pub(crate) mod identity;
 pub(crate) mod notifications;
+pub(crate) mod pending;
 pub(crate) mod registration;
 pub(crate) mod report;
 pub(crate) mod status;

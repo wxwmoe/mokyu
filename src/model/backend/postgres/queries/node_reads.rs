@@ -106,11 +106,11 @@ pub(in super::super) fn node_read_packs(ids: &[Id]) -> Rows<'_, crate::content::
 }
 
 pub(in super::super) fn node_read_pending(ids: &[Id]) -> Rows<'_, (Id, Option<Uuid>)> {
-    sqlx::query_as("SELECT chunk_id,node_id FROM pending_uploads WHERE chunk_id=ANY($1) AND staging_storage_id IS NULL AND source_pack_id IS NULL ORDER BY chunk_id FOR SHARE").bind(ids)
+    sqlx::query_as("SELECT chunk_id,COALESCE(node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)) FROM pending_uploads WHERE chunk_id=ANY($1) AND staging_storage_id IS NULL AND source_pack_id IS NULL ORDER BY chunk_id FOR SHARE").bind(ids)
 }
 
 pub(in super::super) fn node_read_fragments(ids: &[Id]) -> Rows<'_, NodeReadFragment> {
-    sqlx::query_as("SELECT f.id,f.id AS fragment_location,f.size,f.hash,f.staging_storage_id,f.staging_object_key,f.file_id,f.file_offset,m.storage_id AS file_storage,CASE WHEN m.source_id IS NOT NULL THEN m.id END AS raw_source,COALESCE((SELECT t.node_id FROM multipart_tails t WHERE t.fragment_id=f.id),m.node_id) AS node_id FROM fragments f LEFT JOIN multipart_files m ON m.id=f.file_id WHERE f.id=ANY($1) ORDER BY f.id FOR SHARE OF f")
+    sqlx::query_as("SELECT f.id,f.id AS fragment_location,f.size,f.hash,f.staging_storage_id,f.staging_object_key,f.file_id,f.file_offset,m.storage_id AS file_storage,CASE WHEN m.source_id IS NOT NULL THEN m.id END AS raw_source,COALESCE((SELECT t.node_id FROM multipart_tails t WHERE t.fragment_id=f.id),m.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)) AS node_id FROM fragments f LEFT JOIN multipart_files m ON m.id=f.file_id WHERE f.id=ANY($1) ORDER BY f.id FOR SHARE OF f")
         .bind(ids)
 }
 
@@ -120,7 +120,7 @@ pub(in super::super) fn node_read_raw(
     end: i64,
     limit: i64,
 ) -> Rows<'static, NodeReadRaw> {
-    sqlx::query_as("SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=2 AND tl.physical_id=r.id) AS tier_material,r.id AS raw_id,r.id AS raw_location,r.storage_id AS raw_storage,r.size AS raw_size,r.page_size AS raw_page_size,r.digest AS raw_digest,r.state AS raw_state,r.medium AS raw_medium,r.pending_upload AS raw_pending,r.revision AS raw_revision,r.quarantine_code AS raw_quarantine,e.offset_bytes,e.length,e.source_offset,u.node_id FROM raw_ranges e JOIN raw_sources r ON r.id=e.source_id LEFT JOIN raw_uploads u ON u.source_id=r.id WHERE e.stream_id=$1 AND e.offset_bytes>=COALESCE((SELECT offset_bytes FROM raw_ranges WHERE stream_id=$1 AND offset_bytes<=$2 ORDER BY offset_bytes DESC LIMIT 1),$2) AND e.offset_bytes+e.length>$2 AND e.offset_bytes<$3 ORDER BY e.offset_bytes LIMIT $4 FOR SHARE OF e,r")
+    sqlx::query_as("SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=2 AND tl.physical_id=r.id) AS tier_material,r.id AS raw_id,r.id AS raw_location,r.storage_id AS raw_storage,r.size AS raw_size,r.page_size AS raw_page_size,r.digest AS raw_digest,r.state AS raw_state,r.medium AS raw_medium,r.pending_upload AS raw_pending,r.revision AS raw_revision,r.quarantine_code AS raw_quarantine,e.offset_bytes,e.length,e.source_offset,COALESCE(u.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)) AS node_id FROM raw_ranges e JOIN raw_sources r ON r.id=e.source_id LEFT JOIN raw_uploads u ON u.source_id=r.id WHERE e.stream_id=$1 AND e.offset_bytes>=COALESCE((SELECT offset_bytes FROM raw_ranges WHERE stream_id=$1 AND offset_bytes<=$2 ORDER BY offset_bytes DESC LIMIT 1),$2) AND e.offset_bytes+e.length>$2 AND e.offset_bytes<$3 ORDER BY e.offset_bytes LIMIT $4 FOR SHARE OF e,r")
         .bind(stream).bind(start).bind(end).bind(limit)
 }
 

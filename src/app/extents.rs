@@ -11,6 +11,109 @@ use uuid::Uuid;
 use super::{Active, App, Extent, StoredStream};
 
 impl App {
+    pub(super) async fn pending_source(
+        &self,
+        stream: Id,
+        revision: Option<i64>,
+        span: std::ops::Range<i64>,
+        location: Uuid,
+    ) -> Result<Option<crate::cluster::pending::io::Remote>> {
+        if self.deployment_mode() != "single_control" {
+            return Ok(None);
+        }
+        let Some(state) = self.node.get() else {
+            return Ok(None);
+        };
+        let store = self.node_reads.clone();
+        let key = self.secrets.credential_key.clone();
+        let state = state.clone();
+        let Some(permit) = store
+            .embedded_source(&state, &key, stream, revision, span.clone(), location)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let revision = Some(permit.grant.revision);
+        let renew = Arc::new(
+            move |_: crate::cluster::pending::Permit| -> futures_util::future::BoxFuture<
+                'static,
+                Result<crate::cluster::pending::Permit>,
+            > {
+                let store = store.clone();
+                let key = key.clone();
+                let state = state.clone();
+                let span = span.clone();
+                Box::pin(async move {
+                    store
+                        .embedded_source(&state, &key, stream, revision, span, location)
+                        .await?
+                        .ok_or(crate::model::Error::SourceUnavailable.into())
+                })
+            },
+        );
+        Ok(Some(crate::cluster::pending::io::Remote::new(
+            self.storage.native_control.routes(),
+            permit,
+            renew,
+        )?))
+    }
+
+    async fn extent_chunk(
+        &self,
+        extent: &Extent,
+        chunk: &crate::content::codec::Chunk,
+        revision: Option<i64>,
+        context: &crate::storage::ReadContext,
+    ) -> Result<(Bytes, crate::storage::cache::ReadTrace)> {
+        let result = self.storage.get_with_trace(chunk, Some(context)).await;
+        if result.is_ok() || self.deployment_mode() != "single_control" {
+            return result;
+        }
+        let location = if chunk.location_id.is_nil() {
+            chunk.uuid
+        } else {
+            chunk.location_id
+        };
+        let Some(source) = self
+            .pending_source(
+                extent.stream_id,
+                revision,
+                extent.offset_bytes..extent.offset_bytes + i64::from(extent.length),
+                location,
+            )
+            .await?
+        else {
+            return result;
+        };
+        let (bytes, compressed) = match source.read(0..chunk.raw_size.try_into()?).await {
+            Ok(value) => value,
+            Err(cause) => {
+                if cause.is::<crate::cluster::pending::Unavailable>()
+                    && let Some(ready) = self.chunks.ready_chunk(chunk.id).await?
+                    && ready.uuid == chunk.uuid
+                    && ready.hash == chunk.hash
+                    && ready.raw_size == chunk.raw_size
+                    && let Ok(value) = self.storage.get_with_trace(&ready, Some(context)).await
+                {
+                    return Ok(value);
+                }
+                return Err(cause);
+            }
+        };
+        let pool = self
+            .storage
+            .store_backend(chunk.storage_id.context("missing chunk storage")?)?
+            .compression
+            .clone();
+        let cpu = self.storage.cpu.clone().acquire_owned().await?;
+        let chunk = chunk.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let _cpu = cpu;
+            crate::content::codec::decode_cache_read(&chunk, bytes, compressed, &pool, true)
+        })
+        .await??;
+        Ok((bytes, Default::default()))
+    }
     pub async fn extent_bytes(&self, e: &Extent) -> Result<Bytes> {
         self.extent_bytes_with(e, &crate::storage::ReadContext::default())
             .await
@@ -424,16 +527,28 @@ impl App {
                 .ready_chunk(id)
                 .await?
                 .context("referenced chunk not ready")?;
-            self.storage.get_with(&c, Some(context)).await?
+            self.extent_chunk(e, &c, None, context).await?.0
         } else {
             let id = e.fragment_id.context("extent has no source")?;
             let _gate = self.storage.source_gate.read().await;
             let source = self.chunks.fragment(id).await?;
-            let data = self
+            let local = self
                 .storage
                 .read_fragment(source.location_id, &source)
-                .await
-                .context("multipart fragment missing")?;
+                .await;
+            let data = match local {
+                Ok(data) => data,
+                Err(error) => {
+                    let span = e.offset_bytes..e.offset_bytes + i64::from(e.length);
+                    let Some(remote) = self
+                        .pending_source(e.stream_id, None, span, source.location_id)
+                        .await?
+                    else {
+                        return Err(error.context("multipart fragment missing"));
+                    };
+                    remote.read(0..source.size.try_into()?).await?.0.to_vec()
+                }
+            };
             ensure!(source.matches(&data), "local fragment integrity mismatch");
             Bytes::from(data)
         };
@@ -499,7 +614,7 @@ impl App {
                         let raw=usize::try_from(row.chunk.raw_size)?;
                         ensure!((1..=crate::content::codec::MAX).contains(&raw),"invalid read chunk size");
                         let allocation=Arc::new(crate::storage::read_buffer::reserve(&primary,&slot,Some(&spare),3*raw+16).await?);
-                        let (data,trace)=crate::storage::read_buffer::WORK.scope(allocation.clone(),crate::storage::read_retry::READ_AHEAD.scope(index!=0,crate::storage::read_retry::REQUEST.scope(recovery,app.storage.get_with_trace(&row.chunk,Some(&context))))).await?;
+                        let (data,trace)=crate::storage::read_buffer::WORK.scope(allocation.clone(),crate::storage::read_retry::READ_AHEAD.scope(index!=0,crate::storage::read_retry::REQUEST.scope(recovery,app.extent_chunk(&row.extent,&row.chunk,Some(stream.payload_revision),&context)))).await?;
                         let source=trace.source.or_else(||row.demand_source());
                         let data=row.extent.slice(allocation.hold_shared(data))?;
                         Ok::<_,anyhow::Error>((row.extent,data,source,trace.origin))
@@ -523,7 +638,17 @@ impl App {
                 }
             }
         };
-        let mut body = Box::pin(body.map(|r: Result<Bytes>| r.map_err(std::io::Error::other)));
+        let mut body = Box::pin(body);
+        let first = if self.deployment_mode() == "single_control" && start < end {
+            body.next().await.transpose()?
+        } else {
+            None
+        };
+        let mut body = Box::pin(
+            futures_util::stream::iter(first.map(Ok))
+                .chain(body)
+                .map(|r: Result<Bytes>| r.map_err(std::io::Error::other)),
+        );
         let idle = std::time::Duration::from_secs(
             config::seconds(&self.config.requests.read_idle_timeout)
                 .expect("validated read timeout"),

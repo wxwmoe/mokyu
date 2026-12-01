@@ -161,7 +161,9 @@ impl Sources {
                     (!row.range.source.pending_upload
                         && (row.range.source.medium == "shared"
                             || local_journal && row.range.source.medium == "local"))
-                        || (row.range.source.pending_upload && row.node_id == Some(node)),
+                        || (row.range.source.pending_upload
+                            && row.node_id.is_some()
+                            && (!local_journal || row.node_id == Some(node))),
                     Error::SourceUnavailable
                 );
                 segments.push(Segment {
@@ -170,6 +172,7 @@ impl Sources {
                     length: row.range.length,
                     source_offset: row.range.source_offset,
                     source: Source::Raw {
+                        owner: row.node_id.filter(|_| row.range.source.pending_upload),
                         source: row.range.source.clone(),
                     },
                 });
@@ -217,9 +220,15 @@ impl Sources {
                             ordinal: member.position.ordinal,
                             offset: member.position.offset,
                         }
-                    } else if self.pending.get(&id) == Some(&Some(node)) {
+                    } else if let Some(owner) = self
+                        .pending
+                        .get(&id)
+                        .copied()
+                        .flatten()
+                        .filter(|owner| !local_journal || *owner == node)
+                    {
                         Source::Local {
-                            node,
+                            node: owner,
                             chunk: chunk.chunk.clone(),
                         }
                     } else {
@@ -247,9 +256,12 @@ impl Sources {
                             hash: fragment.source.hash.clone(),
                         }
                     } else {
-                        ensure!(fragment.node_id == Some(node), Error::SourceUnavailable);
+                        let owner = fragment
+                            .node_id
+                            .filter(|owner| !local_journal || *owner == node)
+                            .ok_or(Error::SourceUnavailable)?;
                         Source::Fragment {
-                            node,
+                            node: owner,
                             source: fragment.source.clone(),
                         }
                     }

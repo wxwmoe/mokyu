@@ -457,7 +457,12 @@ pub(super) async fn protect_node_read(
         {
             continue;
         }
-        if reply.bytes() + 1024 + read::LANES * 128 <= input.max_bytes {
+        if reply.bytes()
+            + crate::cluster::pending::estimate(&mapping, state.node_id)
+            + 1024
+            + read::LANES * 128
+            <= input.max_bytes
+        {
             break storages;
         }
         ensure!(existing.is_none() && mapping.shrink(), Error::NodeReadLimit);
@@ -474,6 +479,7 @@ pub(super) async fn protect_node_read(
     } else {
         node_read_save_window(tx, id, &mapping).await?
     };
+    reply.pending = crate::cluster::pending::issue(state, key, &mapping, id, window, remaining)?;
     reply.grants = node_read_permits(
         tx,
         state.node_id,
@@ -522,6 +528,100 @@ pub(super) async fn protect_node_read(
 
 #[async_trait::async_trait]
 impl NodeReads for Backend {
+    async fn renew_pending(
+        &self,
+        state: &NodeState,
+        key: &Key,
+        run: crate::model::session::Run,
+        lease: Uuid,
+        window: Uuid,
+        start: i64,
+        file: Uuid,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>> {
+        let mut tx = q::begin(self).await?;
+        q::access(self, &mut tx, state, key, run).await?;
+        let owned = q::node_read_owned(state, run, lease)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NodeExpired)?;
+        let (id, mapping) = q::node_read_window(lease, start)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NodeExpired)?;
+        ensure!(
+            id == window
+                && owned.stream_id == mapping.stream
+                && owned.payload_revision == mapping.revision,
+            Error::NodeExpired
+        );
+        let rows = crate::cluster::pending::issue(
+            state,
+            key,
+            &mapping,
+            lease,
+            window,
+            owned.valid_for_ms,
+        )?;
+        tx.commit().await?;
+        for row in rows {
+            let proof: crate::cluster::pending::Permit = serde_json::from_slice(&row)?;
+            if proof.grant.file.id() == file && proof.grant.range == range {
+                return Ok(row);
+            }
+        }
+        Err(Error::NodeExpired.into())
+    }
+    async fn embedded_source(
+        &self,
+        state: &NodeState,
+        key: &Key,
+        stream: crate::model::Id,
+        revision: Option<i64>,
+        span: std::ops::Range<i64>,
+        location: Uuid,
+    ) -> Result<Option<crate::cluster::pending::Permit>> {
+        ensure!(
+            state.role == "control" && span.start >= 0 && span.start < span.end,
+            Error::OperationAborted
+        );
+        let mut tx = q::begin(self).await?;
+        let current = q::node_read_stream(stream)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::SourceUnavailable)?;
+        ensure!(
+            revision.is_none_or(|v| v == current.payload_revision) && span.end <= current.size,
+            Error::SourceUnavailable
+        );
+        let mapping = node_read_mapping(
+            &mut tx,
+            state.node_id,
+            &current,
+            span.start,
+            span.end,
+            1,
+            None,
+        )
+        .await?;
+        let permits = crate::cluster::pending::issue(
+            state,
+            key,
+            &mapping,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            read::READ_SECONDS * 1000,
+        )?;
+        tx.commit().await?;
+        for bytes in permits {
+            let permit: crate::cluster::pending::Permit = serde_json::from_slice(&bytes)?;
+            if permit.grant.file.id() == location {
+                return Ok(Some(permit));
+            }
+        }
+        Ok(None)
+    }
+
     async fn report_origin(
         &self,
         node: &NodeState,
@@ -692,6 +792,9 @@ impl NodeReads for Backend {
             stream.payload_revision == owned.payload_revision,
             Error::SourceUnavailable
         );
+        if let Some(window) = input.replace_window {
+            q::discard_window(&mut tx, owned.read_id, window).await?;
+        }
         let existing = q::node_read_window(owned.read_id, input.cursor.offset)
             .fetch_optional(&mut *tx)
             .await?;
@@ -741,7 +844,12 @@ impl NodeReads for Backend {
             {
                 continue;
             }
-            if reply.bytes() + 1024 + read::LANES * 128 <= input.max_bytes {
+            if reply.bytes()
+                + crate::cluster::pending::estimate(&mapping, state.node_id)
+                + 1024
+                + read::LANES * 128
+                <= input.max_bytes
+            {
                 break storages;
             }
             ensure!(existing.is_none() && mapping.shrink(), Error::NodeReadLimit);
@@ -751,6 +859,14 @@ impl NodeReads for Backend {
         } else {
             node_read_save_window(&mut tx, owned.read_id, &mapping).await?
         };
+        reply.pending = crate::cluster::pending::issue(
+            state,
+            key,
+            &mapping,
+            owned.read_id,
+            window,
+            owned.valid_for_ms,
+        )?;
         reply.grants = node_read_permits(
             &mut tx,
             state.node_id,

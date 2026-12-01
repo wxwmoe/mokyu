@@ -214,6 +214,25 @@ async fn serve_call(app: Arc<App>, local: Arc<IdentityFile>, mut call: super::po
             }
             Err(_) => return,
         };
+    if method == wire::NodeMethod::NodeTransportReadPending
+        && app.deployment_mode() == "single_control"
+    {
+        let peer = call.peer.claims.clone();
+        let service = crate::cluster::pending::io::Serving::new(
+            (*local).clone(),
+            app.config.instance.data_path.clone(),
+            app.reads.clone(),
+        );
+        return service
+            .serve(call, async {
+                app.node_sessions
+                    .transport_identity(&peer, &app.secrets.credential_key)
+                    .await
+                    .map_err(|_| Status::permission_denied("node identity is no longer active"))?;
+                Ok(())
+            })
+            .await;
+    }
     if call.lane == Lane::Control && (1..=9).contains(&((method as u16) >> 8)) {
         return crate::rpc::server::native(app, &call.peer.claims, method, call.stream).await;
     }

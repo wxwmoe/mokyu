@@ -128,6 +128,29 @@ impl App {
         }
         Ok(())
     }
+    async fn object_raw_reader(
+        &self,
+        stream: &StoredStream,
+        extent: &crate::model::raw::RawRange,
+        requested: &std::ops::Range<i64>,
+    ) -> Result<crate::storage::raw::RawReader> {
+        if extent.source.pending_upload && self.deployment_mode() == "single_control" {
+            let start = extent.offset_bytes.max(requested.start);
+            let end = (extent.offset_bytes + extent.length).min(requested.end);
+            if let Some(remote) = self
+                .pending_source(
+                    stream.id,
+                    Some(stream.payload_revision),
+                    start..end,
+                    extent.source.location_id,
+                )
+                .await?
+            {
+                return self.storage.peer_raw_reader(&extent.source, remote).await;
+            }
+        }
+        self.storage.raw_reader(&extent.source, false).await
+    }
     pub(crate) async fn raw_body(
         self: &Arc<Self>,
         stream: StoredStream,
@@ -185,7 +208,8 @@ impl App {
         )?);
         let recovery = crate::storage::read_retry::Recovery::new(idle);
         let verify_first = ranges.first().is_some_and(|(row, mode)| {
-            row.source.pending_upload && mode == "inline"
+            row.source.pending_upload
+                && (mode == "inline" || self.deployment_mode() == "single_control")
                 || !row.source.pending_upload
                     && self
                         .storage
@@ -195,7 +219,7 @@ impl App {
         let first = if let Some((first, _)) = ranges.first() {
             Some(
                 pin.borrow()
-                    .with_read_lease(self.storage.raw_reader(&first.source, false))
+                    .with_read_lease(self.object_raw_reader(&stream, first, &span))
                     .await?,
             )
         } else {
@@ -220,9 +244,9 @@ impl App {
                 let complete=physical==(0..row.source.size as u64);
                 let recovery=recovery.configured(app.storage.profile(row.source.storage_id)?.max_retries);
                 let mut reader=if let Some(first)=first.take(){first}else{
-                    _pin.with_read_lease(app.storage.raw_reader(&row.source,false)).await?
+                    _pin.with_read_lease(app.object_raw_reader(&stream, &row, &span)).await?
                 };
-                let mut cache_fallback=matches!(&reader.file,crate::storage::raw::RawFile::Cached{..});
+                let mut cache_fallback=matches!(&reader.file,crate::storage::raw::RawFile::Cached{..}|crate::storage::raw::RawFile::Peer{..});
                 let mut remote=reader.range_source();let mut partial=remote.as_ref().and_then(|_| app.storage.partial(&row.source));
                 let from_backend=remote.is_some() || (!row.source.pending_upload && matches!(&reader.file,crate::storage::raw::RawFile::Local(_)));
                 let mut check=if mode=="background" && complete {Some(app.read_checks.raw(&row.source,remote.is_some()))} else{None};
@@ -238,7 +262,7 @@ impl App {
                         ((offset/page)+128)*page
                     }else{physical.end};
                     let span=offset..end;
-                    let strict=mode=="inline";
+                    let strict=mode=="inline" || matches!(&reader.file,crate::storage::raw::RawFile::Peer{..});
                     let proof=if strict || partial.is_some() {
                         let first=(offset/page) as i64;let count=((end-1)/page-first as u64+1) as usize;
                         let hashes=app.raw.page_hashes(row.source.id,row.source.size,first,count).await?;
@@ -276,7 +300,7 @@ impl App {
                             &uploaded
                         } else { &row.source };
                         reader=_pin.with_read_lease(app.storage.raw_reader_uncached(origin,false)).await?;
-                        app.storage.reject_raw_cache(row.source.location_id).await;
+                        if !row.source.pending_upload {app.storage.reject_raw_cache(row.source.location_id).await;}
                         remote=reader.range_source();partial=remote.as_ref().and_then(|_|app.storage.partial(&row.source));
                         continue;
                     }

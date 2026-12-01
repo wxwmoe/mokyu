@@ -30,7 +30,7 @@ pub(crate) fn pending() -> anyhow::Error {
 
 impl App {
     pub(crate) async fn wait_read(&self, stream: &StoredStream, deadline: Instant) -> Result<bool> {
-        if !self.shared_storage_only() {
+        if self.deployment_mode() == "single_control" || !self.shared_storage_only() {
             return Ok(false);
         }
         let pending_source = async || {

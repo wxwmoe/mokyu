@@ -50,6 +50,7 @@ storage 在直连端口提供以下物理操作。节点身份和操作授权分
 | `NodeControl/ReportNode` | Unary；上报当前运行权绑定的递增序号、状态及可选配置快照，重复或过时序号不覆盖已保存报告 |
 | `NodeControl/CloseNode` | Unary；结束当前 boot/fence，重复关闭安全；正常退出在排空后调用，旧运行权不能关闭新实例 |
 | `NodeControl/PrepareRequest` | Unary；按 `include` 和 `cached` 准备签名凭据、桶和策略，可同时查询桶信息、桶列表或对象列表；仅允许 data |
+| `NodeReads/RenewPending` | 按现有读取保护与窗口续签指定来源的范围授权 |
 | `NodeReads/OpenRead` | Unary；按路由、身份、条件、`include` 与 `cached` 返回对象结果及首个读取窗口，仅允许 data |
 | `NodeReads/RefreshReads` | Unary；data/node 批量确认最多 32 个匿名公共读取快照及已有完整正文证明，返回分项结果和去重材料，不申请读取保护 |
 | `NodeControl/ReportObservations` | Unary；批量上报 HTTP 压缩收益、已通过签名校验的凭据活动及区块/区块包访问统计，仅允许 data |

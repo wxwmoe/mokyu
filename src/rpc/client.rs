@@ -668,6 +668,25 @@ impl Client {
             .await
     }
 
+    pub(crate) async fn renew_pending(
+        &self,
+        run: wire::Run,
+        g: &crate::cluster::pending::Grant,
+    ) -> anyhow::Result<crate::cluster::pending::Permit> {
+        let input = wire::PendingRenewal {
+            run: Some(run),
+            lease: g.lease.to_string(),
+            window: g.window.to_string(),
+            window_start: g.window_start,
+            source: g.file.id().to_string(),
+            offset: g.range.start,
+            length: g.range.end - g.range.start,
+        };
+        let reply: wire::PendingPermit = self
+            .unary(input, wire::NodeMethod::NodeReadsRenewPending)
+            .await?;
+        Ok(serde_json::from_slice(&reply.permit)?)
+    }
     pub(crate) async fn read_window(
         &self,
         input: wire::ReadWindowRequest,
