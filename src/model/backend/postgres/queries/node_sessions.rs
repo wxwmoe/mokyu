@@ -130,12 +130,21 @@ pub(in super::super) fn node_read_credential(access: &str) -> Rows<'_, (i64, Vec
     sqlx::query_as("SELECT authorization_revision,secret_encrypted FROM s3_credentials WHERE access_key_id=$1 AND enabled AND (expires_at IS NULL OR expires_at>clock_timestamp()) FOR SHARE").bind(access)
 }
 
-pub(in super::super) fn node_read_bucket(route: &crate::model::ReadRoute) -> Rows<'_, Bucket> {
+pub(in super::super) fn node_read_bucket(
+    route: &crate::model::ReadRoute,
+) -> Rows<'_, crate::model::ReadBucket> {
+    use crate::model::ReadRoute;
     match route.base() {
-        crate::model::ReadRoute::Image { .. } => unreachable!(),
-        crate::model::ReadRoute::Bucket { name, alias, .. } => sqlx::query_as("SELECT * FROM buckets WHERE id=(SELECT id FROM buckets WHERE name IN ($1,$2) ORDER BY CASE WHEN name=$2 THEN 0 ELSE 1 END LIMIT 1) FOR SHARE")
-            .bind(name).bind(alias.as_ref().map(|(name, _)| name)),
-        crate::model::ReadRoute::Host { host, .. } => sqlx::query_as("SELECT b.* FROM buckets b JOIN bucket_domains d ON d.bucket_id=b.id WHERE d.host=$1 FOR SHARE OF b,d").bind(host),
+        ReadRoute::Image { .. } => unreachable!(),
+        ReadRoute::Host { host, .. } => sqlx::query_as(
+            "SELECT b.*, FALSE AS alias_matched FROM buckets b JOIN bucket_domains d ON d.bucket_id=b.id WHERE d.host=$1 FOR SHARE OF b,d"
+        ).bind(host),
+        ReadRoute::Bucket { name, alias: None, .. } => sqlx::query_as(
+            "SELECT b.*, FALSE AS alias_matched FROM buckets b WHERE b.name=$1 FOR SHARE OF b"
+        ).bind(name),
+        ReadRoute::Bucket { name, alias: Some((host, _)), .. } => sqlx::query_as(
+            "WITH binding AS (SELECT bucket_id FROM bucket_domains WHERE host=$1 FOR SHARE) SELECT b.*, EXISTS(SELECT 1 FROM binding) AS alias_matched FROM buckets b WHERE b.id=COALESCE((SELECT bucket_id FROM binding),(SELECT id FROM buckets WHERE name=$2)) FOR SHARE OF b"
+        ).bind(host).bind(name),
     }
 }
 

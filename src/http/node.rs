@@ -225,7 +225,7 @@ impl Gateway {
                 wire::read_route::Route::Bucket(wire::BucketRoute {
                     name: name.clone(),
                     key: key.clone(),
-                    alias_name: alias
+                    alias_host: alias
                         .as_ref()
                         .map(|value| value.0.clone())
                         .unwrap_or_default(),
@@ -610,12 +610,8 @@ impl Gateway {
             {
                 return Err(super::unauthorized());
             }
-            let host = request
-                .headers()
-                .get("host")
-                .and_then(|value| value.to_str().ok())
-                .ok_or_else(super::unauthorized)?
-                .to_ascii_lowercase();
+            let host =
+                super::transport::hostname(request.headers()).ok_or_else(super::unauthorized)?;
             let key = if request.method() == Method::OPTIONS {
                 String::new()
             } else {
@@ -854,26 +850,15 @@ impl Gateway {
                     }
                 }
             };
-            if let Some(bucket) = prepared.bucket()?
-                && target.alias.as_deref() == Some(&bucket.name)
+            if let PreparedRequest::Read(read) = &prepared
+                && read.prepared.reply.alias_matched
+                && let Some(bucket) = prepared.bucket()?
             {
                 alias = true;
                 if bucket.state != "active" {
                     return Err(s3s::s3_error!(AccessDenied).into());
                 }
-                let mut uri = request.uri().clone().into_parts();
-                uri.path_and_query = Some(
-                    format!(
-                        "/{}{}",
-                        bucket.name,
-                        request
-                            .uri()
-                            .path_and_query()
-                            .map_or("/", |path| path.as_str())
-                    )
-                    .parse()?,
-                );
-                *request.uri_mut() = hyper::Uri::from_parts(uri)?;
+                s3::route_to_bucket(&mut request, &bucket.name)?;
             }
             if request.method() == Method::OPTIONS {
                 let allowed = cors.contains_key("access-control-allow-origin")
@@ -1008,17 +993,14 @@ fn take(bucket: &str, key: &str, access: Option<&str>) -> Result<RequestRead> {
         anyhow::bail!("S3 read route missing")
     };
     let resolved = delivery::bucket(&read.prepared)?;
-    let alias = resolved
-        .as_ref()
-        .is_some_and(|bucket| bucket.name == route.alias_name);
+    let (name, object_key) = if read.prepared.reply.alias_matched {
+        let bucket = resolved.as_ref().context("custom domain bucket missing")?;
+        (&bucket.name, &route.alias_key)
+    } else {
+        (&route.name, &route.key)
+    };
     ensure!(
-        bucket
-            == if alias {
-                &route.alias_name
-            } else {
-                &route.name
-            }
-            && key == if alias { &route.alias_key } else { &route.key },
+        bucket == name && key == object_key,
         s3s::s3_error!(AccessDenied)
     );
     read.prepared.check()?;

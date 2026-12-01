@@ -52,7 +52,7 @@ def main():
             assert saved['file_delivery'] == 'x_accel_redirect' and not saved['cdc_enabled'] and not saved['http_compression_enabled']
             cli('bucket', 'create', 'media')
             credentials = cli('cred', 'create', 'media')
-            cli('domain', 'set', 'media.example.com:8081', 'media')
+            cli('domain', 'set', 'media.example.com', 'media')
             client = boto3.client('s3', endpoint_url='http://127.0.0.1:9000', region_name='us-east-1',
                 aws_access_key_id=credentials['access_key'], aws_secret_access_key=credentials['secret_key'],
                 config=Config(s3={'addressing_style': 'path'}, request_checksum_calculation='when_required'))

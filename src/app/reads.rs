@@ -210,7 +210,7 @@ impl App {
             return Ok(Some(Arc::new(Prepared {
                 route: route.clone(),
                 key: entry.snapshot.image.as_ref().map_or_else(
-                    || route.key(&entry.snapshot.bucket).to_owned(),
+                    || route.key(entry.snapshot.alias_matched).to_owned(),
                     |image| image.key.clone(),
                 ),
                 snapshot: entry.snapshot.clone(),
@@ -247,7 +247,7 @@ impl App {
             })
             .flatten();
         let key = snapshot.image.as_ref().map_or_else(
-            || route.key(&snapshot.bucket).to_owned(),
+            || route.key(snapshot.alias_matched).to_owned(),
             |image| image.key.clone(),
         );
         Ok(Some(Arc::new(Prepared {

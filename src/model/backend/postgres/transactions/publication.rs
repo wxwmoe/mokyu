@@ -515,7 +515,8 @@ pub(in super::super) async fn change_node_objects(
     let bucket = queries::node_read_bucket(&route)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?
+        .bucket;
     let principal = Principal::Service {
         access_key: change.access.clone(),
         revision: change.credential_revision,

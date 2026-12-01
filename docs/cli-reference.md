@@ -44,9 +44,9 @@
 | `bucket tiering NAME state ACTION --revision N` | 以当前修订号执行 `pause`、`resume`、`drain` 或 `disable` |
 | `bucket tiering NAME units UNIT` / `usage UNIT` | 按 `chunk`、`pack` 或 `raw` 分页查看降冷依据或物理占用；支持 `--after UUID` 和 `--limit N` |
 | `bucket purge NAME [--execute]` | 默认预览对象、活跃上传和桶 UUID；确认执行后封桶并返回 task_id |
-| `domain list` | 列出公共 Host 与桶名映射 |
-| `domain set HOST BUCKET` | 绑定域名；Host 转小写，可含端口；拒绝占用其他桶的映射 |
-| `domain delete HOST` | 删除域名映射 |
+| `domain list` | 列出自定义域名及其绑定的桶 |
+| `domain set HOST BUCKET` | 为桶绑定自定义域名。只填主机名，每个域名可绑定一个桶 |
+| `domain delete HOST` | 解除自定义域名绑定 |
 
 CORS 文件示例，字段规则见[CORS 设置](control-api-reference.md#cors-设置)：
 

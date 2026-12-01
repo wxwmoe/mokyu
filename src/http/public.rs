@@ -93,12 +93,7 @@ async fn public(
     {
         return Err(unauthorized());
     }
-    let host = request
-        .headers()
-        .get("host")
-        .and_then(|s| s.to_str().ok())
-        .ok_or_else(unauthorized)?
-        .to_ascii_lowercase();
+    let host = super::transport::hostname(request.headers()).ok_or_else(unauthorized)?;
     let key = if request.method() == Method::OPTIONS {
         String::new()
     } else {
@@ -137,7 +132,7 @@ async fn public(
         Some(read.snapshot.bucket.clone())
     } else if request.method() == Method::OPTIONS
         && super::object::reuse_public(request.headers())
-        && let Some(bucket) = app.public_reads.bucket(
+        && let Some(snapshot) = app.public_reads.bucket(
             &crate::model::ReadRoute::Host {
                 host: host.clone(),
                 key: String::new(),
@@ -145,7 +140,7 @@ async fn public(
             &app.storage,
         )
     {
-        Some(bucket)
+        Some(snapshot.bucket.clone())
     } else {
         app.buckets.by_host(&host).await?
     };

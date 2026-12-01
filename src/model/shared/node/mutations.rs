@@ -73,7 +73,8 @@ pub(super) async fn change_objects(
     let bucket = requests::node_read_bucket(&route)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?
+        .bucket;
     let principal = Principal::Service {
         access_key: change.access,
         revision: change.credential_revision,
@@ -186,7 +187,8 @@ pub(super) async fn multipart_operation(
     let bucket = requests::node_read_bucket(&route)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?
+        .bucket;
     let authority = Permit::for_action(
         Principal::Service {
             access_key: intent.access.clone(),

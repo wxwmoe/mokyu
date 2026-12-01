@@ -115,6 +115,19 @@ impl<B: hyper::body::Body + Unpin> hyper::body::Body for ResponseBody<B> {
     }
 }
 
+pub(super) fn hostname(headers: &hyper::HeaderMap) -> Option<String> {
+    let mut hosts = headers.get_all(HOST).iter();
+    let value = hosts.next()?.to_str().ok()?;
+    let authority = value.parse::<hyper::http::uri::Authority>().ok()?;
+    if hosts.next().is_some()
+        || value.contains('@')
+        || (value.contains(':') && authority.port_u16().is_none())
+    {
+        return None;
+    }
+    crate::control::buckets::host(authority.host()).ok()
+}
+
 pub(crate) fn authority<B>(request: &mut Request<B>) -> Result<(), s3s::S3Error> {
     if request.version() != Version::HTTP_2 {
         return Ok(());
@@ -179,6 +192,27 @@ pub(super) fn finish_head(response: &mut axum::response::Response) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_domain_uses_only_the_request_hostname() {
+        let mut headers = hyper::HeaderMap::new();
+        for host in ["MeDIA.example", "media.example:8443", "MEDIA.EXAMPLE:80"] {
+            headers.insert(HOST, host.parse().unwrap());
+            assert_eq!(hostname(&headers).as_deref(), Some("media.example"));
+            assert_eq!(headers[HOST], host);
+        }
+        for host in [
+            "user@media.example",
+            "media.example:",
+            "media.example:65536",
+        ] {
+            headers.insert(HOST, host.parse().unwrap());
+            assert_eq!(hostname(&headers), None);
+        }
+        headers.insert(HOST, "media.example".parse().unwrap());
+        headers.append(HOST, "other.example".parse().unwrap());
+        assert_eq!(hostname(&headers), None);
+    }
 
     #[test]
     fn http2_authority_preserves_signed_paths_and_rejects_ambiguity() {

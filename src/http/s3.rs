@@ -17,12 +17,32 @@ use s3s::dto::{ETagCondition, Range, Timestamp, TimestampFormat};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
+struct S3Domain(s3s::host::SingleDomain);
+
+impl s3s::host::S3Host for S3Domain {
+    fn parse_host_header<'a>(&'a self, host: &'a str) -> s3s::S3Result<s3s::host::VirtualHost<'a>> {
+        if !host.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.0.parse_host_header(host);
+        }
+        // s3s compares the base domain case-sensitively. Keep the original Host for SigV4.
+        let normalized = host.to_ascii_lowercase();
+        let parsed = self.0.parse_host_header(&normalized)?;
+        let result = s3s::host::VirtualHost::new(parsed.domain().to_owned());
+        Ok(match parsed.bucket() {
+            Some(bucket) => result.with_bucket(bucket.to_owned()),
+            None => result,
+        })
+    }
+}
+
 pub(crate) fn configure(
     builder: &mut s3s::service::S3ServiceBuilder,
     requests: &config::RequestSettings,
 ) -> Result<()> {
     if let Some(domain) = &requests.s3_domain {
-        builder.set_host(s3s::host::SingleDomain::new(domain)?.with_cname_fallback(false));
+        builder.set_host(S3Domain(
+            s3s::host::SingleDomain::new(&domain.to_ascii_lowercase())?.with_cname_fallback(false),
+        ));
     }
     let mut cfg = s3s::config::S3Config::default();
     cfg.xml_max_body_size = 2 * 1024 * 1024;
@@ -55,13 +75,7 @@ impl Target {
             .split('&')
             .map(|part| decode_path(part.split('=').next().unwrap_or("")))
             .collect::<Result<Vec<_>>>()?;
-        let host = request
-            .headers()
-            .get("host")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
-            .map(|value| value.host().to_ascii_lowercase())
-            .unwrap_or_default();
+        let host = super::transport::hostname(request.headers()).unwrap_or_default();
         let domain = requests
             .s3_domain
             .as_deref()
@@ -84,7 +98,7 @@ impl Target {
             )
             && virtual_bucket.is_none()
             && domain.as_ref() != Some(&host)
-            && s3s::path::check_bucket_name(&host))
+            && !host.is_empty())
         .then_some(host);
         Ok(Self {
             query,
@@ -166,37 +180,29 @@ pub async fn s3_http(
         } else {
             None
         };
-        let mut bucket: Option<Bucket> = prepared.as_ref().map(|read| read.snapshot.bucket.clone());
+        let mut snapshot = prepared.as_ref().map(|read| read.snapshot.clone());
         if request.method() == Method::OPTIONS
             && !signed
             && super::object::reuse_public(request.headers())
             && let Some(route) = read_route(request.uri().path(), virtual_bucket, alias)
         {
-            bucket = app.public_reads.bucket(&route, &app.storage);
+            snapshot = app.public_reads.bucket(&route, &app.storage);
         }
-        if let Some(alias) = alias {
-            if bucket.is_none() {
-                bucket = app.buckets.by_name(alias, false).await?;
+        let mut bucket = if let Some(snapshot) = snapshot {
+            public_alias = snapshot.alias_matched;
+            Some(snapshot.bucket.clone())
+        } else if let Some(host) = alias {
+            let bucket = app.buckets.by_host(host).await?;
+            public_alias = bucket.is_some();
+            bucket
+        } else {
+            None
+        };
+        if public_alias && let Some(b) = &bucket {
+            if b.state != "active" {
+                return Err(s3s::s3_error!(AccessDenied).into());
             }
-            if let Some(b) = &bucket
-                && b.name == alias
-            {
-                public_alias = true;
-                if b.state != "active" {
-                    return Err(s3s::s3_error!(AccessDenied).into());
-                }
-                // Only unsigned public reads are rewritten; signed URIs remain byte-for-byte intact.
-                let mut uri = request.uri().clone().into_parts();
-                uri.path_and_query = Some(
-                    format!(
-                        "/{}{}",
-                        b.name,
-                        request.uri().path_and_query().map_or("/", |p| p.as_str())
-                    )
-                    .parse()?,
-                );
-                *request.uri_mut() = axum::http::Uri::from_parts(uri)?;
-            }
+            route_to_bucket(&mut request, &b.name)?;
         }
         if bucket.is_none() {
             let name = if let Some(name) = virtual_bucket {
@@ -328,6 +334,22 @@ pub async fn s3_http(
             s3s::Body::from(super::object::blob(Box::pin(futures_util::stream::empty())));
     }
     response
+}
+
+pub(super) fn route_to_bucket<B>(request: &mut hyper::Request<B>, name: &str) -> Result<()> {
+    let mut uri = request.uri().clone().into_parts();
+    uri.path_and_query = Some(
+        format!(
+            "/{name}{}",
+            request
+                .uri()
+                .path_and_query()
+                .map_or("/", |path| path.as_str())
+        )
+        .parse()?,
+    );
+    *request.uri_mut() = hyper::Uri::from_parts(uri)?;
+    Ok(())
 }
 
 pub(super) fn read_route(

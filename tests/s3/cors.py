@@ -1,4 +1,4 @@
-"""Bucket CORS and anonymous Host=Bucket checks using integration.py's isolated environment."""
+"""Bucket CORS and custom domain checks using integration.py's isolated environment."""
 import json
 import os
 from pathlib import Path
@@ -33,7 +33,7 @@ rules = [{'origins': [origin], 'methods': ['GET', 'HEAD', 'PUT'],
           'headers': ['range', 'x-special'], 'expose': ['ETag', 'Content-Range'], 'max_age': 600}]
 routes = [
     (endpoint + '/' + bucket, {}),
-    (endpoint, {'Host': bucket.upper() + ':9000'}),
+    (endpoint, {'Host': os.environ['MOKYU_TEST_PUBLIC_HOST'].split(':', 1)[0].upper() + ':8443'}),
     (os.environ['MOKYU_TEST_PUBLIC'], {'Host': os.environ['MOKYU_TEST_PUBLIC_HOST']}),
 ]
 if domain := os.environ.get('MOKYU_TEST_S3_DOMAIN'):
@@ -71,6 +71,14 @@ try:
         assert get(route, method='OPTIONS', Origin=origin,
                    **{'Access-Control-Request-Method': 'GET'}).status_code == 403
     alias = routes[1]
+    # A path starting with the bucket name still belongs to the bound domain.
+    nested = bucket + '/' + key
+    s3.put_object(Bucket=bucket, Key=nested, Body=b'nested', ACL='public-read')
+    try:
+        assert get(alias, nested).content == b'nested'
+        assert get(routes[2], nested).content == b'nested'
+    finally:
+        s3.delete_object(Bucket=bucket, Key=nested)
     for name in ['cors-check/private', 'cors-check/missing', '']:
         response = get(alias, name)
         assert response.status_code == 403 and '<Code>AccessDenied</Code>' in response.text
@@ -127,7 +135,7 @@ try:
         assert response.status_code == 204 and response.headers['Access-Control-Allow-Headers'] == 'authorization'
     assert get(routes[0], 'cors-check/private', Origin=origin).status_code == 403
     assert get(routes[0], method='PUT', Origin=origin).status_code == 403
-    print('PASS CORS management, preflights, error/conditional responses, Host=Bucket ACL and signature isolation')
+    print('PASS CORS management, preflights, error/conditional responses, custom domain ACL and signature isolation')
 finally:
     save(original)
     for name in [key, 'cors-check/private']:

@@ -442,8 +442,12 @@ pub(crate) async fn read(
         };
         let not_modified = conditions(&stream, request, &encoding.etag(&original_tag))?;
         if !head && !not_modified && pin.is_none() && cached_mapping.is_none() {
-            // Permissions and representation selection must refer to the protected current version.
-            let current = app.current(bucket, key).await?;
+            // Conditional GET must recheck the live object before sending the selected body.
+            let current = if light {
+                crate::app::reads::scope(None, app.current(bucket, key)).await?
+            } else {
+                app.current(bucket, key).await?
+            };
             stream = current.0;
             pin = Some(current.1);
             continue;

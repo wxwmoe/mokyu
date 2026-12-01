@@ -120,9 +120,13 @@ try:
     duplicate = settings(get(second)); duplicate['domains'] = config['domains']
     save(second, duplicate, status=409)
     assert not get(second)['domains']
-    for invalid in ['https://host/path', 'evil@host', 'bad host', '-bad.test', 'bad..test', 'host:999999']:
+    for invalid in ['https://host/path', 'evil@host', 'bad host', '-bad.test', 'bad..test', 'host:999999', 'host:8443', 'host:443', 'host/path']:
         invalid_settings = settings(get(second)); invalid_settings['domains'] = [invalid]
         save(second, invalid_settings, status=400)
+    legacy_host = name + '.example.test:8443'
+    db.execute('INSERT INTO bucket_domains(host,bucket_id) VALUES (%s,%s)', (legacy_host, bucket['id']))
+    cli('domain', 'delete', legacy_host)
+    assert get(bucket)['domains'] == config['domains']
     limited = settings(get(bucket, maintainer)); limited.pop('domains')
     limited['index_document'] = 'home.html'
     save(bucket, limited, maintainer)

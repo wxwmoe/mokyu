@@ -1644,8 +1644,8 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
         }
         Command::Domain(Domains::Set { host, bucket }) => {
             let row = app.bucket(&bucket, true).await?;
-            super::buckets::domain_change(app, principal, &host, Some(row.id)).await?;
-            Ok(json!({"host":host.to_ascii_lowercase(),"bucket":bucket}))
+            let host = super::buckets::domain_change(app, principal, &host, Some(row.id)).await?;
+            Ok(json!({"host":host,"bucket":bucket}))
         }
         Command::Domain(Domains::Delete { host }) => {
             super::buckets::domain_change(app, principal, &host, None).await?;

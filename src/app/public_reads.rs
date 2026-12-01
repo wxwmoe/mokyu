@@ -666,7 +666,7 @@ impl Cache {
         &self,
         route: &ReadRoute,
         storage: &crate::storage::Storage,
-    ) -> Option<super::Bucket> {
+    ) -> Option<Arc<ReadSnapshot>> {
         self.bucket_with(route, |profiles| {
             profiles.iter().all(|(id, revision)| {
                 storage.profile(*id).is_ok_and(|profile| {
@@ -674,7 +674,7 @@ impl Cache {
                 })
             })
         })
-        .map(|entry| entry.snapshot.bucket.clone())
+        .map(|entry| entry.snapshot.clone())
     }
 
     pub(crate) fn bucket_with(
@@ -1493,6 +1493,7 @@ mod tests {
                 key: "object".into(),
             },
             Arc::new(ReadSnapshot {
+                alias_matched: false,
                 image: None,
                 bucket: Bucket {
                     id,

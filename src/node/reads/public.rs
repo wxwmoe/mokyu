@@ -65,7 +65,9 @@ impl Reads {
             bucket.id.to_string(),
             serde_json::to_vec(bucket)?,
         );
-        if reply.bucket.as_ref() != Some(&bucket_version) {
+        if reply.bucket.as_ref() != Some(&bucket_version)
+            || reply.alias_matched != entry.snapshot.alias_matched
+        {
             drop(self.public.changing());
         } else if let Some(stream) = &entry.snapshot.stream {
             let object = read::Object::from_stream(stream)?;
@@ -241,6 +243,7 @@ impl Reads {
         Ok(Some((
             Arc::new(ReadSnapshot {
                 image: prepared.image(route)?,
+                alias_matched: prepared.reply.alias_matched,
                 bucket,
                 stream: Some(object.stream()),
                 raw: None,
@@ -489,6 +492,7 @@ impl Reads {
         let mut query = crate::rpc::read::query(input.clone())?;
         let deployment = self.node.client.identity.deployment_id;
         let mut reply = read::Reply::new(read::Outcome::Ready);
+        reply.alias_matched = entry.snapshot.alias_matched;
         let bucket = &entry.snapshot.bucket;
         reply.bucket = Some(reply.material(
             deployment,
@@ -627,7 +631,7 @@ fn request(route: &ReadRoute, head: bool) -> wire::ReadRequest {
             wire::read_route::Route::Bucket(wire::BucketRoute {
                 name: name.clone(),
                 key: key.clone(),
-                alias_name: alias
+                alias_host: alias
                     .as_ref()
                     .map_or_else(String::new, |(name, _)| name.clone()),
                 alias_key: alias

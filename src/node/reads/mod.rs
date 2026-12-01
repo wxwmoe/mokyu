@@ -381,7 +381,7 @@ impl Prepared {
             );
             styles.insert(style.name.clone(), style);
         }
-        let selected = request.select(route.key(&bucket), settings, &styles)?;
+        let selected = request.select(route.key(self.reply.alias_matched), settings, &styles)?;
         ensure!(
             selected.key == self.reply.source_key,
             "image source mismatch"

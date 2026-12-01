@@ -42,10 +42,11 @@ def main():
         lines = re.sub(r'\x1b\[[0-9;]*m', '', log_path.read_text()).splitlines()
         return [line for line in lines if request_id in line]
 
-    def one_query(request_id):
+    def check_queries(request_id, body=False):
         wait(lambda: any('request finished' in line for line in trace(request_id)), 'request did not finish in SQL trace')
         statements = [line for line in trace(request_id) if 'rows_returned=' in line]
-        assert len(statements) == 1, (request_id, statements)
+        proofs = [line for line in statements if 'SELECT r.page_count,r.page_size,g.group_no,g.hashes' in line]
+        assert len(statements) - len(proofs) == 1 and len(proofs) <= int(body), (request_id, statements)
 
     def denied(call):
         try:
@@ -79,7 +80,7 @@ def main():
         endpoint = os.environ['MOKYU_TEST_ENDPOINT']
         public = os.environ['MOKYU_TEST_PUBLIC_WEB']
         paths = [(endpoint + '/' + fixture.name + '/' + quote(key, safe='/'), {}),
-                 (endpoint + '/' + quote(key, safe='/'), {'Host': fixture.name}),
+                 (endpoint + '/' + quote(key, safe='/'), {'Host': 'PUBLIC.example.test:8443'}),
                  (endpoint + '/' + quote(key, safe='/'), {'Host': fixture.name + '.s3.example.test'}),
                  (public + '/' + quote(key, safe='/'), {'Host': 'public.example.test'})]
         for url, extra in paths:
@@ -89,10 +90,10 @@ def main():
                 assert response.status_code == 200, (method, url, response.status_code, response.text)
                 assert response.content == (body if method == 'GET' else b'')
                 assert response.headers['Access-Control-Allow-Origin'] == 'https://client.example.test'
-                one_query(response.headers['x-request-id'])
+                check_queries(response.headers['x-request-id'], body=method == 'GET')
             response = requests.get(url, headers={**extra, 'Range': 'bytes=17-89'}, timeout=10)
             assert response.status_code == 206 and response.content == body[17:90]
-            one_query(response.headers['x-request-id'])
+            check_queries(response.headers['x-request-id'], body=True)
             response = requests.options(url, headers={**extra, 'Origin': 'https://client.example.test',
                 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'range'}, timeout=10)
             assert response.status_code == 204 and not response.content
@@ -100,14 +101,14 @@ def main():
             response = fixture.client.get_object(Bucket=fixture.name, Key=item)
             with response['Body'] as stream:
                 assert stream.read() == (body if item == key else b'')
-            one_query(response['ResponseMetadata']['HTTPHeaders']['x-request-id'])
+            check_queries(response['ResponseMetadata']['HTTPHeaders']['x-request-id'], body=True)
             response = fixture.client.head_object(Bucket=fixture.name, Key=item)
-            one_query(response['ResponseMetadata']['HTTPHeaders']['x-request-id'])
+            check_queries(response['ResponseMetadata']['HTTPHeaders']['x-request-id'])
         signed_url = fixture.client.generate_presigned_url('get_object', Params={'Bucket': fixture.name, 'Key': key})
         response = requests.get(signed_url, timeout=10)
         assert response.status_code == 200 and response.content == body
-        one_query(response.headers['x-request-id'])
-        print('PASS one foreground SQL per ordinary signed/anonymous raw GET, HEAD and Range across all routes', flush=True)
+        check_queries(response.headers['x-request-id'], body=True)
+        print('PASS one metadata query per ordinary signed/anonymous raw GET, HEAD and Range across all routes', flush=True)
 
         invalid = boto3.client('s3', endpoint_url=endpoint, region_name='us-east-1',
             aws_access_key_id=fixture.credentials['access_key'], aws_secret_access_key='incorrect-secret',
@@ -138,7 +139,7 @@ def main():
         fixture.client.put_object_acl(Bucket=fixture.name, Key=key, ACL='public-read')
         print('PASS malformed signatures never fall back to public reads; ACL, disabled credentials and grants remain authoritative', flush=True)
 
-        for url, extra in (paths[0], paths[-1]):
+        for url, extra in (paths[0], paths[1], paths[-1]):
             for change in ('acl', 'overwrite'):
                 fixture.client.put_object(Bucket=fixture.name, Key=key, Body=body, ACL='public-read')
                 etag = fixture.client.head_object(Bucket=fixture.name, Key=key)['ETag']

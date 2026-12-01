@@ -331,22 +331,28 @@ pub(crate) fn query(input: wire::ReadRequest) -> Result<read::Query, Status> {
         .ok_or_else(invalid)?
     {
         wire::read_route::Route::Bucket(route) => {
-            if (route.name.is_empty() && route.alias_name.is_empty())
+            if (route.name.is_empty() && route.alias_host.is_empty())
                 || !text(&route.name, 255)
                 || !text(&route.key, 1024)
-                || !text(&route.alias_name, 255)
+                || !text(&route.alias_host, 255)
                 // The alternate host route can include the path-style bucket prefix.
                 || !text(&route.alias_key, 255 + 1 + 1024)
-                || (!input.access_key.is_empty() && !route.alias_name.is_empty())
-                || (route.alias_name.is_empty() && !route.alias_key.is_empty())
+                || (!input.access_key.is_empty() && !route.alias_host.is_empty())
+                || (route.alias_host.is_empty() && !route.alias_key.is_empty())
             {
                 return Err(invalid());
             }
             ReadRoute::Bucket {
                 name: route.name,
                 key: route.key,
-                alias: (!route.alias_name.is_empty())
-                    .then_some((route.alias_name, route.alias_key)),
+                alias: if route.alias_host.is_empty() {
+                    None
+                } else {
+                    Some((
+                        crate::control::buckets::host(&route.alias_host).map_err(|_| invalid())?,
+                        route.alias_key,
+                    ))
+                },
             }
         }
         wire::read_route::Route::Host(route) => {
@@ -556,6 +562,7 @@ pub(crate) fn reply(input: read::Reply) -> wire::ReadReply {
         image_policy: input.image_policy.map(version),
         image_style: input.image_style.map(version),
         source_key: input.source_key,
+        alias_matched: input.alias_matched,
         version_id: input.version_id,
         delete_marker_us: input.delete_marker_us,
         grants: input.grants.into_iter().map(grant).collect(),
@@ -769,11 +776,12 @@ mod tests {
     }
 
     #[test]
-    fn public_routes_use_the_configured_domain_rules_including_ports() {
+    fn public_routes_require_hostnames() {
         let mut input = request();
         input.surface = wire::ReadSurface::Web as i32;
         for (host, valid) in [
-            ("WEB.example:8443", true),
+            ("WEB.example:8443", false),
+            ("WEB.example", true),
             ("web.example", true),
             ("web.example:", false),
             ("user@web.example", false),
@@ -820,7 +828,7 @@ mod tests {
             let route = wire::BucketRoute {
                 name: "objects".into(),
                 key: key.clone(),
-                alias_name: "public.example".into(),
+                alias_host: "public.example".into(),
                 alias_key: format!("objects/{key}"),
             };
             input.route = Some(wire::ReadRoute {
@@ -850,7 +858,7 @@ mod tests {
             route: Some(wire::read_route::Route::Bucket(wire::BucketRoute {
                 name: String::new(),
                 key: String::new(),
-                alias_name: "public-bucket".into(),
+                alias_host: "public-bucket".into(),
                 alias_key: "object".into(),
             })),
         });
@@ -863,7 +871,7 @@ mod tests {
         else {
             unreachable!()
         };
-        route.alias_name.clear();
+        route.alias_host.clear();
         assert!(query(input).is_err());
     }
 

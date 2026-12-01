@@ -127,20 +127,28 @@ impl ReadRoute {
             }
         }
     }
-    pub fn key<'a>(&'a self, bucket: &Bucket) -> &'a str {
+    pub fn key(&self, alias_matched: bool) -> &str {
         match self.base() {
             Self::Image { .. } => unreachable!(),
             Self::Bucket { key, alias, .. } => alias
                 .as_ref()
-                .filter(|(name, _)| name == &bucket.name)
+                .filter(|_| alias_matched)
                 .map_or(key.as_str(), |(_, key)| key),
             Self::Host { key, .. } => key,
         }
     }
 }
 
+#[derive(sqlx::FromRow)]
+pub(crate) struct ReadBucket {
+    #[sqlx(flatten)]
+    pub bucket: Bucket,
+    pub alias_matched: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ReadSnapshot {
+    pub alias_matched: bool,
     pub image: Option<crate::processing::image::request::Selection>,
     pub bucket: Bucket,
     pub stream: Option<StoredStream>,

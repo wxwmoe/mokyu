@@ -48,10 +48,12 @@ pub(super) async fn materials(
     }) else {
         return Ok((reply, None, None));
     };
-    let Some(bucket) = q::node_read_bucket(route).fetch_optional(&mut *db).await? else {
+    let Some(resolved) = q::node_read_bucket(route).fetch_optional(&mut *db).await? else {
         reply.outcome = read::Outcome::NoSuchBucket;
         return Ok((reply, None, None));
     };
+    reply.alias_matched = resolved.alias_matched;
+    let bucket = resolved.bucket;
     if include.contains(&read::MaterialType::Bucket) {
         reply.bucket = Some(reply.material(
             node.deployment_id,

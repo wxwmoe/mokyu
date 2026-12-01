@@ -86,8 +86,8 @@ def main():
             return fixture.client.put_object(Bucket=fixture.name, Key=key, Body=value, ACL='public-read', **metadata)
 
         endpoint, public = os.environ['MOKYU_TEST_ENDPOINT'], os.environ['MOKYU_TEST_PUBLIC_WEB']
-        routes = [(endpoint + '/' + fixture.name + '/' + key, {}),
-                  (endpoint + '/' + key, {'Host': fixture.name}),
+        routes = [(endpoint + '/' + fixture.name + '/' + key, {'Host': 's3.example.test:8443'}),
+                  (endpoint + '/' + key, {'Host': 'PUBLIC-CACHE.test:8443'}),
                   (endpoint + '/' + key, {'Host': fixture.name + '.s3.example.test'}),
                   (public + '/' + key, {'Host': 'public-cache.test'})]
 

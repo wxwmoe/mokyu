@@ -99,28 +99,19 @@ fn revision(value: &str) -> Result<i64> {
 }
 pub(crate) fn host(value: &str) -> Result<String> {
     let value = value.to_ascii_lowercase();
-    let authority = value
-        .parse::<axum::http::uri::Authority>()
-        .map_err(|_| s3s::s3_error!(InvalidArgument))?;
-    let name = authority.host();
-    if value.len() > 253
-        || name.is_empty()
-        || name.ends_with('.')
-        || name.split('.').any(|s| {
-            s.is_empty()
-                || s.len() > 63
-                || s.starts_with('-')
-                || s.ends_with('-')
-                || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    if value.is_empty()
+        || value.len() > 253
+        || value.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
-        || value.contains(':') && authority.port_u16().is_none()
-        || value.contains('@')
     {
-        return Err(s3s::s3_error!(
-            InvalidArgument,
-            "use an ASCII hostname with an optional port"
-        )
-        .into());
+        return Err(s3s::s3_error!(InvalidArgument, "use an ASCII hostname without a port").into());
     }
     Ok(value)
 }
@@ -171,12 +162,22 @@ pub(crate) async fn domain_change(
     principal: &Principal,
     value: &str,
     bucket: Option<Uuid>,
-) -> Result<()> {
+) -> Result<String> {
     app.writable()?;
+    let name = match (bucket, value.rsplit_once(':')) {
+        // A port-qualified binding from an older configuration can still be removed by its exact key.
+        (None, Some((name, port)))
+            if value.len() <= 253
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok() =>
+        {
+            format!("{}:{port}", host(name)?)
+        }
+        _ => host(value)?,
+    };
     let _cache = app.public_reads.changing();
-    app.buckets
-        .change_domain(principal, &host(value)?, bucket)
-        .await
+    app.buckets.change_domain(principal, &name, bucket).await?;
+    Ok(name)
 }
 
 #[utoipa::path(
@@ -212,11 +213,11 @@ pub(super) async fn add_domain(
     Json(input): Json<DomainInput>,
 ) -> Result<(StatusCode, Json<Domain>), HttpError> {
     actor.recent(&app).await?;
-    domain_change(&app, &actor.principal, &input.host, Some(input.bucket_id)).await?;
+    let host = domain_change(&app, &actor.principal, &input.host, Some(input.bucket_id)).await?;
     Ok((
         StatusCode::CREATED,
         Json(Domain {
-            host: input.host,
+            host,
             bucket_id: input.bucket_id,
         }),
     ))

@@ -84,7 +84,7 @@ UUID、JSON 和整数分别使用各数据库的原生表示，SQLite 为受约�
 | `storage_profiles` | `storage_id`、`revision`、`cdc_enabled`、`deduplication_enabled`、`write_processing`、`write_durability`（非空，默认 durable，可选 buffered/volatile）、`write_flush_interval`（bigint/SQLite integer，秒，默认 0）、`write_backlog_max_age`（相同类型，秒，默认 300）、`background_scheduling`（非空文本，默认 balanced，可选 foreground）、`public_cache_validation`（非空文本，默认 strict，可选 background）、`cors_cache_enabled`（非空布尔，SQLite integer 0/1，默认 false）、`public_cache_refresh_interval` / `public_cache_max_age`（非空时长文本，默认 1s / 5s）、`read_source_validation`（strict/background，默认 strict）、`source_validation_max_age`（时长文本，默认 5s）、`read_integrity`（inline/background/off，默认 inline）、`http_compression_enabled`（布尔，默认 true）、`file_delivery`（非空文本，默认 application，或 x_accel_redirect/x_sendfile）、`file_delivery_prefix`（可空文本，代理模式必填，application 为 null）、`upload_cache_overflow`（fallback/reject）、`relay_region`（可空的 Mokyu 中转地区）、连接/重试、cache、compression、pack、integrity、migration、并发和字节预算字段 | 每个 storage 一行类型化策略；storage 级读写/control/维护及完整性预算在群集内共享 |
 | `storage_permits` | `token`、`storage_id`、`direction`、`holder_id`、`acquired_at`、`expires_at` | 短租约，按 storage 和方向限制群集总并发 |
 | `buckets` | `id`、`name`、`project_id`、`storage_id`、设置和状态字段 | `storage_id` 创建时绑定且不可修改；同一 storage 内去重，跨 storage 不去重 |
-| `bucket_domains` | `host`、`bucket_id` | 公共 Host 到桶的唯一映射 |
+| `bucket_domains` | `host`、`bucket_id` | 自定义域名到桶的唯一映射，按小写主机名保存 |
 | `objects`、`streams`、`extents`、`fragments` | `object_key`、`stream_type`、`payload_type`、`payload_revision`、`write_token`、`catalog_category`、范围映射、片段状态 | 对象目录和版本发布；完整 ready stream 才能发布；catalog_category 是文件分类，catalog_type 是 MIME type |
 
 storage 连接和 profile 修改只改变后续写入及新请求的策略；已登记的后台去重继续按接收时的义务完成。存量载荷的加密、压缩或区块包转换必须显式启动 `storage rewrite` 或 `storage unpack` 任务。

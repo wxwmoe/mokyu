@@ -133,13 +133,13 @@ S3 的 `mode` 可选 `put` 或 `multipart`。大小以字节表示，等待以�
 | `POST /api/v1/buckets/{bucket}/purge` | 清空并删除，返回 task_id |
 | `POST /api/v1/buckets/{bucket}/transfer/preview`、`POST /api/v1/buckets/{bucket}/transfer` | 预览 / 执行项目转移 |
 
-域名绑定由管理员统一维护：`GET/POST /api/v1/domains` 列举或创建 `{host,bucket_id}` 绑定，`DELETE /api/v1/domains/{host}` 删除绑定。一个 host 只能指向一个桶；删除桶或转移项目不会静默抢占域名。
+管理员通过 `GET/POST /api/v1/domains` 列举或创建自定义域名的 `{host,bucket_id}` 绑定，`DELETE /api/v1/domains/{host}` 删除绑定。`host` 只接受主机名，按小写保存。一个域名只能指向一个桶，S3 匿名读取和 Web 公共读共用这份绑定。
 
 `GET /api/v1/buckets/{bucket}/settings` 同时返回 `metadata_journal_enabled`，托管 S3 和本地后端均返回 boolean。保存时可携带该字段，省略则沿用原值。`metadata_journal` 返回捕获代次、业务序、已发布序、待同步条数和初始扫描状态，序号与计数使用十进制字符串。日志默认关闭，首次开启会分页捕获已有对象，随后在对象发布事务内捕获变更。停用保留已有恢复点，停用期间有对象变化时重新开启会补建基线。
 
 桶信息含 id、name、project_id、actions、status、revision、uploads_paused、public_base_url、CORS 和网站设置。统一保存携带读取时的 revision；并发改变返回 412。成员需要 bucket.settings，可改 CORS、网站与元数据日志。域名、公共 URL 和暂停新上传限管理员。
 
-删除、清桶和转移限管理员，执行时提交预览返回的 confirmation 与精确 confirm_name。空桶删除要求桶内没有对象版本、残留流或上传历史。确认清桶后，任务会分批永久删除历史版本和删除标记。转移先暂停新上传并排空写入、multipart、额度预留，再检查目标额度、转移用量、清除旧桶授权，按目标项目范围重新计算权限；公共域名和桶限额保留，成功后恢复新上传。已开始的 multipart 在暂停期间仍可完成。
+删除、清桶和转移限管理员，执行时提交预览返回的 confirmation 与精确 confirm_name。空桶删除要求桶内没有对象版本、残留流或上传历史。确认清桶后，任务会分批永久删除历史版本和删除标记。转移先暂停新上传并排空写入、multipart、额度预留，再检查目标额度、转移用量、清除旧桶授权，按目标项目范围重新计算权限；自定义域名和桶限额保留，成功后恢复新上传。已开始的 multipart 在暂停期间仍可完成。
 
 ### 图片处理
 

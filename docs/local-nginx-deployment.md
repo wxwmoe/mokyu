@@ -83,7 +83,7 @@ docker compose exec mokyu mokyu cli storage profile set primary /config/raw-prof
 docker compose exec mokyu mkdir -p /data/storage/objects
 docker compose exec mokyu mokyu cli bucket create media
 docker compose exec mokyu mokyu cli cred create media
-docker compose exec mokyu mokyu cli domain set media.example.com:8081 media
+docker compose exec mokyu mokyu cli domain set media.example.com media
 ```
 
 保存凭据创建命令返回的 secret。客户端使用 S3 endpoint `http://HOST:8080`，region 与运行设置一致，上传时通过 `public-read` ACL 允许公开读取；Web 地址为 `http://media.example.com:8081/KEY`，域名需解析到宿主。生产公网入口应配置 TLS，通用结构见 [Nginx 示例](../nginx.example.conf)。管理界面通过宿主本机 `http://localhost:9002` 或 SSH 隧道访问。

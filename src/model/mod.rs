@@ -114,8 +114,8 @@ pub(crate) use settings::{
 };
 pub(crate) use storage::{StorageRecord, StorageRecordStore};
 pub(crate) use stream::{
-    CachedExtent, CachedStream, CompressionObservation, ReadRoute, ReadSnapshot, StreamCreate,
-    StreamPurpose, StreamStore, StreamTail,
+    CachedExtent, CachedStream, CompressionObservation, ReadBucket, ReadRoute, ReadSnapshot,
+    StreamCreate, StreamPurpose, StreamStore, StreamTail,
 };
 pub(crate) use task::{TaskClaim, TaskControlStore, TaskExecutionStore, TaskFinish, TaskRecord};
 

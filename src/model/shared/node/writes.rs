@@ -728,7 +728,8 @@ impl NodeWrites for Backend {
         let bucket = requests::node_read_bucket(&route)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+            .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?
+            .bucket;
         let permit = Permit::for_action(
             Principal::Service {
                 access_key: input.access.clone(),
@@ -1479,7 +1480,8 @@ impl NodeWrites for Backend {
         })
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?
+        .bucket;
         let storage = bucket
             .storage_id
             .ok_or_else(|| s3s::s3_error!(InvalidBucketState))?;

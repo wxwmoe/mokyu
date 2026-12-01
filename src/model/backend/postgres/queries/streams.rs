@@ -100,61 +100,37 @@ pub(in super::super) async fn read_snapshot<'e>(
 ) -> Result<Option<crate::model::ReadSnapshot>> {
     use crate::model::ReadRoute;
     use sqlx::{FromRow, Row};
-    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-        "SELECT b.*,s.id AS stream_id,s.bucket_id AS stream_bucket_id,s.object_key AS stream_object_key,s.stream_type AS stream_stream_type,s.payload_type AS stream_payload_type,s.payload_revision AS stream_payload_revision,s.state AS stream_state,s.size AS stream_size,s.etag AS stream_etag,s.metadata AS stream_metadata,s.public_read AS stream_public_read,s.checksums AS stream_checksums,s.http_compression AS stream_http_compression,s.created_at AS stream_created_at,s.touched_at AS stream_touched_at,(SELECT tl.material FROM tier_locations tl WHERE tl.unit=2 AND tl.physical_id=r.id) AS tier_material,r.id AS raw_id,r.id AS raw_location,r.storage_id AS raw_storage,r.size AS raw_size,r.page_size AS raw_page_size,r.digest AS raw_digest,r.state AS raw_state,r.medium AS raw_medium,r.pending_upload AS raw_pending,r.revision AS raw_revision,r.quarantine_code AS raw_quarantine,e.offset_bytes,e.length,e.source_offset,c.secret_encrypted AS read_secret,EXISTS(SELECT 1 FROM s3_credential_grants g WHERE g.access_key=c.access_key_id AND g.bucket_id=b.id AND c.project_id=b.project_id AND 'object.read'=ANY(g.actions)) AS read_allowed FROM buckets b LEFT JOIN objects o ON o.bucket_id=b.id AND o.object_key=",
-    );
+    let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new("WITH target AS (");
     match route.base() {
-        crate::model::ReadRoute::Image { .. } => unreachable!(),
-        ReadRoute::Bucket {
-            key,
-            alias: Some((alias, alias_key)),
-            ..
-        } => {
+        ReadRoute::Image { .. } => unreachable!(),
+        ReadRoute::Host { host, key } => {
             query
-                .push("CASE WHEN b.name=")
-                .push_bind(alias)
-                .push(" THEN ")
-                .push_bind(alias_key)
-                .push(" ELSE ")
+                .push("SELECT bucket_id, ")
                 .push_bind(key)
-                .push(" END");
-        }
-        ReadRoute::Bucket { key, .. } | ReadRoute::Host { key, .. } => {
-            query.push_bind(key);
-        }
-    }
-    query.push(" LEFT JOIN streams s ON s.id=o.stream_id AND s.state='ready' LEFT JOIN raw_ranges e ON e.stream_id=s.id AND e.offset_bytes=0 AND e.length=s.size AND NOT EXISTS(SELECT 1 FROM raw_ranges other WHERE other.stream_id=s.id AND other.offset_bytes<>0) LEFT JOIN raw_sources r ON r.id=e.source_id LEFT JOIN s3_credentials c ON c.access_key_id=")
-        .push_bind(access).push(" AND c.enabled AND (c.expires_at IS NULL OR c.expires_at>now()) WHERE b.id=(");
-    match route.base() {
-        crate::model::ReadRoute::Image { .. } => unreachable!(),
-        ReadRoute::Host { host, .. } => {
-            query
-                .push("SELECT bucket_id FROM bucket_domains WHERE host=")
+                .push(" AS object_key, FALSE AS alias_matched FROM bucket_domains WHERE host=")
                 .push_bind(host);
         }
-        ReadRoute::Bucket {
-            name, alias: None, ..
-        } => {
+        ReadRoute::Bucket { name, key, alias } => {
+            if let Some((host, domain_key)) = alias {
+                query
+                    .push("SELECT bucket_id, ")
+                    .push_bind(domain_key)
+                    .push(" AS object_key, TRUE AS alias_matched FROM bucket_domains WHERE host=")
+                    .push_bind(host)
+                    .push(" UNION ALL ");
+            }
             query
-                .push("SELECT id FROM buckets WHERE name=")
+                .push("SELECT id AS bucket_id, ")
+                .push_bind(key)
+                .push(" AS object_key, FALSE AS alias_matched FROM buckets WHERE name=")
                 .push_bind(name);
-        }
-        ReadRoute::Bucket {
-            name,
-            alias: Some((alias, _)),
-            ..
-        } => {
-            query
-                .push("SELECT id FROM buckets WHERE name IN (")
-                .push_bind(name)
-                .push(",")
-                .push_bind(alias)
-                .push(") ORDER BY CASE WHEN name=")
-                .push_bind(alias)
-                .push(" THEN 0 ELSE 1 END LIMIT 1");
+            if alias.is_some() {
+                query.push(" ORDER BY alias_matched DESC LIMIT 1");
+            }
         }
     }
-    query.push(")");
+    query.push(") SELECT t.alias_matched,b.*,s.id AS stream_id,s.bucket_id AS stream_bucket_id,s.object_key AS stream_object_key,s.stream_type AS stream_stream_type,s.payload_type AS stream_payload_type,s.payload_revision AS stream_payload_revision,s.state AS stream_state,s.size AS stream_size,s.etag AS stream_etag,s.metadata AS stream_metadata,s.public_read AS stream_public_read,s.checksums AS stream_checksums,s.http_compression AS stream_http_compression,s.created_at AS stream_created_at,s.touched_at AS stream_touched_at,(SELECT tl.material FROM tier_locations tl WHERE tl.unit=2 AND tl.physical_id=r.id) AS tier_material,r.id AS raw_id,r.id AS raw_location,r.storage_id AS raw_storage,r.size AS raw_size,r.page_size AS raw_page_size,r.digest AS raw_digest,r.state AS raw_state,r.medium AS raw_medium,r.pending_upload AS raw_pending,r.revision AS raw_revision,r.quarantine_code AS raw_quarantine,e.offset_bytes,e.length,e.source_offset,c.secret_encrypted AS read_secret,EXISTS(SELECT 1 FROM s3_credential_grants g WHERE g.access_key=c.access_key_id AND g.bucket_id=b.id AND c.project_id=b.project_id AND 'object.read'=ANY(g.actions)) AS read_allowed FROM target t JOIN buckets b ON b.id=t.bucket_id LEFT JOIN objects o ON o.bucket_id=b.id AND o.object_key=t.object_key LEFT JOIN streams s ON s.id=o.stream_id AND s.state='ready' LEFT JOIN raw_ranges e ON e.stream_id=s.id AND e.offset_bytes=0 AND e.length=s.size AND NOT EXISTS(SELECT 1 FROM raw_ranges other WHERE other.stream_id=s.id AND other.offset_bytes<>0) LEFT JOIN raw_sources r ON r.id=e.source_id LEFT JOIN s3_credentials c ON c.access_key_id=")
+        .push_bind(access).push(" AND c.enabled AND (c.expires_at IS NULL OR c.expires_at>now())");
     let Some(row) = query.build().fetch_optional(pool).await? else {
         return Ok(None);
     };
@@ -185,6 +161,7 @@ pub(in super::super) async fn read_snapshot<'e>(
         None
     };
     Ok(Some(crate::model::ReadSnapshot {
+        alias_matched: row.try_get("alias_matched")?,
         image: None,
         bucket: Bucket::from_row(&row)?,
         stream,

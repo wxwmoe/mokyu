@@ -99,7 +99,7 @@ docker exec mokyu mokyu cli cred create media
 
 `storage create primary local` 使用默认路径 `/data/storage`，`--key main` 为后端绑定刚创建的区块密钥。创建桶前须先创建存储。也可以在 Web 或 CLI 中创建 S3 存储，所需字段和核对规则见[存储命令](cli-reference.md#存储)。
 
-`cred create` 仅在创建时返回 secret，请将凭据保存到应用的私有配置。需要给桶绑定域名时，可运行 `docker exec mokyu mokyu cli domain set media.example.com media`。不同应用可使用独立逻辑桶、凭据和域名。同一存储内跨桶去重，跨存储不去重。
+`cred create` 仅在创建时返回 secret，请将凭据保存到应用的私有配置。需要给桶绑定自定义域名时，可运行 `docker exec mokyu mokyu cli domain set media.example.com media`。不同应用可使用独立逻辑桶、凭据和域名。同一存储内跨桶去重，跨存储不去重。
 
 上述在线操作也可在管理页面完成。默认无需启用项目管理；多个应用团队需要分权时，再创建项目与普通成员，并设置桶范围、应用密钥和逻辑额度，见[管理指南](management.md)。
 

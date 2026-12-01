@@ -1037,7 +1037,7 @@ enum ReadInclude {
 message BucketRoute {
   string name = 1;
   string key = 2;
-  string alias_name = 3;
+  string alias_host = 3;
   string alias_key = 4;
 }
 
@@ -1208,6 +1208,7 @@ message ReadReply {
   optional bytes origin_range_json = 20;
   optional string version_id = 21;
   optional int64 delete_marker_us = 22;
+  bool alias_matched = 23;
 }
 
 message NodeEcho { fixed64 nonce = 1; }

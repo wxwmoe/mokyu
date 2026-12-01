@@ -74,7 +74,8 @@ pub(in super::super) async fn begin_node_write(
     let bucket = queries::node_read_bucket(&route)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?;
+        .ok_or_else(|| s3s::s3_error!(NoSuchBucket))?
+        .bucket;
     let mut authority = Permit::for_action(
         Principal::Service {
             access_key: input.intent.access.clone(),

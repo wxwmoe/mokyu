@@ -231,7 +231,7 @@ pub(super) async fn open_in(
         reply.outcome = Outcome::AccessDenied;
         return Ok(reply);
     }
-    let mut object_key = input.route.key(&bucket).to_owned();
+    let mut object_key = input.route.key(reply.alias_matched).to_owned();
     let image = if let Some(request) = input
         .route
         .image()
@@ -553,7 +553,8 @@ impl NodeReads for Backend {
         let start = if reply.outcome == read::Outcome::NoSuchKey {
             let bucket = super::queries::node_requests::node_read_bucket(&input.route)
                 .fetch_one(&mut *tx)
-                .await?;
+                .await?
+                .bucket;
             let object = reply.source_key.clone();
             let (revision, encrypted) = super::queries::mirroring::record(bucket.id)
                 .fetch_one(&mut *tx)

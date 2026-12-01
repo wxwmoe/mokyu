@@ -1,6 +1,6 @@
 use super::{queries, queries::sources::Sources, transactions};
 use crate::{
-    app::{Bucket, StoredStream},
+    app::StoredStream,
     cluster::NodeState,
     content::codec::Key,
     model::{self, Error, ReadRoute, node_read as read, node_refresh as refresh, session::Run},
@@ -276,18 +276,16 @@ async fn load(
     let mut buckets = HashMap::new();
     for row in sql::buckets(&routes).fetch_all(&mut *tx).await? {
         let route = &routes[row.ordinal as usize];
-        // Bucket aliases take precedence, including when both names exist.
-        if buckets.contains_key(route)
-            && !matches!(route.base(), ReadRoute::Bucket { alias:Some((name,_)), .. } if name == &row.bucket.name)
-        {
-            continue;
-        }
-        buckets.insert(route.clone(), row.bucket);
+        buckets.insert(route.clone(), row);
     }
     let mut images = HashMap::new();
     let mut resolved = HashMap::new();
-    for (route, bucket) in buckets.iter().filter(|(_, b)| b.state == "active") {
-        let mut key = route.key(bucket).to_owned();
+    for (route, row) in buckets
+        .iter()
+        .filter(|(_, row)| row.bucket.state == "active")
+    {
+        let bucket = &row.bucket;
+        let mut key = route.key(row.alias_matched).to_owned();
         if let Some(request) = route
             .image()
             .filter(|request| bucket.image_revision > 0 || request.explicit())
@@ -314,7 +312,7 @@ async fn load(
     }
     let wanted: BTreeSet<_> = resolved
         .iter()
-        .map(|(r, key)| (buckets[r].id, key.clone()))
+        .map(|(r, key)| (buckets[r].bucket.id, key.clone()))
         .collect();
     let (ids, keys): (Vec<_>, Vec<_>) = wanted.into_iter().unzip();
     let streams: HashMap<_, _> = sql::streams(&ids, &keys)
@@ -365,7 +363,10 @@ async fn load(
     };
     let sources = Sources::load(&mut tx, raw, extents).await?;
     let mut mappings = HashMap::new();
-    let mut stores: BTreeSet<_> = buckets.values().filter_map(|b| b.storage_id).collect();
+    let mut stores: BTreeSet<_> = buckets
+        .values()
+        .filter_map(|row| row.bucket.storage_id)
+        .collect();
     for request in pending {
         for query in &request.input.reads {
             let Some(stream) = stream(&buckets, &streams, &resolved, &query.route)
@@ -419,7 +420,9 @@ async fn load(
         let mut seen = HashSet::new();
         for query in &request.input.reads {
             let mut reply = read::Reply::new(read::Outcome::Ready);
-            if let Some(bucket) = buckets.get(&query.route) {
+            if let Some(row) = buckets.get(&query.route) {
+                reply.alias_matched = row.alias_matched;
+                let bucket = &row.bucket;
                 if let Some(image) = images.get(&query.route) {
                     reply.image(deployment, bucket.id, image, &request.input.cached)?;
                 }
@@ -540,11 +543,11 @@ async fn load(
 }
 
 fn stream<'a>(
-    buckets: &HashMap<ReadRoute, Bucket>,
+    buckets: &HashMap<ReadRoute, sql::Resolved>,
     streams: &'a HashMap<(Uuid, String), StoredStream>,
     resolved: &HashMap<ReadRoute, String>,
     route: &ReadRoute,
 ) -> Option<&'a StoredStream> {
-    let bucket = buckets.get(route)?;
+    let bucket = &buckets.get(route)?.bucket;
     streams.get(&(bucket.id, resolved.get(route)?.clone()))
 }

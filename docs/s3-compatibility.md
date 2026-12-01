@@ -41,7 +41,7 @@ S3 入口默认 9000，公共读入口默认 9001。网关实现下列 S3 子集
 
 ## Mastodon 媒体接入
 
-在 Mokyu 创建桶和读写凭据。将公共媒体域名绑定到该桶，反向代理将这个域名转到公共读端口。Mastodon 使用两组地址，签名上传走 S3 入口，帖子中的图片链接走公共媒体域名。
+在 Mokyu 创建桶和读写凭据。将自定义媒体域名绑定到该桶，反向代理将这个域名转到公共读端口。Mastodon 使用两组地址，签名上传走 S3 入口，帖子中的图片链接走公共媒体域名。
 
 ```ini
 S3_ENABLED=true
@@ -63,8 +63,8 @@ S3_PERMISSION=public-read
 | --- | --- |
 | S3 path-style | `https://s3.example.com/<bucket>/<key>`，默认可用 |
 | S3 virtual-hosted | 在 Web/CLI 的 `requests.s3_domain` 设置中启用，受该域名限制 |
-| S3 匿名 Host 映射 | Host 等于已有桶名时，GET/HEAD 读取该桶的公开对象，无需 domains 记录 |
-| 公共读 | 按 CLI 配置的 Host→桶映射，只接受 GET/HEAD/OPTIONS；路径解码一次后作为完整 key |
+| S3 自定义域名 | 通过绑定的主机名选桶，匿名 GET/HEAD 以完整路径读取公开对象 |
+| Web 公共读 | 使用同一份自定义域名绑定，接受 GET/HEAD/OPTIONS。路径解码一次后作为完整 key |
 
 单对象条件删除使用强 ETag 比较；弱 ETag、值不匹配或对象不存在返回 `PreconditionFailed`。指定 ETag 需要对象读权限和删除权限，`If-Match: *` 仅需要删除权限。
 
@@ -72,7 +72,7 @@ S3_PERMISSION=public-read
 
 凭据按桶授权，写权限包含读权限；只读凭据不能上传、删除或改 ACL。匿名读取要求 public-read，不授予列桶或管理权限。公共读入口拒绝 Authorization 和 x-amz 签名 query，私有预签名下载使用 S3 入口。
 
-匿名 Host 示例：桶 `media.example.com` 的 `https://media.example.com/photo.jpg` 读取 key `photo.jpg`。比较忽略 Host 大小写和端口，已配置的 S3 基域名／virtual-hosted 规则优先；私有或缺失对象均返回 403 AccessDenied，不列桶、不读 ACL、不查首页。带签名的请求仍按 S3 认证处理，不转为匿名请求。
+给桶 `photos` 绑定自定义域名 `media.example.com` 后，`https://media.example.com:8443/photo.jpg` 和 `http://media.example.com/photo.jpg` 都指向 `photos` 的 `photo.jpg`。配置时只填主机名。生成的分享链接需要指定端口时，在「公共链接前缀」中填写完整 URL。反向代理保留原始 Host，Mokyu 查绑定时忽略大小写和端口。转发到 S3 端口时，自定义域名只提供公开对象读取，私有或缺失对象返回 403 AccessDenied。目录首页和自定义错误页由 Web 端口处理。S3 基域名和标准虚拟主机寻址优先，签名和预签名请求按原始 Host 和路径校验。
 
 ACL 变更对新请求生效，已接纳的读取可以完成；CDN 已缓存内容需部署者另行失效。
 
@@ -85,7 +85,7 @@ ACL 变更对新请求生效，已接纳的读取可以完成；CDN 已缓存内
 每桶默认关闭，CLI/Web 保存的同一组规则应用于 S3 和公共读；字段见[CORS 设置](control-api-reference.md#cors-设置)。
 
 - Web 预设：任意来源和请求头、暴露全部响应头，方法为 GET/HEAD/POST/PUT/DELETE/OPTIONS，预检缓存 86400 秒。
-- 公共读和匿名 Host 映射仅允许 GET/HEAD 的预检；规则不启用跨域 Cookie 凭据，不改变 ACL 或签名校验。
+- Web 公共读和 S3 自定义域名仅允许 GET/HEAD 的预检；规则不启用跨域 Cookie 凭据，不改变 ACL 或签名校验。
 - 成功、304 和对象错误响应均应用匹配规则；未匹配预检返回 403。开启 CORS 时带 `Vary: Origin`，预检另区分请求方法和请求头。
 
 ## 校验与上传

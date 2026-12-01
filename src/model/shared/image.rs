@@ -54,7 +54,13 @@ pub(super) async fn snapshot(
         return Ok(initial);
     };
     let mut tx = q::read(b).await?;
-    let image = resolve(&mut tx, first.bucket.id, route.key(&first.bucket), request).await?;
+    let image = resolve(
+        &mut tx,
+        first.bucket.id,
+        route.key(first.alias_matched),
+        request,
+    )
+    .await?;
     let selected = crate::model::ReadRoute::Bucket {
         name: first.bucket.name.clone(),
         key: image.key.clone(),
@@ -68,6 +74,7 @@ pub(super) async fn snapshot(
             && snapshot.bucket.image_revision == image.settings.revision,
         Error::OperationAborted
     );
+    snapshot.alias_matched = first.alias_matched;
     snapshot.image = Some(image);
     tx.commit().await?;
     Ok(Some(snapshot))

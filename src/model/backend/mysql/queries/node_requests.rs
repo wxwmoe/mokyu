@@ -3,7 +3,6 @@ pub(in super::super) use super::node_registry::begin;
 pub(in super::super) use super::storage_profile;
 use super::{Rows, Scalar};
 use crate::{
-    app::Bucket,
     cluster::NodeState,
     content::codec::Key,
     model::{
@@ -34,14 +33,21 @@ pub(in super::super) async fn admit(
 pub(in super::super) fn node_read_credential(access: &str) -> Rows<'_, (i64, Vec<u8>)> {
     sqlx::query_as("SELECT authorization_revision,secret_encrypted FROM s3_credentials WHERE access_key_id=? AND enabled AND (expires_at IS NULL OR expires_at>CURRENT_TIMESTAMP(6)) LOCK IN SHARE MODE").bind(access)
 }
-pub(in super::super) fn node_read_bucket(route: &ReadRoute) -> Rows<'_, Bucket> {
+pub(in super::super) fn node_read_bucket(
+    route: &crate::model::ReadRoute,
+) -> Rows<'_, crate::model::ReadBucket> {
+    use crate::model::ReadRoute;
     match route.base() {
-        ReadRoute::Image {..}=>unreachable!(),
-        ReadRoute::Host{host,..}=>sqlx::query_as("SELECT b.* FROM buckets b JOIN bucket_domains d ON b.id=d.bucket_id WHERE d.host=? LOCK IN SHARE MODE").bind(host),
-        ReadRoute::Bucket{name,alias,..}=>{
-            let alias=alias.as_ref().map(|(name,_)|name);
-            sqlx::query_as("SELECT * FROM buckets WHERE name IN (?,?) ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END LIMIT 1 LOCK IN SHARE MODE").bind(name).bind(alias).bind(alias)
-        }
+        ReadRoute::Image { .. } => unreachable!(),
+        ReadRoute::Host { host, .. } => sqlx::query_as(
+            "SELECT b.*, FALSE AS alias_matched FROM buckets b JOIN bucket_domains d ON d.bucket_id=b.id WHERE d.host=? LOCK IN SHARE MODE"
+        ).bind(host),
+        ReadRoute::Bucket { name, alias: None, .. } => sqlx::query_as(
+            "SELECT b.*, FALSE AS alias_matched FROM buckets b WHERE b.name=? LOCK IN SHARE MODE"
+        ).bind(name),
+        ReadRoute::Bucket { name, alias: Some((host, _)), .. } => sqlx::query_as(
+            "WITH binding AS (SELECT bucket_id FROM bucket_domains WHERE host=? LOCK IN SHARE MODE) SELECT b.*, EXISTS(SELECT 1 FROM binding) AS alias_matched FROM buckets b WHERE b.id=COALESCE((SELECT bucket_id FROM binding),(SELECT id FROM buckets WHERE name=?)) LOCK IN SHARE MODE"
+        ).bind(host).bind(name),
     }
 }
 pub(in super::super) fn node_request_allowed(

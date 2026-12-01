@@ -9,6 +9,7 @@ use uuid::Uuid;
 #[derive(sqlx::FromRow)]
 pub(in super::super) struct Resolved {
     pub ordinal: i32,
+    pub alias_matched: bool,
     #[sqlx(flatten)]
     pub bucket: Bucket,
 }
@@ -25,7 +26,7 @@ pub(in super::super) fn buckets(routes: &[ReadRoute]) -> Rows<'static, Resolved>
             ReadRoute::Host { host, .. } => json!({"ordinal":ordinal,"host":host}),
         })
         .collect();
-    sqlx::query_as("SELECT r.ordinal,b.* FROM jsonb_to_recordset($1) AS r(ordinal int,name text,alias text,host text) JOIN LATERAL (SELECT id FROM buckets WHERE r.host IS NULL AND name IN(r.name,r.alias) UNION ALL SELECT bucket_id AS id FROM bucket_domains WHERE host=r.host) candidate ON true JOIN buckets b ON b.id=candidate.id ORDER BY b.id,r.ordinal FOR SHARE OF b")
+    sqlx::query_as("SELECT r.ordinal,b.*,(r.alias IS NOT NULL AND d.bucket_id IS NOT NULL) AS alias_matched FROM jsonb_to_recordset($1) AS r(ordinal int,name text,alias text,host text) LEFT JOIN bucket_domains d ON d.host=COALESCE(r.host,r.alias) JOIN buckets b ON b.id=COALESCE(d.bucket_id,(SELECT id FROM buckets WHERE name=r.name)) ORDER BY b.id,r.ordinal FOR SHARE OF b")
         .bind(json!(values))
 }
 

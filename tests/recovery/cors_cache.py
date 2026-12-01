@@ -58,7 +58,7 @@ def main():
         fixture.client.put_object(Bucket=fixture.name, Key=key, Body=body, ACL='public-read')
         endpoint, public = os.environ['MOKYU_TEST_ENDPOINT'], os.environ['MOKYU_TEST_PUBLIC_WEB']
         routes = [(endpoint + '/' + fixture.name + '/' + key, {}),
-                  (endpoint + '/' + key, {'Host': fixture.name}),
+                  (endpoint + '/' + key, {'Host': 'CORS.example.test:8443'}),
                   (endpoint + '/' + key, {'Host': fixture.name + '.s3.example.test'}),
                   (public + '/' + key, {'Host': 'cors.example.test'})]
         origins = ['https://one.example.test', 'https://two.example.test']
@@ -170,14 +170,26 @@ def main():
         other = Fixture()
         other.client.put_object(Bucket=other.name, Key=key, Body=b'other bucket', ACL='public-read')
         other.cli('bucket', 'cors', other.name, '-', value=[dict(rules[0], origins=[origins[1]])])
+        # An explicit binding wins even when the hostname is the name of a different bucket.
+        fixture.cli('domain', 'set', fixture.name, other.name)
+        try:
+            for base in (endpoint, public):
+                response = requests.get(base + '/' + key, headers={'Host': fixture.name + ':8443'}, timeout=10)
+                assert response.status_code == 200 and response.content == b'other bucket'
+        finally:
+            fixture.cli('domain', 'delete', fixture.name)
+        for base in (endpoint, public):
+            response = requests.get(base + '/' + key, headers={'Host': fixture.name}, timeout=10)
+            assert response.status_code >= 400, 'an unbound bucket name was treated as a custom domain'
         fixture.cli('domain', 'set', 'cors.example.test', other.name, succeeds=False)
         assert read(3, origins[1]).content == body
         fixture.cli('domain', 'delete', 'cors.example.test')
         assert read(3, origins[1]).status_code == 403
         fixture.cli('domain', 'set', 'cors.example.test', other.name)
-        response = read(3, origins[1])
-        assert response.content == b'other bucket' and response.headers['Access-Control-Allow-Origin'] == origins[1]
-        assert 'Access-Control-Allow-Origin' not in read(3, origins[0]).headers
+        for index in (1, 3):
+            response = read(index, origins[1])
+            assert response.content == b'other bucket' and response.headers['Access-Control-Allow-Origin'] == origins[1]
+            assert 'Access-Control-Allow-Origin' not in read(index, origins[0]).headers
         fixture.cli('domain', 'delete', 'cors.example.test')
         assert read(3, origins[1]).status_code == 403
         print('PASS domain reassignment and removal cannot reuse another bucket policy', flush=True)

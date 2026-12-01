@@ -911,8 +911,15 @@ impl Command {
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Domains {
     List,
-    Set { host: String, bucket: String },
-    Delete { host: String },
+    /// Bind a custom domain to a bucket.
+    Set {
+        /// Hostname only, without a scheme or port.
+        host: String,
+        bucket: String,
+    },
+    Delete {
+        host: String,
+    },
 }
 #[derive(Subcommand, Serialize, Deserialize)]
 pub enum Quotas {
