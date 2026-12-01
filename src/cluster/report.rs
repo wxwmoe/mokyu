@@ -47,6 +47,9 @@ async fn collect(app: &App, restricted: bool) -> Result<(Value, Value)> {
         "compression": app.compression_observations.snapshot(),
         "read_replica": app.runtime.read_replica()
     });
+    if let Some(pool) = app.node_transport.get() {
+        status["rpc"] = json!({"transport":pool.statistics()});
+    }
     if app.role == "control" && !restricted {
         let handoff = super::handoff::refresh(app).await?;
         status["handoff_revision"] = json!(handoff);

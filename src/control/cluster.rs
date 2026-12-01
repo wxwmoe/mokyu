@@ -159,6 +159,9 @@ pub(crate) async fn node_status(
             }))
             .ok()
         }),
+        transport: report
+            .as_ref()
+            .and_then(|r| serde_json::from_value(r.status["rpc"]["transport"].clone()).ok()),
         status: report.map(|r| r.status),
         tasks,
         more_tasks,

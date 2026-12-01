@@ -36,6 +36,12 @@ impl Connection {
     pub(crate) fn wait_samples(&self) -> u64 {
         self.usage.waits.load(Ordering::Relaxed)
     }
+    pub(super) fn open_wait(&self) -> (u64, u64) {
+        (
+            self.usage.open_wait_us.load(Ordering::Relaxed),
+            self.usage.completed_opens.load(Ordering::Relaxed),
+        )
+    }
     pub(crate) fn bytes(&self) -> u64 {
         self.usage.bytes.load(Ordering::Relaxed)
     }
@@ -73,7 +79,13 @@ impl Connection {
         let result = rx
             .await
             .map_err(|_| tonic::Status::unavailable("node stream closed before opening"))?;
-        if started.elapsed() >= std::time::Duration::from_millis(1) || result.is_err() {
+        let elapsed = started.elapsed();
+        self.usage.open_wait_us.fetch_add(
+            elapsed.as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        self.usage.completed_opens.fetch_add(1, Ordering::Relaxed);
+        if elapsed >= std::time::Duration::from_millis(1) || result.is_err() {
             self.usage.waits.fetch_add(1, Ordering::Relaxed);
         }
         result
@@ -144,6 +156,8 @@ impl Connection {
             global,
             bytes: Default::default(),
             waits: Default::default(),
+            completed_opens: Default::default(),
+            open_wait_us: Default::default(),
         });
         let (opens, requests) = mpsc::channel(max_streams);
         let (send, incoming) = mpsc::channel(max_streams);

@@ -33,6 +33,11 @@ const nodeRequests = computed(() => (history.data.value?.history || []).map((p, 
 type Snapshot = { control_operations?: number; work?: string; runtime?: { started_at: string; uptime_seconds: number; http: Record<string, { active: number; started: number; failed: number }> }; process_memory?: { rss_bytes: number | null }; db_pool_idle?: number; db_pool_size?: number; cache?: Record<string, number>; response_cache?: Record<string, unknown>; compression?: Record<string, unknown>; read_replica?: Record<string, unknown> | null; io?: { backend_queues: Record<string, { running: number; limit: number; queued: Record<string, number>; oldest_wait_seconds: number }> } }
 const snapshot = computed(() => detail.data.value?.status as Snapshot | null)
 const connection = computed(() => detail.data.value?.connection)
+const transport = computed(() => detail.data.value?.transport)
+const peerNames = computed(() => new Map(nodes.data.value?.items.map(node => [node.id, node.name])))
+const peerLanes = computed(() => [...(transport.value?.connections || [])].sort((a, b) => a.node_id.localeCompare(b.node_id) || a.lane.localeCompare(b.lane)))
+const micros = (value?: number | null) => value == null ? '—' : milliseconds(Number((value / 1000).toFixed(2)))
+
 const handoff = computed(() => detail.data.value?.handoff), changing = ref(false)
 const responsibilities = computed(() => Object.entries(handoff.value?.storage || handoff.value?.pending || {}).filter(([, count]) => Number(count) > 0))
 async function changeHandoff(action: 'prepare' | 'cancel' | 'resume') {
@@ -119,6 +124,22 @@ function refresh() { void overview.refetch(); void nodes.refetch(); void runtime
           <template v-if="connection.control.last_error"><dt>{{ t('nodeLastError') }}</dt><dd>{{ connection.control.last_error }}</dd></template>
         </dl><p class="field-help">{{ t('nodeRpcCounts', { requests: connection.rpc.requests, retries: connection.rpc.retries, failures: connection.rpc.failures }) }}</p>
       </section>
+      <details v-if="peerLanes.length" class="node-detail-section node-peer-pools">
+        <summary>{{ t('nodePeerPools') }}</summary>
+        <p v-if="transport && transport.total > peerLanes.length" class="field-help">{{ t('nodePeerLimit', { shown: peerLanes.length, total: transport.total }) }}</p>
+        <article v-for="lane in peerLanes" :key="lane.node_id + lane.generation + lane.lane" class="node-peer-lane">
+          <header><strong class="technical-key" :title="lane.node_id">{{ peerNames.get(lane.node_id) || lane.node_id }}</strong><span class="badge">{{ t(lane.lane === 'control' ? 'nodePeerControl' : 'nodePeerData') }}</span></header>
+          <dl class="facts">
+            <dt>{{ t('nodePeerSockets') }}</dt><dd>{{ lane.connections }} / {{ lane.target }}</dd>
+            <dt>{{ t('nodePeerRequests') }}</dt><dd>{{ lane.in_flight }} / {{ lane.queued }}</dd>
+            <dt>{{ t('nodePeerWait') }}</dt><dd>{{ micros(lane.mean_open_wait_us) }}</dd>
+            <template v-if="lane.rtt_p95_us != null"><dt>{{ t('nodePeerRtt') }}</dt><dd>{{ micros(lane.rtt_p95_us) }}</dd></template>
+            <dt>{{ t('nodePeerSendRate') }}</dt><dd>{{ lane.bytes_per_second == null ? '—' : bytes(lane.bytes_per_second) + '/s' }}</dd>
+            <dt>{{ t('nodePeerCiphertext') }}</dt><dd>{{ bytes(lane.ciphertext_sent_bytes) }} / {{ bytes(lane.ciphertext_received_bytes) }}</dd>
+            <dt>{{ t('nodePeerCongestion') }}</dt><dd>{{ lane.congestion.join(', ') || '—' }}</dd>
+          </dl>
+        </article>
+      </details>
       <section v-for="[name, queue] in queues" :key="name" class="node-detail-section"><h3><Cloud :size="16" />{{ t('queue_' + name) }} <span class="badge">{{ queue.running }} / {{ queue.limit }}</span></h3><dl class="facts"><dt>{{ t('foregroundQueue') }}</dt><dd>{{ queue.queued.foreground }}</dd><dt>{{ t('uploadQueue') }}</dt><dd>{{ queue.queued.upload }}</dd><dt>{{ t('maintenanceQueue') }}</dt><dd>{{ queue.queued.maintenance }}</dd></dl></section>
       <section v-if="snapshot?.runtime" class="node-detail-section"><h3>{{ t('clusterRequests') }}</h3><dl class="facts"><template v-for="(listener, name) in snapshot.runtime.http" :key="name"><dt>{{ name }}</dt><dd>{{ t('clusterRequestCounts', { active: listener.active, started: listener.started, failed: listener.failed }) }}</dd></template></dl></section>
       <section v-if="snapshot?.cache" class="node-detail-section"><h3>{{ t('localPantry') }}</h3><dl class="facts"><dt>{{ t('chunkCache') }}</dt><dd>{{ snapshot.cache.bytes == null ? '—' : bytes(snapshot.cache.bytes) }} / {{ snapshot.cache.limit == null ? '—' : bytes(snapshot.cache.limit) }}</dd><dt>{{ t('uploadCache') }}</dt><dd>{{ snapshot.cache.upload_bytes == null ? '—' : bytes(snapshot.cache.upload_bytes) }} / {{ snapshot.cache.upload_limit == null ? '—' : bytes(snapshot.cache.upload_limit) }}</dd></dl></section>

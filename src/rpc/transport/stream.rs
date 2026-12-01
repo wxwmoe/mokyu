@@ -15,6 +15,8 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 pub(crate) struct Usage {
     pub(super) bytes: AtomicU64,
     pub(super) waits: AtomicU64,
+    pub(super) completed_opens: AtomicU64,
+    pub(super) open_wait_us: AtomicU64,
     pub(super) local: Arc<Semaphore>,
     pub(super) global: Arc<Semaphore>,
     pub(super) maximum: usize,

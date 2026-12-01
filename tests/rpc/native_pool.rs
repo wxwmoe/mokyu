@@ -102,9 +102,9 @@ async fn native_pool_simultaneous_dials_and_worker_reverse_calls() -> Result<()>
     }
     for pool in [&ap, &bp] {
         let s = pool.statistics();
-        let rows = s.as_array().unwrap();
+        let rows = s.connections;
         assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|r| r["connections"] == 1));
+        assert!(rows.iter().all(|r| r.connections == 1));
     }
     at.abort();
     bt.abort();

@@ -3922,9 +3922,35 @@ export interface components {
             /** Format: int64 */
             writes: number;
         };
+        NodeLane: {
+            /** Format: int64 */
+            bytes_per_second?: number | null;
+            /** Format: int64 */
+            ciphertext_received_bytes: number;
+            /** Format: int64 */
+            ciphertext_sent_bytes: number;
+            congestion: string[];
+            connections: number;
+            /** Format: int64 */
+            generation: number;
+            in_flight: number;
+            lane: string;
+            /** Format: int64 */
+            mean_open_wait_us?: number | null;
+            /** Format: uuid */
+            node_id: string;
+            queued: number;
+            /** Format: int64 */
+            rtt_p95_us?: number | null;
+            target: number;
+        };
         NodePage: {
             items: components["schemas"]["NodeView"][];
             next_cursor?: string | null;
+        };
+        NodePools: {
+            connections: components["schemas"]["NodeLane"][];
+            total: number;
         };
         NodeRpc: {
             /** Format: int64 */
@@ -3983,6 +4009,7 @@ export interface components {
             started_at?: string | null;
             status?: unknown;
             tasks: components["schemas"]["WorkSummary"][];
+            transport?: components["schemas"]["NodePools"] | null;
         };
         NodeView: {
             configuration: string;

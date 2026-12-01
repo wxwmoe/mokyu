@@ -758,6 +758,9 @@ impl App {
         } else {
             json!(["single", "single_control"])
         };
+        if let Some(pool) = self.node_transport.get() {
+            status["rpc"] = json!({"transport":pool.statistics()});
+        }
         status["runtime"] = self.statistics.runtime();
         status["cache_jobs_active"] = json!(self.storage.cache_jobs_active());
         status["http_compression"] = self.compression_observations.snapshot();

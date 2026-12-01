@@ -787,6 +787,13 @@ body { background: radial-gradient(ellipse at 85% 0%, color-mix(in srgb, var(--r
 .node-task-link { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); }
 .node-task-link > span { margin-left: auto; font-size: var(--small-size, 12px); color: var(--muted); }
 .node-diagnostics { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--caption-size, 11px); background: var(--surface-soft); padding: 16px; border-radius: 12px; }
+.node-peer-pools > summary { cursor: pointer; font-weight: 700; }
+.node-peer-lane { padding-block: 14px; border-bottom: 1px solid var(--line-soft); }
+.node-peer-lane:last-child { border-bottom: 0; }
+.node-peer-lane header { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.node-peer-lane header strong { min-width: 0; overflow-wrap: anywhere; }
+.node-peer-lane .badge { flex-shrink: 0; }
+.node-peer-lane dl { margin-bottom: 0; font-variant-numeric: tabular-nums; }
 .node-picker { min-width: 180px; max-width: 100%; }
 .node-picker > .select-trigger { width: 100%; }
 .node-config-context .section-heading { flex-wrap: wrap; gap: 16px; }

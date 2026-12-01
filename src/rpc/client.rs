@@ -1051,7 +1051,7 @@ impl Client {
     pub(crate) fn statistics(&self) -> serde_json::Value {
         let mut value = self.metrics.snapshot();
         if let Some(pool) = self.node_pool.get() {
-            value["connections"] = pool.statistics();
+            value["transport"] = serde_json::json!(pool.statistics());
         }
         value["session_path"] = self.active_session.lock().unwrap().as_ref().and_then(|(address,control,path)| {
             let state = path.upgrade()?;

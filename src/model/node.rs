@@ -271,8 +271,32 @@ pub(crate) struct NodeStatus {
     pub started_at: Option<DateTime<Utc>>,
     pub status: Option<Value>,
     pub connection: Option<NodeConnection>,
+    pub transport: Option<NodePools>,
     pub tasks: Vec<super::metrics::WorkSummary>,
     pub more_tasks: bool,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub(crate) struct NodePools {
+    pub total: usize,
+    pub connections: Vec<NodeLane>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub(crate) struct NodeLane {
+    pub node_id: Uuid,
+    pub generation: i64,
+    pub lane: String,
+    pub connections: usize,
+    pub target: usize,
+    pub in_flight: usize,
+    pub queued: usize,
+    pub mean_open_wait_us: Option<u64>,
+    pub bytes_per_second: Option<u64>,
+    pub ciphertext_sent_bytes: u64,
+    pub ciphertext_received_bytes: u64,
+    pub rtt_p95_us: Option<u64>,
+    pub congestion: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]

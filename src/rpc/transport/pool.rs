@@ -72,6 +72,7 @@ struct Group {
     probes: VecDeque<u64>,
     prior_control: u64,
     wait_samples: u64,
+    measured_rate: Option<u64>,
     used: Instant,
 }
 
@@ -89,6 +90,7 @@ impl Group {
             probes: VecDeque::with_capacity(32),
             prior_control: 0,
             wait_samples: 0,
+            measured_rate: None,
             used: Instant::now(),
         }
     }
@@ -140,6 +142,7 @@ impl Group {
         let bytes = self.sockets().map(Connection::bytes).sum::<u64>();
         let rate =
             (bytes.saturating_sub(self.bytes) as u128 * 1000 / elapsed.as_millis().max(1)) as u64;
+        self.measured_rate = Some(rate);
         let waits = self.sockets().map(Connection::wait_samples).sum::<u64>();
         let backlog = waits > self.wait_samples || self.sockets().any(|s| s.queued() > 0);
         self.wait_samples = waits;
@@ -535,17 +538,61 @@ impl Pool {
         }
     }
 
-    pub(crate) fn statistics(&self) -> serde_json::Value {
+    pub(crate) fn statistics(&self) -> crate::model::node::NodePools {
+        use crate::model::node::{NodeLane, NodePools};
+        use std::cmp::Reverse;
+        // The full report shares a 30 KiB envelope with runtime and cache metrics.
+        const MAX_REPORTED_LANES: usize = 24;
         let groups = self.groups.lock().unwrap();
-        let rows: Vec<_> = groups.iter().map(|(key,g)| serde_json::json!({
-            "node_id":key.node,"generation":key.generation,"lane":if key.lane==0 {"control"} else {"data"},
-            "connections":g.sockets().filter(|s| !s.is_closed()).count(),"target":g.target,
-            "in_flight":g.sockets().map(Connection::in_flight).sum::<usize>(),
-            "ciphertext_sent_bytes":g.sockets().map(|c|c.ciphertext_bytes().0).sum::<u64>(),
-            "ciphertext_received_bytes":g.sockets().map(|c|c.ciphertext_bytes().1).sum::<u64>(),
-            "rtt_p95_us":g.p95(), "congestion":g.sockets().filter_map(|s|s.congestion.as_deref()).collect::<std::collections::BTreeSet<_>>()
-        })).collect();
-        serde_json::json!(rows)
+        let mut active: Vec<_> = groups.iter().collect();
+        active.sort_unstable_by_key(|(key, g)| {
+            (
+                Reverse(g.sockets().map(Connection::in_flight).sum::<usize>()),
+                Reverse(g.used),
+                key.node,
+                key.lane,
+            )
+        });
+        let total = active.len();
+        let connections = active
+            .into_iter()
+            .take(MAX_REPORTED_LANES)
+            .map(|(key, g)| {
+                let (wait, opens) = g
+                    .sockets()
+                    .map(Connection::open_wait)
+                    .fold((0u64, 0u64), |(sum, n), (t, c)| {
+                        (sum.saturating_add(t), n.saturating_add(c))
+                    });
+                let (sent, received) = g
+                    .sockets()
+                    .map(Connection::ciphertext_bytes)
+                    .fold((0u64, 0u64), |(tx, rx), (s, r)| {
+                        (tx.saturating_add(s), rx.saturating_add(r))
+                    });
+                NodeLane {
+                    node_id: key.node,
+                    generation: key.generation,
+                    lane: if key.lane == 0 { "control" } else { "data" }.into(),
+                    connections: g.sockets().filter(|s| !s.is_closed()).count(),
+                    target: g.target,
+                    in_flight: g.sockets().map(Connection::in_flight).sum(),
+                    queued: g.sockets().map(Connection::queued).sum(),
+                    mean_open_wait_us: wait.checked_div(opens),
+                    bytes_per_second: g.measured_rate,
+                    ciphertext_sent_bytes: sent,
+                    ciphertext_received_bytes: received,
+                    rtt_p95_us: (!g.probes.is_empty()).then(|| g.p95()),
+                    congestion: g
+                        .sockets()
+                        .filter_map(|s| s.congestion.clone())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                }
+            })
+            .collect();
+        NodePools { total, connections }
     }
 
     pub(crate) fn retire(&self, peer: &Certificate) {
