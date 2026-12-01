@@ -82,6 +82,11 @@ async fn write_packet(socket: &mut (impl AsyncWrite + Unpin), buffer: &[u8]) -> 
 }
 
 impl Reader {
+    pub(super) async fn read_ciphertext(&mut self, data: &mut [u8]) -> Result<()> {
+        self.socket.read_exact(data).await?;
+        Ok(())
+    }
+
     pub(crate) async fn read(&mut self, plain: &mut [u8]) -> Result<usize> {
         let size = read_packet(&mut self.socket, &mut self.encrypted).await?;
         ensure!(
@@ -100,6 +105,11 @@ impl Reader {
 }
 
 impl Writer {
+    pub(super) async fn write_ciphertext(&mut self, data: &[u8]) -> Result<()> {
+        self.socket.write_all(data).await?;
+        Ok(())
+    }
+
     pub(crate) async fn write(&mut self, plain: &[u8]) -> Result<()> {
         ensure!(
             plain.len() <= RECORD_LIMIT,
@@ -136,12 +146,18 @@ pub(crate) async fn connect_pool(
     peer: &Certificate,
     lane: Lane,
 ) -> Result<Link> {
-    timeout(
-        HANDSHAKE_TIMEOUT,
-        handshake(socket, local, Some((peer, lane, true))),
-    )
-    .await
-    .context("outbound node handshake timed out")?
+    let local = local.clone();
+    let peer = peer.clone();
+    // A cold dial can begin deep inside an object write. Keep its key exchange on its own task.
+    let dial = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        timeout(
+            HANDSHAKE_TIMEOUT,
+            handshake(socket, &local, Some((&peer, lane, true))),
+        )
+        .await
+        .context("outbound node handshake timed out")?
+    }));
+    dial.await.context("node handshake task stopped")?
 }
 
 pub(crate) async fn accept(socket: TcpStream, local: &IdentityFile) -> Result<Link> {
@@ -425,6 +441,109 @@ mod tests {
         let n = link.reader.read(&mut buf).await?;
         assert_eq!(&buf[..n], b"read window");
         assert_eq!(server.await??, link.connection);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn data_records_expose_only_verified_encoded_ranges() -> Result<()> {
+        use super::super::{
+            connection::Connection,
+            records::{Binding, Mark},
+        };
+        let deploy = Uuid::new_v4();
+        let local = issue(deploy, "data")?;
+        let peer = issue(deploy, "storage")?;
+        let expected = peer.certificate.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target = listener.local_addr()?;
+        let tap = TcpListener::bind("127.0.0.1:0").await?;
+        let origin = tap.local_addr()?;
+        let (sent, seen) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (from, _) = tap.accept().await.unwrap();
+            let to = TcpStream::connect(target).await.unwrap();
+            let (mut a, mut b) = from.into_split();
+            let (mut c, mut d) = to.into_split();
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut c, &mut b).await;
+            });
+            let mut record = Vec::new();
+            let mut buf = [0; 8192];
+            while let Ok(n) = a.read(&mut buf).await {
+                if n == 0 || record.len() > 512 * 1024 {
+                    break;
+                }
+                record.extend_from_slice(&buf[..n]);
+                if d.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sent.send(record);
+        });
+        let server = tokio::spawn(async move {
+            let link = accept(listener.accept().await?.0, &peer).await?;
+            let (conn, mut incoming) = Connection::start(link, false, 4);
+            let mut stream = incoming.recv().await.context("missing transfer")?;
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).await?;
+            stream.write_all(blake3::hash(&data).as_bytes()).await?;
+            stream.shutdown().await?;
+            anyhow::Ok((conn, data))
+        });
+        let link = connect(
+            TcpStream::connect(origin).await?,
+            &local,
+            &expected,
+            Lane::Data,
+        )
+        .await?;
+        let (conn, _incoming) = Connection::start(link, true, 4);
+        let mut stream = conn.open().await?;
+        let secret = b"private application header and unencrypted member";
+        stream.write_all(secret).await?;
+        let mut encoded = (0..67073)
+            .map(|i| (i * 1031 % 251) as u8)
+            .collect::<Vec<_>>();
+        let key = aws_lc_rs::aead::LessSafeKey::new(
+            aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_256_GCM, &[12; 32]).unwrap(),
+        );
+        key.seal_in_place_append_tag(
+            aws_lc_rs::aead::Nonce::assume_unique_for_key([31; 12]),
+            aws_lc_rs::aead::Aad::empty(),
+            &mut encoded,
+        )
+        .unwrap();
+        stream.cursor.as_ref().unwrap().mark(
+            Mark {
+                from_end: encoded.len(),
+                length: encoded.len(),
+                binding: Binding {
+                    source: Uuid::new_v4(),
+                    operation: Uuid::new_v4(),
+                    fragment: Uuid::new_v4(),
+                    revision: 3,
+                    source_offset: 0,
+                    fragment_offset: 0,
+                },
+            },
+            encoded.len(),
+        );
+        stream.write_all(&encoded).await?;
+        stream.write_all(secret).await?;
+        stream.shutdown().await?;
+        let mut reply = [0; 32];
+        stream.read_exact(&mut reply).await?;
+        let (peer, data) = server.await??;
+        assert_eq!(data, [secret.as_slice(), &encoded, secret].concat());
+        assert_eq!(&reply, blake3::hash(&data).as_bytes());
+        let sent_bytes = conn.ciphertext_bytes().0;
+        assert_eq!(sent_bytes, peer.ciphertext_bytes().1);
+        assert!(sent_bytes >= encoded.len() as u64 - 255);
+        conn.close();
+        peer.close();
+        drop(stream);
+        let wire = tokio::time::timeout(Duration::from_secs(5), seen).await??;
+        assert!(wire.windows(64).any(|s| s == &encoded[512..576]));
+        assert!(!wire.windows(secret.len()).any(|s| s == secret));
         Ok(())
     }
 }

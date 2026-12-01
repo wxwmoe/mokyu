@@ -41,7 +41,7 @@ md-5 = "0.10"
 md5-checkpoint = { package = "md-5", version = "=0.11.0" }
 object_store = { version = "=0.14.2", default-features = false, features = ["aws", "fs"] }
 rusqlite = { version = "=0.39.0", features = ["uuid"] }
-tokio-util = { version = "0.7", features = ["io", "compat"] }
+tokio-util = { version = "0.7", features = ["io", "compat", "rt"] }
 reed-solomon-erasure = "=6.0.0"
 rpassword = "7.5"
 http-body-util = "0.1"

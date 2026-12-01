@@ -209,22 +209,44 @@ impl Pool {
         let expected = header.clone();
         let forwarding = targets.len() > 1;
         let client = self.client(target);
+        let ranges =
+            if !forwarding && matches!(target.authorization.grant.action, Action::Write { .. }) {
+                let result = client
+                    .command(
+                        StorageNodeRanges,
+                        wire::StorageRequest {
+                            grant_json: serde_json::to_vec(&target.authorization)?,
+                        },
+                    )
+                    .await?;
+                let ranges: crate::model::storage_transfer::PresentRanges =
+                    serde_json::from_slice(&result.result_json)?;
+                ranges.validate(&expected)?;
+                ranges
+            } else {
+                Default::default()
+            };
         let (send, receive) = mpsc::channel(2);
         let progress = Arc::new(Mutex::new(Some(Instant::now())));
         let last_frame = progress.clone();
         let input = futures_util::stream::unfold(receive, |mut receive| async move {
             receive.recv().await.map(|value| (value, receive))
         })
-        .inspect(move |frame: &wire::StorageInput| {
-            if (!frame.data.is_empty() || frame.complete)
-                && let Some(last) = last_frame.lock().unwrap().as_mut()
-            {
-                *last = Instant::now();
-            }
-        });
+        .inspect(
+            move |(frame, _): &(
+                wire::StorageInput,
+                Option<crate::rpc::transport::records::Mark>,
+            )| {
+                if (!frame.data.is_empty() || frame.complete || frame.reuse.is_some())
+                    && let Some(last) = last_frame.lock().unwrap().as_mut()
+                {
+                    *last = Instant::now();
+                }
+            },
+        );
         let request = Box::pin(async {
             let response = client
-                .result(
+                .write(
                     if forwarding {
                         StorageNodeForward
                     } else {
@@ -239,13 +261,21 @@ impl Pool {
                 vec![serde_json::from_slice(&response.result_json)?]
             })
         });
+        let mut striped = (!forwarding
+            && matches!(target.authorization.grant.action, Action::Write { .. })
+            && expected.shard_bytes > 2 * crate::model::storage_transfer::RESUME_UNIT as u64
+            && super::range_writer::SPLIT
+                .try_with(|active| *active)
+                .unwrap_or(false))
+        .then(|| super::range_writer::Ranges::new(client.clone()));
         let feed = Box::pin(async {
-            send.send(write_message(&targets)?)
+            send.send((write_message(&targets)?, None))
                 .await
                 .context("storage writer stopped")?;
             let mut renew_at = Instant::now() + Duration::from_secs(20);
             let mut digest = blake3::Hasher::new();
             let mut sent = 0u64;
+            let mut held = Vec::new();
             loop {
                 // A storage read has a per-frame deadline and may try multiple peers for one unit.
                 // Destination backpressure and the final receipt keep their own idle deadline.
@@ -273,32 +303,104 @@ impl Pool {
                         refresh(&mut targets, renewal, &send).await?;
                         renew_at = Instant::now() + Duration::from_secs(20);
                     }
-                    sent = sent
+                    let end = sent
                         .checked_add(bytes.len() as u64)
                         .context("storage write length overflow")?;
                     ensure!(
-                        sent <= expected.shard_bytes,
+                        end <= expected.shard_bytes,
                         "storage write exceeds its plan"
                     );
                     digest.update(bytes);
-                    send.send(wire::StorageInput {
-                        grant_json: vec![],
-                        data: bytes.to_vec(),
-                        complete: false,
-                    })
-                    .await
-                    .context("storage writer stopped")?;
+                    let mut remaining = bytes;
+                    while !remaining.is_empty() {
+                        use crate::model::storage_transfer::RESUME_UNIT;
+                        if sent >= ranges.bytes {
+                            if let Some(striped) = &mut striped {
+                                striped
+                                    .push(
+                                        &expected,
+                                        &targets[0].authorization,
+                                        sent,
+                                        remaining,
+                                        &send,
+                                    )
+                                    .await?;
+                            } else {
+                                let mark = crate::content::codec::transport::Members::find(
+                                    &expected, sent, remaining,
+                                );
+                                send.send((
+                                    wire::StorageInput {
+                                        data: remaining.to_vec(),
+                                        ..Default::default()
+                                    },
+                                    mark,
+                                ))
+                                .await
+                                .context("storage writer stopped")?;
+                            }
+                            sent += remaining.len() as u64;
+                            break;
+                        }
+                        let index = sent / RESUME_UNIT as u64;
+                        let base = index * RESUME_UNIT as u64;
+                        let boundary = (base + RESUME_UNIT as u64).min(ranges.bytes);
+                        let take = remaining.len().min((boundary - sent) as usize);
+                        held.extend_from_slice(&remaining[..take]);
+                        remaining = &remaining[take..];
+                        sent += take as u64;
+                        if sent == boundary {
+                            let hash = blake3::hash(&held);
+                            if hash.to_hex().as_str() == ranges.hashes[index as usize] {
+                                let reuse = wire::StorageRangeRef {
+                                    ticket: vec![],
+                                    offset: base,
+                                    length: held.len() as u32,
+                                    digest: hash.as_bytes().to_vec(),
+                                };
+                                send.send((
+                                    wire::StorageInput {
+                                        reuse: Some(reuse),
+                                        ..Default::default()
+                                    },
+                                    None,
+                                ))
+                                .await
+                                .context("storage writer stopped")?;
+                            } else {
+                                for part in held.chunks(UNIT) {
+                                    send.send((
+                                        wire::StorageInput {
+                                            data: part.to_vec(),
+                                            ..Default::default()
+                                        },
+                                        None,
+                                    ))
+                                    .await
+                                    .context("storage writer stopped")?;
+                                }
+                            }
+                            held.clear();
+                        }
+                    }
                 }
+            }
+            if let Some(striped) = &mut striped {
+                striped.finish(&targets[0].authorization, &send).await?;
             }
             ensure!(
                 sent == expected.shard_bytes,
                 "storage write ended before its planned length"
             );
-            send.send(wire::StorageInput {
-                grant_json: vec![],
-                data: vec![],
-                complete: true,
-            })
+            send.send((
+                wire::StorageInput {
+                    reuse: None,
+                    grant_json: vec![],
+                    data: vec![],
+                    complete: true,
+                },
+                None,
+            ))
             .await
             .context("storage writer stopped")?;
             Ok::<_, anyhow::Error>(*digest.finalize().as_bytes())
@@ -569,6 +671,7 @@ async fn write_stalled(progress: &Mutex<Option<Instant>>, idle: Duration) {
 
 fn message(grant: &SignedGrant) -> Result<wire::StorageInput> {
     Ok(wire::StorageInput {
+        reuse: None,
         grant_json: serde_json::to_vec(grant)?,
         data: vec![],
         complete: false,
@@ -578,7 +681,10 @@ fn message(grant: &SignedGrant) -> Result<wire::StorageInput> {
 async fn refresh(
     targets: &mut [Destination],
     renewal: &dyn Renewal,
-    sender: &mpsc::Sender<wire::StorageInput>,
+    sender: &mpsc::Sender<(
+        wire::StorageInput,
+        Option<crate::rpc::transport::records::Mark>,
+    )>,
 ) -> Result<()> {
     for target in targets.iter_mut() {
         let next = renewal.renew(&target.authorization).await?;
@@ -586,7 +692,7 @@ async fn refresh(
         target.authorization = next;
     }
     sender
-        .send(write_message(targets)?)
+        .send((write_message(targets)?, None))
         .await
         .context("storage writer stopped")?;
     Ok(())
@@ -602,6 +708,7 @@ fn write_message(targets: &[Destination]) -> Result<wire::StorageInput> {
         "forwarding plan exceeds its bound"
     );
     Ok(wire::StorageInput {
+        reuse: None,
         grant_json,
         data: vec![],
         complete: false,

@@ -178,6 +178,7 @@ pub(crate) struct TestNode {
     pub storage_group: String,
     node: Arc<Node>,
     reads: Arc<Semaphore>,
+    ranges: Arc<crate::node::storage::ranges::Staging>,
     task: tokio::task::JoinHandle<()>,
     _directory: tempfile::TempDir,
 }
@@ -238,7 +239,9 @@ impl TestNode {
             }),
         });
         let reads = Arc::new(Semaphore::new(2));
+        let ranges = crate::node::storage::ranges::Staging::new(&node.budget);
         let service = Service {
+            ranges: ranges.clone(),
             node: node.clone(),
             requests: Arc::new(Semaphore::new(2)),
             reads: reads.clone(),
@@ -252,6 +255,7 @@ impl TestNode {
             url,
             node,
             reads,
+            ranges,
             task,
             _directory: directory,
         })
@@ -707,6 +711,42 @@ fn forwarding_targets(
 }
 
 #[tokio::test]
+async fn raw_range_streams_commit_in_order_and_resume_from_disk() -> Result<()> {
+    use crate::{model::storage_transfer::RESUME_UNIT, storage::native::range_writer::SPLIT};
+    let bytes = Bytes::from(
+        (0..5 * RESUME_UNIT + 37)
+            .map(|i| (i % 239) as u8)
+            .collect::<Vec<_>>(),
+    );
+    let (nodes, authorities, header) = forwarding_fixture(bytes.len() as u64).await?;
+    let target = Destination {
+        url: nodes[0].url.clone(),
+        authorization: authorities[0].grant(Action::Write { header })?,
+    };
+    let pool = Pool::new(Duration::from_secs(30));
+    let send = || {
+        let body = futures_util::stream::iter(
+            (0..bytes.len())
+                .step_by(UNIT - 19)
+                .map(|i| Ok(bytes.slice(i..(i + UNIT - 19).min(bytes.len())))),
+        )
+        .boxed();
+        SPLIT.scope(true, pool.write(target.clone(), body, &authorities[0]))
+    };
+    let expected = *blake3::hash(&bytes).as_bytes();
+    let first = send().await?;
+    assert_eq!(first.receipt.receipt.header.digest, expected);
+    let staged = nodes[0].ranges.consumed.load(Ordering::Relaxed);
+    // A busy receiver can take parts inline while the ordered write still has queued tickets.
+    assert!((RESUME_UNIT as u64..=5 * RESUME_UNIT as u64).contains(&staged));
+    assert_eq!(staged % RESUME_UNIT as u64, 0);
+    let second = send().await?;
+    assert_eq!(second.receipt.receipt, first.receipt.receipt);
+    assert_eq!(nodes[0].ranges.consumed.load(Ordering::Relaxed), staged);
+    Ok(())
+}
+
+#[tokio::test]
 async fn candidate_checks_renew_while_disk_verification_advances() -> Result<()> {
     let bytes = Bytes::from(vec![37; UNIT * 18]);
     let (nodes, authorities, mut h) = forwarding_fixture(bytes.len() as u64).await?;
@@ -1101,6 +1141,7 @@ async fn native_transport_checks_receipts_streams_and_cancellation() -> Result<(
     });
     let reads = Arc::new(Semaphore::new(1));
     let service = Service {
+        ranges: crate::node::storage::ranges::Staging::new(&node.budget),
         node: node.clone(),
         requests: Arc::new(Semaphore::new(2)),
         reads: reads.clone(),

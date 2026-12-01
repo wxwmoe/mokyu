@@ -16,6 +16,7 @@ use tonic::Status;
 use uuid::Uuid;
 use wire::NodeMethod::*;
 
+#[derive(Clone)]
 pub(super) struct Client {
     pub contacts: Arc<Contacts>,
     pub node: Uuid,
@@ -24,8 +25,12 @@ pub(super) struct Client {
 }
 pub(crate) fn lane(method: wire::NodeMethod) -> Lane {
     match method {
-        StorageNodeRead | StorageNodeWrite | StorageNodeForward | StorageNodeInventory
-        | StorageNodeLayouts => Lane::Data,
+        StorageNodeRead
+        | StorageNodeWrite
+        | StorageNodeForward
+        | StorageNodeInventory
+        | StorageNodeLayouts
+        | StorageNodeStageRange => Lane::Data,
         _ => Lane::Control,
     }
 }
@@ -38,22 +43,68 @@ impl Client {
         method: wire::NodeMethod,
         input: impl Stream<Item = I> + Send + 'static,
     ) -> Result<Receiver<O>, Status> {
-        let conn = self
-            .contacts
+        let conn = self.connection(method).await?;
+        channel::exchange(&conn, method, input, 1024 * 1024, GRANT_LIMIT, self.timeout).await
+    }
+    async fn connection(
+        &self,
+        method: wire::NodeMethod,
+    ) -> Result<crate::rpc::transport::connection::Connection, Status> {
+        self.contacts
             .connection(self.node, &self.url, lane(method))
             .await
             .map_err(|e| {
                 tracing::debug!(error=%e,"storage connection unavailable");
                 Status::unavailable("storage connection unavailable")
-            })?;
-        channel::exchange(&conn, method, input, 1024 * 1024, GRANT_LIMIT, self.timeout).await
+            })
+    }
+
+    pub(super) async fn stage_range(
+        &self,
+        piece: wire::StorageRangePiece,
+        mark: Option<crate::rpc::transport::records::Mark>,
+    ) -> Result<uuid::Uuid, Status> {
+        let conn = self.connection(StorageNodeStageRange).await?;
+        let response = channel::exchange_marked(
+            &conn,
+            StorageNodeStageRange,
+            stream::once(async move { (piece, mark) }),
+            256,
+            crate::model::storage_transfer::RESUME_UNIT + GRANT_LIMIT,
+            self.timeout,
+        )
+        .await?;
+        let ticket = Self::receipt(response).await?;
+        uuid::Uuid::from_slice(&ticket.result_json)
+            .map_err(|_| Status::data_loss("invalid storage range ticket"))
+    }
+    pub(super) async fn write(
+        &self,
+        method: wire::NodeMethod,
+        input: impl Stream<
+            Item = (
+                wire::StorageInput,
+                Option<crate::rpc::transport::records::Mark>,
+            ),
+        > + Send
+        + 'static,
+    ) -> Result<wire::StorageResult, Status> {
+        let conn = self.connection(method).await?;
+        let responses =
+            channel::exchange_marked(&conn, method, input, 1024 * 1024, GRANT_LIMIT, self.timeout)
+                .await?;
+        Self::receipt(responses).await
     }
     pub(super) async fn result<I: Message + Send + 'static>(
         &self,
         method: wire::NodeMethod,
         input: impl Stream<Item = I> + Send + 'static,
     ) -> Result<wire::StorageResult, Status> {
-        let mut responses = self.responses(method, input).await?;
+        Self::receipt(self.responses(method, input).await?).await
+    }
+    async fn receipt(
+        mut responses: Receiver<wire::StorageResult>,
+    ) -> Result<wire::StorageResult, Status> {
         let result = responses
             .message()
             .await?

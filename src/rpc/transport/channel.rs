@@ -111,13 +111,41 @@ where
     O: Message + Default + Send + 'static,
 {
     use futures_util::StreamExt;
+    exchange_marked(
+        conn,
+        method,
+        source.map(|item| (item, None)),
+        read_limit,
+        write_limit,
+        acceptance,
+    )
+    .await
+}
+
+pub(crate) async fn exchange_marked<I, O>(
+    conn: &Connection,
+    method: NodeMethod,
+    source: impl futures_util::Stream<Item = (I, Option<super::records::Mark>)> + Send + 'static,
+    read_limit: usize,
+    write_limit: usize,
+    acceptance: std::time::Duration,
+) -> Result<Receiver<O>, Status>
+where
+    I: Message + Send + 'static,
+    O: Message + Default + Send + 'static,
+{
+    use futures_util::StreamExt;
     let mut stream = conn.open().await?;
     stream.write_u16(method as u16).await.map_err(message::io)?;
+    let cursor = stream.cursor.clone();
     let (mut reader, mut writer) = tokio::io::split(stream);
     // Dropping the call also drops the producer when admission fails or times out.
     let writing = tokio::spawn(async move {
         let mut source = std::pin::pin!(source);
-        while let Some(input) = source.next().await {
+        while let Some((input, mark)) = source.next().await {
+            if let (Some(cursor), Some(mark)) = (&cursor, mark) {
+                cursor.mark(mark, 5 + input.encoded_len());
+            }
             if message::send_message(&mut writer, &input, write_limit)
                 .await
                 .is_err()

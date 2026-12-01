@@ -22,6 +22,7 @@ pub(crate) struct Service {
     requests: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     forwarding: crate::storage::native::transport::Pool,
+    ranges: Arc<super::ranges::Staging>,
 }
 
 async fn verification(
@@ -118,6 +119,12 @@ impl Service {
         let permit = self.node.writes.clone().try_acquire_owned().map_err(|_| {
             Status::resource_exhausted(crate::model::storage_transfer::BUSY_STORAGE_WRITE)
         })?;
+        let peer = request
+            .extensions()
+            .get::<crate::cluster::certificate::Certificate>()
+            .ok_or_else(|| Status::unauthenticated("missing node identity"))?
+            .claims
+            .node_id;
         let mut input = request.into_inner();
         let auth = transfer::first(self.node.clone(), &mut input, permit)
             .await
@@ -142,7 +149,7 @@ impl Service {
                 auth.checking(),
                 matches!(grant.action, Action::Repair { .. }),
             );
-            let feeding = transfer::feed(input, auth.clone(), sender);
+            let feeding = transfer::feed(input, auth.clone(), sender, &self.ranges, peer);
             tokio::pin!(writing, feeding);
             // Keep the disk error when a failed writer closes the input channel first.
             tokio::select! {
@@ -501,6 +508,23 @@ impl Service {
         Ok(())
     }
 
+    async fn ranges(
+        &self,
+        request: Request<wire::StorageRequest>,
+    ) -> Result<Response<wire::StorageResult>, Status> {
+        let auth = self.authorize(request.into_inner())?;
+        let action = auth.value().action;
+        let Action::Write { header } = action else {
+            return Err(Status::permission_denied(
+                "available ranges require a write grant",
+            ));
+        };
+        let ranges = fragments::ranges(&self.node.files, header, auth.checking())
+            .await
+            .map_err(transfer::error)?;
+        result_json(&ranges)
+    }
+
     fn authorize(&self, request: wire::StorageRequest) -> Result<Arc<Authorization>, Status> {
         let permit = self
             .requests
@@ -516,6 +540,7 @@ impl Service {
         Arc::new(Self {
             requests: Arc::new(Semaphore::new(node.budget.storage_control_slots)),
             reads: Arc::new(Semaphore::new(node.budget.storage_read_slots)),
+            ranges: super::ranges::Staging::new(&node.budget),
             forwarding: crate::storage::native::transport::Pool::routed(
                 Duration::from_secs(300),
                 Routes::Node(Arc::downgrade(&node.client)),
@@ -582,11 +607,40 @@ impl Service {
                 }};
             }
             match method {
-                StorageNodeWrite => unary!(self.write(many!())),
+                StorageNodeStageRange => {
+                    let slot = self.ranges.reserve()?;
+                    let piece: wire::StorageRangePiece = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        control::input(
+                            &mut read,
+                            crate::model::storage_transfer::RESUME_UNIT
+                                + crate::model::storage_transfer::GRANT_LIMIT,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| Status::deadline_exceeded("range upload timed out"))??;
+                    let auth = super::transfer::Authorization::open(
+                        self.node.clone(),
+                        &piece.grant_json,
+                        slot,
+                    )
+                    .map_err(transfer::error)?;
+                    let ticket = self.ranges.insert(call.peer.claims.node_id, auth, piece)?;
+                    message::accept(&mut write).await?;
+                    send!(wire::StorageResult {
+                        result_json: ticket.as_bytes().to_vec()
+                    });
+                }
+                StorageNodeWrite => {
+                    let mut req = many!();
+                    req.extensions_mut().insert(call.peer.clone());
+                    unary!(self.write(req));
+                }
                 StorageNodeForward => unary!(self.forward(many!())),
                 StorageNodeRead => stream!(self.read(many!())),
                 StorageNodeVerify => stream!(self.verify(many!())),
                 StorageNodeInventory => stream!(self.inventory(many!())),
+                StorageNodeRanges => unary!(self.ranges(one!())),
                 StorageNodeState => unary!(self.state(one!())),
                 StorageNodeRemove => unary!(self.remove(one!())),
                 StorageNodePublish => unary!(self.publish(one!())),

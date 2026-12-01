@@ -39,6 +39,15 @@ impl Connection {
     pub(crate) fn bytes(&self) -> u64 {
         self.usage.bytes.load(Ordering::Relaxed)
     }
+    pub(crate) fn ciphertext_bytes(&self) -> (u64, u64) {
+        self.usage.records.as_ref().map_or((0, 0), |registry| {
+            (
+                registry.sent.load(Ordering::Relaxed),
+                registry.received.load(Ordering::Relaxed),
+            )
+        })
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
         self.opens.same_channel(&other.opens)
     }
@@ -91,7 +100,8 @@ impl Connection {
         global: Arc<Semaphore>,
         physical: Option<OwnedSemaphorePermit>,
     ) -> (Self, mpsc::Receiver<Stream>) {
-        Self::from_socket(
+        let data = link.lane == super::noise::Lane::Data;
+        Self::multiplex(
             super::noise::Socket {
                 reader: link.reader,
                 writer: link.writer,
@@ -101,6 +111,7 @@ impl Connection {
             max_streams,
             global,
             physical,
+            data,
         )
     }
 
@@ -111,11 +122,23 @@ impl Connection {
         global: Arc<Semaphore>,
         physical: Option<OwnedSemaphorePermit>,
     ) -> (Self, mpsc::Receiver<Stream>) {
+        Self::multiplex(socket, initiated, max_streams, global, physical, false)
+    }
+
+    fn multiplex(
+        socket: super::noise::Socket,
+        initiated: bool,
+        max_streams: usize,
+        global: Arc<Semaphore>,
+        physical: Option<OwnedSemaphorePermit>,
+        data: bool,
+    ) -> (Self, mpsc::Receiver<Stream>) {
         let congestion = socket.congestion;
         let (mut rx, mut tx) = (socket.reader, socket.writer);
         let max_streams = max_streams.clamp(1, 64);
         let (stop, mut stopping) = watch::channel(false);
         let usage = Arc::new(Usage {
+            records: data.then(|| Arc::new(super::records::Registry::default())),
             maximum: max_streams,
             local: Arc::new(Semaphore::new(max_streams)),
             global,
@@ -128,6 +151,7 @@ impl Connection {
         let (mut plain_rx, mut plain_tx) = tokio::io::split(pipe);
         let mut config = yamux::Config::default();
         config
+            .set_split_send_size(super::records::FRAME)
             .set_max_num_streams(max_streams)
             .set_max_connection_receive_window(Some(max_streams * 256 * 1024));
         let mode = if initiated {
@@ -136,10 +160,14 @@ impl Connection {
             yamux::Mode::Server
         };
         let session = yamux::Connection::new(socket.compat(), config, mode);
+        let records = usage.records.clone();
         let meter = usage.clone();
         tokio::spawn(async move {
             let _physical = physical;
             let encrypt = async {
+                if let Some(registry) = &records {
+                    return super::records::transmit(&mut plain_rx, &mut tx, registry).await;
+                }
                 let mut buf = vec![0; RECORD_LIMIT];
                 loop {
                     let n = plain_rx.read(&mut buf).await?;
@@ -150,6 +178,9 @@ impl Connection {
                 }
             };
             let decrypt = async {
+                if let Some(registry) = &records {
+                    return super::records::receive(&mut rx, &mut plain_tx, registry).await;
+                }
                 let mut buf = vec![0; RECORD_LIMIT];
                 loop {
                     let n = rx.read(&mut buf).await?;

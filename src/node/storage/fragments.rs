@@ -16,8 +16,10 @@ use tokio::sync::mpsc;
 
 pub(super) type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
+#[derive(Debug)]
 pub(super) enum Input {
     Data(Bytes),
+    Reuse(crate::rpc::wire::StorageRangeRef),
     Complete,
 }
 
@@ -248,11 +250,68 @@ fn wait<F: std::future::Future>(future: F, check: &Check) -> Result<F::Output> {
     tokio::runtime::Handle::current().block_on(checked(future, check))
 }
 
+pub(super) async fn ranges(
+    files: &Files,
+    header: Header,
+    check: Check,
+) -> Result<crate::model::storage_transfer::PresentRanges> {
+    use crate::model::storage_transfer::{PresentRanges, RESUME_UNIT};
+    let dest = path(files, &header)?;
+    let disk = files.disk.clone();
+    let permit = checked(disk.io.clone().acquire_owned(), &check).await??;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _exclusive = exclusive(&disk, &header)?;
+        check()?;
+        check_directories(&disk.root, &dest)?;
+        for candidate in [dest.clone(), temporary(&dest)] {
+            let mut file = match open(&candidate, false) {
+                Ok(file) => file,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let length = inspect_partial(&mut file, &header)?
+                .saturating_sub(HEADER_SIZE as u64)
+                .min(header.shard_bytes);
+            let bytes = if length == header.shard_bytes {
+                length
+            } else {
+                length / RESUME_UNIT as u64 * RESUME_UNIT as u64
+            };
+            if bytes == 0 {
+                return Ok(PresentRanges::default());
+            }
+            file.sync_data()?;
+            file.seek(SeekFrom::Start(HEADER_SIZE as u64))?;
+            let mut left = bytes;
+            let mut hashes = Vec::new();
+            let mut buffer = vec![0; RESUME_UNIT.min(bytes as usize)];
+            while left > 0 {
+                check()?;
+                let n = left.min(RESUME_UNIT as u64) as usize;
+                file.read_exact(&mut buffer[..n])?;
+                hashes.push(blake3::hash(&buffer[..n]).to_hex().to_string());
+                left -= n as u64;
+            }
+            return Ok(PresentRanges { bytes, hashes });
+        }
+        Ok(PresentRanges::default())
+    })
+    .await?
+}
+
 fn receive(
     input: &mut mpsc::Receiver<Input>,
     expected: u64,
     disk: &Arc<Disk>,
     check: &Check,
+    mut existing: Option<&mut File>,
     mut consume: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Digest> {
     let mut hash = blake3::Hasher::new();
@@ -272,6 +331,30 @@ fn receive(
                 ensure!(length <= expected, "fragment stream is too long");
                 consume(&bytes)?;
                 hash.update(&bytes);
+            }
+            Some(Input::Reuse(range)) => {
+                use crate::model::storage_transfer::RESUME_UNIT;
+                let n = range.length as usize;
+                ensure!(
+                    range.offset == length
+                        && length % RESUME_UNIT as u64 == 0
+                        && n > 0
+                        && n as u64 == (expected - length).min(RESUME_UNIT as u64)
+                        && range.digest.len() == 32,
+                    "invalid stored range reference"
+                );
+                let file = existing.as_mut().context("stored range is unavailable")?;
+                let _permit = io(disk, check)?;
+                file.seek(SeekFrom::Start(HEADER_SIZE as u64 + length))?;
+                let mut data = vec![0; n];
+                file.read_exact(&mut data)?;
+                ensure!(
+                    blake3::hash(&data).as_bytes().as_slice() == range.digest,
+                    "stored range changed"
+                );
+                consume(&data)?;
+                hash.update(&data);
+                length += n as u64;
             }
             Some(Input::Complete) => {
                 ensure!(length == expected, "fragment stream is truncated");
@@ -394,7 +477,14 @@ pub(super) async fn write_fragment(
             drop(permit);
             match validate_file(&mut file, &receipt, &disk, &check, || Ok(())) {
                 Ok(()) => {
-                    let hash = receive(&mut input, planned.shard_bytes, &disk, &check, |_| Ok(()))?;
+                    let hash = receive(
+                        &mut input,
+                        planned.shard_bytes,
+                        &disk,
+                        &check,
+                        Some(&mut file),
+                        |_| Ok(()),
+                    )?;
                     ensure!(
                         hash == receipt.header.digest,
                         "immutable fragment content differs"
@@ -451,7 +541,12 @@ pub(super) async fn write_fragment(
             }
             Err(error) => return Err(error),
         };
-        file.set_len(0)?;
+        let mut original = if file.metadata()?.len() > HEADER_SIZE as u64 {
+            Some(open(&pending, false)?)
+        } else {
+            None
+        };
+        file.seek(SeekFrom::Start(0))?;
         file.write_all(&initial)?;
         #[cfg(feature = "fault-injection")]
         crate::faults::blocking("storage-fragment-header");
@@ -463,6 +558,7 @@ pub(super) async fn write_fragment(
             planned.shard_bytes,
             &disk,
             &check,
+            original.as_mut(),
             |mut bytes| {
                 file.write_all(bytes)?;
                 while !bytes.is_empty() {
@@ -489,6 +585,7 @@ pub(super) async fn write_fragment(
         let tree = fragment::tree(&header, &leaves)?;
         file.write_all(tree.as_flattened())?;
         file.write_all(&fragment::footer(&header, &tree[0])?)?;
+        file.set_len(header.file_bytes())?;
         #[cfg(feature = "fault-injection")]
         crate::faults::blocking("storage-fragment-content");
         file.seek(SeekFrom::Start(0))?;
@@ -1046,6 +1143,66 @@ pub(super) mod tests {
         Ok(output)
     }
 
+    #[tokio::test]
+    async fn durable_ranges_resume_verified_bytes_and_the_short_final_unit() -> Result<()> {
+        use crate::{model::storage_transfer::RESUME_UNIT, rpc::wire::StorageRangeRef};
+        let (_directory, _, _, files) = fixture("24MiB").await?;
+        let data = Bytes::from(
+            (0..2 * RESUME_UNIT + 37)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let planned = header(&files, data.len() as u64);
+        let prefix = data.slice(..RESUME_UNIT + 107);
+        assert!(
+            write(&files, planned.clone(), input(prefix, false), allowed())
+                .await
+                .is_err()
+        );
+        let offer = ranges(&files, planned.clone(), allowed()).await?;
+        assert_eq!(offer.bytes, RESUME_UNIT as u64);
+        let reference = |offset: usize, body: &[u8]| {
+            Input::Reuse(StorageRangeRef {
+                ticket: vec![],
+                offset: offset as u64,
+                length: body.len() as u32,
+                digest: blake3::hash(body).as_bytes().to_vec(),
+            })
+        };
+        let (tx, rx) = mpsc::channel(2);
+        let producer = async {
+            tx.send(reference(0, &data[..RESUME_UNIT]))
+                .await
+                .map_err(|_| anyhow::anyhow!("writer stopped"))?;
+            for bytes in data[RESUME_UNIT..].chunks(UNIT) {
+                tx.send(Input::Data(Bytes::copy_from_slice(bytes)))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("writer stopped"))?;
+            }
+            tx.send(Input::Complete).await?;
+            anyhow::Ok(())
+        };
+        let (receipt, ()) =
+            tokio::try_join!(write(&files, planned.clone(), rx, allowed()), producer)?;
+        assert_eq!(receipt.header.digest, *blake3::hash(&data).as_bytes());
+        let offer = ranges(&files, planned.clone(), allowed()).await?;
+        assert_eq!(offer.hashes.len(), 3);
+        assert_eq!(offer.bytes, data.len() as u64);
+        let (tx, rx) = mpsc::channel(4);
+        for (i, part) in data.chunks(RESUME_UNIT).enumerate() {
+            tx.send(reference(i * RESUME_UNIT, part)).await?;
+        }
+        tx.send(Input::Complete).await?;
+        assert_eq!(
+            write(&files, planned.clone(), rx, allowed()).await?,
+            receipt
+        );
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(reference(0, &vec![77; RESUME_UNIT])).await?;
+        drop(tx);
+        assert!(write(&files, planned, rx, allowed()).await.is_err());
+        Ok(())
+    }
     #[tokio::test]
     async fn interrupted_retries_preserve_a_complete_backup_part() -> Result<()> {
         let (_dir, _instance, _budget, mut files) = fixture("8MiB").await?;

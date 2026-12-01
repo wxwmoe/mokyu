@@ -175,6 +175,17 @@ impl<'a> Writer<'a> {
         Ok(Self(Some(destination)))
     }
 
+    pub(crate) async fn put_member(
+        &mut self,
+        bytes: Bytes,
+        evidence: Option<crate::content::codec::transport::Evidence>,
+    ) -> Result<()> {
+        if let Some(Destination::Stream { sink, .. }) = self.0.as_mut() {
+            sink.members.retain(evidence);
+        }
+        self.put(bytes).await
+    }
+
     pub(crate) async fn put(&mut self, bytes: Bytes) -> Result<()> {
         match self.0.as_mut().context("pack writer already closed")? {
             Destination::Local(local) => {
@@ -215,7 +226,7 @@ impl<'a> Writer<'a> {
                 spool.digest.update(&bytes);
                 spool.size = size;
             }
-            Destination::Stream { sink, .. } => sink.write(&bytes).await?,
+            Destination::Stream { sink, .. } => sink.write_bytes(bytes).await?,
         }
         Ok(())
     }

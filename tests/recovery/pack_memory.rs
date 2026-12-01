@@ -193,7 +193,7 @@ async fn pack_memory_follows_blocking_work_and_last_reader() -> Result<()> {
                                 let (chunk, bytes, _) = copy
                                     .encode(chunk, raw.to_vec(), false, Some(&memory), None)
                                     .await?;
-                                assert_eq!(copy.decode(&chunk, bytes).await?.0, raw);
+                                assert_eq!(copy.decode(&chunk, bytes.bytes.to_vec()).await?.0, raw);
                                 Ok::<_, anyhow::Error>(None)
                             }
                         }

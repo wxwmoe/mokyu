@@ -275,7 +275,7 @@ pub(super) async fn first(
 ) -> Result<Arc<Authorization>> {
     let message = next(input).await?;
     ensure!(
-        message.data.is_empty() && !message.complete,
+        message.data.is_empty() && !message.complete && message.reuse.is_none(),
         Status::invalid_argument("storage stream must begin with a grant")
     );
     Authorization::open(node, &message.grant_json, permit)
@@ -285,11 +285,40 @@ pub(super) async fn feed(
     mut input: Streaming<wire::StorageInput>,
     auth: Arc<Authorization>,
     sender: mpsc::Sender<Input>,
+    staging: &super::ranges::Staging,
+    peer: uuid::Uuid,
 ) -> Result<()> {
+    let mut offset = 0u64;
     loop {
         let message = next(&mut input).await?;
         auth.check()?;
-        if !message.grant_json.is_empty() {
+        if let Some(range) = message.reuse {
+            ensure!(
+                message.grant_json.is_empty()
+                    && message.data.is_empty()
+                    && !message.complete
+                    && matches!(auth.value().action, Action::Write { .. }),
+                "invalid range reference"
+            );
+            ensure!(range.offset == offset, "storage range is out of order");
+            offset = offset
+                .checked_add(u64::from(range.length))
+                .context("storage offset overflow")?;
+            if range.ticket.is_empty() {
+                sender
+                    .send(Input::Reuse(range))
+                    .await
+                    .context("storage writer stopped")?;
+            } else {
+                let (mut bytes, _lease) = staging.take(peer, &auth.value(), &range)?;
+                while !bytes.is_empty() {
+                    sender
+                        .send(Input::Data(bytes.split_to(UNIT.min(bytes.len()))))
+                        .await
+                        .context("storage writer stopped")?;
+                }
+            }
+        } else if !message.grant_json.is_empty() {
             ensure!(
                 message.data.is_empty() && !message.complete,
                 "renewal must not contain fragment bytes"
@@ -310,6 +339,9 @@ pub(super) async fn feed(
                 !message.data.is_empty() && message.data.len() <= UNIT,
                 "storage data message exceeds its bound"
             );
+            offset = offset
+                .checked_add(message.data.len() as u64)
+                .context("storage offset overflow")?;
             sender
                 .send(Input::Data(message.data.into()))
                 .await

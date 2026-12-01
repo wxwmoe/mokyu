@@ -156,15 +156,17 @@ impl App {
                 .storage
                 .encode(physical, raw.to_vec(), source.compressed, None, None)
                 .await?;
-            self.storage
-                .put_path_for(
+            crate::content::codec::transport::Members::single(
+                encoded.evidence,
+                self.storage.put_path_for(
                     job.storage_id,
                     &self
                         .storage
                         .path_for(job.storage_id, physical.location_id)?,
-                    encoded,
-                )
-                .await?;
+                    encoded.bytes,
+                ),
+            )
+            .await?;
             #[cfg(feature = "fault-injection")]
             crate::faults::point("rewrite-chunk-stored").await;
             let cache = self.storage.prepare_fill(&physical, &raw, None);

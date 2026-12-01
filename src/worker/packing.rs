@@ -206,13 +206,15 @@ impl App {
             .await?;
         self.packing.encoding_metadata(&physical).await?;
         let storage_id = physical.storage_id.context("chunk has no store")?;
-        self.storage
-            .put_path_for(
+        crate::content::codec::transport::Members::single(
+            encoded.evidence,
+            self.storage.put_path_for(
                 storage_id,
                 &self.storage.path_for(storage_id, physical.location_id)?,
-                encoded,
-            )
-            .await?;
+                encoded.bytes,
+            ),
+        )
+        .await?;
         if !self.storage.has_pending(c) {
             cache.push((physical.clone(), raw));
         }
@@ -425,7 +427,7 @@ impl App {
                     member.block_key_id=block_key_id;
                     member.created_at=chrono::Utc::now();
                     let (physical,file,_)=self.storage.encode(member,raw,source.stored_size.is_none() || source.compressed,Some(memory),accepted.map(|p|&p.compression)).await?;
-                    (physical,Bytes::from(file))
+                    (physical,file.bytes)
                 };
                 yield file;
             }

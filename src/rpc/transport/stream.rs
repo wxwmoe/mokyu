@@ -18,11 +18,13 @@ pub(crate) struct Usage {
     pub(super) local: Arc<Semaphore>,
     pub(super) global: Arc<Semaphore>,
     pub(super) maximum: usize,
+    pub(super) records: Option<Arc<super::records::Registry>>,
 }
 
 pub(crate) struct Stream {
     io: Compat<yamux::Stream>,
     usage: Arc<Usage>,
+    pub(crate) cursor: Option<Arc<super::records::Cursor>>,
     _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
 }
 
@@ -31,6 +33,7 @@ impl Usage {
         let local = self.local.clone().try_acquire_owned().ok()?;
         let global = self.global.clone().try_acquire_owned().ok()?;
         Some(Stream {
+            cursor: self.records.as_ref().map(|r| r.register(stream.id().val())),
             io: stream.compat(),
             usage: self.clone(),
             _permits: (local, global),
@@ -67,6 +70,9 @@ impl AsyncWrite for Stream {
     ) -> Poll<std::io::Result<usize>> {
         let result = Pin::new(&mut self.io).poll_write(cx, bytes);
         if let Poll::Ready(Ok(n)) = result {
+            if let Some(cursor) = &self.cursor {
+                cursor.wrote(n);
+            }
             self.usage.bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
         result

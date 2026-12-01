@@ -386,7 +386,7 @@ impl Reader {
                         None,
                     )
                     .await?;
-                    let mut file = if origin.range.is_some() {
+                    let file = if origin.range.is_some() {
                         let mut file = Vec::with_capacity(len);
                         file.extend_from_slice(codec::FILE_HEADER);
                         file.extend_from_slice(&data);
@@ -397,8 +397,12 @@ impl Reader {
                     let current = chunk.clone();
                     let file = tokio::task::spawn_blocking(move || {
                         let (_cpu, _hold) = (cpu, hold);
-                        codec::decode_read(&current, file.clone(), keys.as_ref(), 0, &pool, true)?;
-                        Ok::<_, anyhow::Error>(Bytes::from(std::mem::take(&mut file)))
+                        codec::transport::Encoded::verify(
+                            &current,
+                            Bytes::from(file),
+                            keys.as_ref(),
+                            &pool,
+                        )
                     })
                     .await??;
                     (file, None)
@@ -426,8 +430,8 @@ impl Reader {
                         chunk.stored_size = Some(i32::try_from(
                             body.len() + if chunk.block_key_id.is_some() { 16 } else { 0 },
                         )?);
-                        let file = codec::seal(&chunk, body, keys.as_ref())?;
-                        Ok::<_, anyhow::Error>((chunk, Bytes::from(file)))
+                        let file = codec::transport::Encoded::seal(&chunk, body, keys.as_ref())?;
+                        Ok::<_, anyhow::Error>((chunk, file))
                     })
                     .await??;
                     chunk = encoded;
@@ -439,16 +443,19 @@ impl Reader {
                 )?;
                 result.chunks.push(target.ready.unwrap_or(count));
                 if let Some(writer) = &mut writer {
-                    builder.append(&chunk, &file)?;
-                    writer.put(file.slice(codec::FILE_HEADER.len()..)).await?;
-                } else if target.ready.is_none() {
-                    backend
-                        .store
-                        .put_new(
-                            &crate::storage::location::Layout::S3.chunk(target.location),
-                            file.into(),
-                        )
+                    builder.append(&chunk, &file.bytes)?;
+                    writer
+                        .put_member(file.bytes.slice(codec::FILE_HEADER.len()..), file.evidence)
                         .await?;
+                } else if target.ready.is_none() {
+                    codec::transport::Members::single(
+                        file.evidence,
+                        backend.store.put_new(
+                            &crate::storage::location::Layout::S3.chunk(target.location),
+                            file.bytes.into(),
+                        ),
+                    )
+                    .await?;
                 }
                 if let Some(raw) = plain {
                     cached.push((

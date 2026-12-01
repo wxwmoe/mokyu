@@ -3,6 +3,7 @@ mod forward;
 mod fragments;
 pub(crate) mod frozen;
 mod inventory;
+mod ranges;
 pub(crate) mod readonly;
 mod recovery;
 pub(crate) mod server;

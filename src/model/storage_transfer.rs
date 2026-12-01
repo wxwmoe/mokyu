@@ -20,6 +20,29 @@ pub(crate) const UNWRITABLE_BACKUP_EVIDENCE: &str = "storage cannot persist back
 pub(crate) const GRANT_LIMIT: usize = 256 * 1024;
 pub(crate) const STREAMS_PER_CONNECTION: usize = 16;
 
+pub(crate) const RESUME_UNIT: usize = 1024 * 1024;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PresentRanges {
+    pub bytes: u64,
+    pub hashes: Vec<String>,
+}
+impl PresentRanges {
+    pub fn validate(&self, header: &Header) -> Result<()> {
+        ensure!(
+            self.bytes <= header.shard_bytes
+                && (self.bytes == header.shard_bytes || self.bytes % RESUME_UNIT as u64 == 0)
+                && self.hashes.len() as u64 == self.bytes.div_ceil(RESUME_UNIT as u64)
+                && self
+                    .hashes
+                    .iter()
+                    .all(|hash| blake3::Hash::from_hex(hash).is_ok()),
+            "invalid available storage ranges"
+        );
+        Ok(())
+    }
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum FragmentState {

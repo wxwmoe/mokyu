@@ -155,6 +155,7 @@ pub(super) async fn write(
         loop {
             let message = transfer::next(&mut input).await?;
             feed_auth.check()?;
+            ensure!(message.reuse.is_none(), "forwarding requires source bytes");
             if !message.grant_json.is_empty() {
                 ensure!(
                     message.data.is_empty() && !message.complete,

@@ -1,3 +1,4 @@
+pub(crate) mod transport;
 use crate::model::Id;
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::aead::{AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};

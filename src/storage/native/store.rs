@@ -408,6 +408,7 @@ impl Store {
             options.attributes.is_empty(),
             "native storage does not accept object attributes"
         );
+        let split = path.as_ref().starts_with("packs/") || path.as_ref().starts_with("objects/");
         let name = self.path(path);
         let intent = match &self.authority {
             Authority::Control(control) => {
@@ -454,14 +455,18 @@ impl Store {
                 } else {
                     control.reserve(request).await?
                 };
-                writer::write(
-                    control.as_ref(),
-                    &self.pool,
-                    &object.payload.intent,
-                    body,
-                    self.region.as_deref(),
-                )
-                .await?;
+                super::range_writer::SPLIT
+                    .scope(
+                        split,
+                        writer::write(
+                            control.as_ref(),
+                            &self.pool,
+                            &object.payload.intent,
+                            body,
+                            self.region.as_deref(),
+                        ),
+                    )
+                    .await?;
                 object.payload.intent
             }
             Authority::Upload {
@@ -503,15 +508,19 @@ impl Store {
                     },
                 };
                 let (intent, first) = writer.prepare(self.region.clone()).await?;
-                writer::write_prepared(
-                    &writer,
-                    &self.pool,
-                    &intent,
-                    body,
-                    self.region.as_deref(),
-                    first,
-                )
-                .await?;
+                super::range_writer::SPLIT
+                    .scope(
+                        split,
+                        writer::write_prepared(
+                            &writer,
+                            &self.pool,
+                            &intent,
+                            body,
+                            self.region.as_deref(),
+                            first,
+                        ),
+                    )
+                    .await?;
                 intent
             }
             _ => anyhow::bail!("native upload authority is missing"),

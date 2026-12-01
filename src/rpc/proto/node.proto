@@ -74,6 +74,8 @@ enum NodeMethod {
   NODE_METHOD_STORAGE_NODE_REMOVE = 2568;
   NODE_METHOD_STORAGE_NODE_PUBLISH = 2569;
   NODE_METHOD_STORAGE_NODE_INVENTORY = 2570;
+  NODE_METHOD_STORAGE_NODE_RANGES = 2571;
+  NODE_METHOD_STORAGE_NODE_STAGE_RANGE = 2572;
   NODE_METHOD_STORAGE_RECOVERY_IDENTIFY = 2817;
   NODE_METHOD_STORAGE_RECOVERY_INVENTORY = 2818;
   NODE_METHOD_STORAGE_RECOVERY_READ = 2819;
@@ -171,6 +173,8 @@ service StorageNode {
   rpc Remove(StorageRequest) returns (StorageResult);
   rpc Publish(StorageRequest) returns (StorageResult);
   rpc Inventory(stream StorageInput) returns (stream StorageOutput);
+  rpc Ranges(StorageRequest) returns (StorageResult);
+  rpc StageRange(StorageRangePiece) returns (StorageResult);
 }
 
 message RecoveryIdentify {}
@@ -223,10 +227,13 @@ message StorageInspect {
 message StorageInspection { bytes identity_json = 1; }
 
 message StorageRequest { bytes grant_json = 1; }
+message StorageRangeRef { uint64 offset = 1; uint32 length = 2; bytes digest = 3; bytes ticket = 4; }
+message StorageRangePiece { bytes grant_json = 1; uint64 offset = 2; bytes data = 3; }
 message StorageInput {
   bytes grant_json = 1;
   bytes data = 2;
   bool complete = 3;
+  StorageRangeRef reuse = 4;
 }
 message StorageResult { bytes result_json = 1; }
 message StorageVerification {

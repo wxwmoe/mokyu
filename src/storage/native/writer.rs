@@ -17,6 +17,7 @@ pub(crate) struct Sink {
     future: Option<futures_util::future::BoxFuture<'static, Result<Intent>>>,
     size: u64,
     received: u64,
+    pub(crate) members: crate::content::codec::transport::Members,
 }
 
 impl Sink {
@@ -26,13 +27,15 @@ impl Sink {
         size: u64,
     ) -> Self {
         let (sender, receiver) = mpsc::channel::<Bytes>(1);
+        let members = crate::content::codec::transport::Members::default();
+        let active = members.clone();
         let future = Box::pin(async move {
             let body = futures_util::stream::unfold(receiver, |mut receiver| async move {
                 receiver.recv().await.map(|bytes| (Ok(bytes), receiver))
             })
             .boxed();
-            store
-                .write(&path, size, body, object_store::PutMode::Create.into())
+            active
+                .scope(store.write(&path, size, body, object_store::PutMode::Create.into()))
                 .await
         });
         Self {
@@ -40,22 +43,32 @@ impl Sink {
             future: Some(future),
             size,
             received: 0,
+            members,
         }
     }
 
     pub async fn write(&mut self, data: &[u8]) -> Result<()> {
+        for part in data.chunks(UNIT) {
+            self.write_bytes(Bytes::copy_from_slice(part)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn write_bytes(&mut self, mut data: Bytes) -> Result<()> {
+        let length = data.len();
         ensure!(
             self.received
                 .checked_add(data.len() as u64)
                 .is_some_and(|end| end <= self.size),
             "native stream exceeds its declared size"
         );
-        for bytes in data.chunks(UNIT) {
+        while !data.is_empty() {
+            let bytes = data.split_to(UNIT.min(data.len()));
             let sender = self.sender.as_ref().context("native stream is closed")?;
             let future = self.future.as_mut().context("native stream has stopped")?;
             let finished = tokio::select! {
                 result = &mut *future => Some(result),
-                result = sender.send(Bytes::copy_from_slice(bytes)) => {
+                result = sender.send(bytes) => {
                     if result.is_err() { Some(future.await) } else { None }
                 }
             };
@@ -67,7 +80,7 @@ impl Sink {
                 }));
             }
         }
-        self.received += data.len() as u64;
+        self.received += length as u64;
         Ok(())
     }
 

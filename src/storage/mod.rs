@@ -1812,7 +1812,7 @@ impl Storage {
         should_compress: bool,
         memory: Option<&Arc<tokio::sync::OwnedSemaphorePermit>>,
         accepted: Option<&crate::content::compression::Config>,
-    ) -> Result<(Chunk, Vec<u8>, Bytes)> {
+    ) -> Result<(Chunk, codec::transport::Encoded, Bytes)> {
         let (compression, compression_enabled, threshold) =
             self.encoding_compression(c.storage_id, accepted)?;
         c.nonce = self
@@ -1833,7 +1833,7 @@ impl Storage {
             if _memory.is_some() {
                 crate::faults::blocking("pack-chunk-encode");
             }
-            codec::encode(
+            codec::transport::Encoded::encode(
                 c,
                 raw,
                 &secrets,
@@ -1870,18 +1870,18 @@ impl Storage {
     pub(crate) async fn put_chunk(
         self: &Arc<Self>,
         c: &Chunk,
-        encoded: Vec<u8>,
+        encoded: codec::transport::Encoded,
         cache: Bytes,
         mode: ChunkWrite,
     ) -> Result<Option<tokio::sync::oneshot::Sender<()>>> {
         let storage_id = c.storage_id.context("chunk has no store")?;
         self.ensure_storage_verified(storage_id).await?;
         let target = self.store_backend(storage_id)?;
-        c.file_body(&encoded)?;
+        c.file_body(&encoded.bytes)?;
         let permit = target.writes.acquire().await?;
         let mut operation = self.operations[1].begin();
         self.backend_puts.fetch_add(1, Ordering::Relaxed);
-        let size = encoded.len();
+        let size = encoded.bytes.len();
         #[cfg(feature = "fault-injection")]
         crate::faults::point("storage-put-permitted").await;
         let backend = if matches!(mode, ChunkWrite::Buffered) {
@@ -1894,8 +1894,9 @@ impl Storage {
         } else {
             &target.backend
         };
-        let result = self
-            .put_bytes(
+        let result = codec::transport::Members::single(
+            encoded.evidence,
+            self.put_bytes(
                 &target,
                 backend.clone(),
                 if matches!(mode, ChunkWrite::New) {
@@ -1904,10 +1905,11 @@ impl Storage {
                     None
                 },
                 self.path_for(storage_id, c.address())?,
-                Bytes::from(encoded),
+                encoded.bytes,
                 permit,
-            )
-            .await;
+            ),
+        )
+        .await;
         operation.finish(result.is_err());
         result?;
         self.operations[1].bytes(size as u64);
@@ -2724,7 +2726,13 @@ impl Storage {
         Ok(Some(codec::typed_nonce(created_at, id, type_tag)?.to_vec()))
     }
 
-    pub async fn put_path_for(&self, storage_id: Uuid, path: &Path, data: Vec<u8>) -> Result<()> {
+    pub async fn put_path_for(
+        &self,
+        storage_id: Uuid,
+        path: &Path,
+        data: impl Into<Bytes>,
+    ) -> Result<()> {
+        let data = data.into();
         self.ensure_storage_verified(storage_id).await?;
         let target = self.store_backend(storage_id)?;
         let _permit = target.writes.acquire().await?;

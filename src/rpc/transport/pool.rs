@@ -541,6 +541,8 @@ impl Pool {
             "node_id":key.node,"generation":key.generation,"lane":if key.lane==0 {"control"} else {"data"},
             "connections":g.sockets().filter(|s| !s.is_closed()).count(),"target":g.target,
             "in_flight":g.sockets().map(Connection::in_flight).sum::<usize>(),
+            "ciphertext_sent_bytes":g.sockets().map(|c|c.ciphertext_bytes().0).sum::<u64>(),
+            "ciphertext_received_bytes":g.sockets().map(|c|c.ciphertext_bytes().1).sum::<u64>(),
             "rtt_p95_us":g.p95(), "congestion":g.sockets().filter_map(|s|s.congestion.as_deref()).collect::<std::collections::BTreeSet<_>>()
         })).collect();
         serde_json::json!(rows)

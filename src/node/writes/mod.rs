@@ -1410,7 +1410,7 @@ impl Writes {
                                 let priority = crate::storage::resource_gate::PRIORITY
                                     .try_with(|priority| *priority)
                                     .unwrap_or(crate::storage::resource_gate::FOREGROUND);
-                                let (body, digest, fill) =
+                                let (body, digest, fill, evidence) =
                                     tokio::task::spawn_blocking(move || -> Result<_> {
                                         let _cpu = cpu;
                                         #[cfg(feature = "fault-injection")]
@@ -1428,7 +1428,12 @@ impl Writes {
                                                     &profile,
                                                 )
                                             });
-                                        let bytes = codec::seal(&chunk, bytes, keys.as_ref())?;
+                                        let sealed = codec::transport::Encoded::seal(
+                                            &chunk,
+                                            bytes,
+                                            keys.as_ref(),
+                                        )?;
+                                        let bytes = sealed.bytes;
                                         let digest = blake3::hash(&bytes).as_bytes().to_vec();
                                         Ok((
                                             Upload {
@@ -1439,18 +1444,23 @@ impl Writes {
                                             },
                                             digest,
                                             fill,
+                                            sealed.evidence,
                                         ))
                                     })
                                     .await??;
                                 let path = crate::storage::location::Layout::S3.chunk(location);
                                 let payload = Bytes::from_owner(body).into();
-                                if repair {
-                                    backend.store.verify().await?;
-                                    backend.store.backend.put(&path, payload).await?;
-                                } else {
-                                    backend.store.ensure_verified().await?;
-                                    backend.store.put_new(&path, payload).await?;
-                                }
+                                codec::transport::Members::single(evidence, async {
+                                    if repair {
+                                        backend.store.verify().await?;
+                                        backend.store.backend.put(&path, payload).await?;
+                                    } else {
+                                        backend.store.ensure_verified().await?;
+                                        backend.store.put_new(&path, payload).await?;
+                                    }
+                                    Ok::<_, anyhow::Error>(())
+                                })
+                                .await?;
                                 Ok::<_, anyhow::Error>((
                                     wire::EncodedChunk {
                                         chunk_id: id.to_string(),
