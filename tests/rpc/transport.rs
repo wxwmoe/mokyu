@@ -18,6 +18,9 @@ mod session;
 #[path = "work.rs"]
 mod work;
 
+#[path = "routing.rs"]
+mod regional;
+
 #[path = "rotation.rs"]
 mod rotation;
 
@@ -157,24 +160,26 @@ impl Drop for Controls {
     }
 }
 
+fn routing_identity(role: &str, deployment: Uuid, key: &Key) -> Result<IdentityFile> {
+    IdentityFile::issue(
+        &NodeState {
+            format: 1,
+            deployment_id: deployment,
+            node_id: Uuid::new_v4(),
+            role: role.to_owned(),
+            credential_generation: 1,
+            credential: credential()?,
+        },
+        key,
+    )
+}
+
 #[tokio::test]
 async fn node_rpc_waits_for_cooling_address() -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let deployment = Uuid::new_v4();
     let key = Key::new("aes-256-gcm", [31; 32])?;
-    let file = |role: &str| -> Result<IdentityFile> {
-        IdentityFile::issue(
-            &NodeState {
-                format: 1,
-                deployment_id: deployment,
-                node_id: Uuid::new_v4(),
-                role: role.to_owned(),
-                credential_generation: 1,
-                credential: credential()?,
-            },
-            &key,
-        )
-    };
+    let file = |role: &str| routing_identity(role, deployment, &key);
     let mut members = Vec::new();
     for port in [9003, 9004] {
         members.push(Endpoint {
@@ -190,7 +195,7 @@ async fn node_rpc_waits_for_cooling_address() -> Result<()> {
     let excluded = HashSet::from([peers[0].address]);
     let retry_at = Instant::now() + Duration::from_millis(150);
     peers[1].health.lock().unwrap().retry_at = retry_at;
-    let waiting = client.select(&excluded);
+    let waiting = client.select(&excluded, Request::Session, false);
     tokio::pin!(waiting);
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut waiting)
@@ -198,11 +203,11 @@ async fn node_rpc_waits_for_cooling_address() -> Result<()> {
             .is_err()
     );
     let selected = tokio::time::timeout(Duration::from_secs(1), waiting).await??;
-    assert_eq!(selected.address, peers[1].address);
+    assert_eq!(selected.0.address, peers[1].address);
     assert!(Instant::now() >= retry_at);
 
     peers[1].health.lock().unwrap().retry_at = Instant::now() + Duration::from_secs(30);
-    let waiting = client.select(&excluded);
+    let waiting = client.select(&excluded, Request::Session, false);
     tokio::pin!(waiting);
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut waiting)
@@ -211,15 +216,18 @@ async fn node_rpc_waits_for_cooling_address() -> Result<()> {
     );
     peers[1].succeeded();
     let selected = tokio::time::timeout(Duration::from_millis(500), waiting).await??;
-    assert_eq!(selected.address, peers[1].address);
+    assert_eq!(selected.0.address, peers[1].address);
 
     let excluded = peers.iter().map(|peer| peer.address).collect();
     assert_eq!(
-        tokio::time::timeout(Duration::from_millis(50), client.select(&excluded))
-            .await?
-            .err()
-            .unwrap()
-            .code(),
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            client.select(&excluded, Request::Session, false)
+        )
+        .await?
+        .err()
+        .unwrap()
+        .code(),
         Code::Unavailable
     );
     Ok(())

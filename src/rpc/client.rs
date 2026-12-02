@@ -24,6 +24,10 @@ use tokio::{
 use tonic::Status;
 use uuid::Uuid;
 
+mod adaptive;
+mod routing;
+use routing::{Reason, Request};
+
 const DEADLINE: Duration = Duration::from_secs(15);
 const ATTEMPT: Duration = Duration::from_secs(5);
 
@@ -59,6 +63,9 @@ impl UnaryPath {
 
 struct Peer {
     address: Uuid,
+    affinity: u64,
+    samples: Mutex<[adaptive::Samples; 2]>,
+    unary_attempts: AtomicU64,
     endpoint: Endpoint,
     route: Mutex<UnaryPath>,
     health: Mutex<Health>,
@@ -92,11 +99,14 @@ pub(crate) struct Client {
     pub(crate) node_pool: std::sync::OnceLock<Arc<super::transport::pool::Pool>>,
     region: Option<String>,
     node_url: Option<String>,
-    active_session: Mutex<Option<(String, Uuid, std::sync::Weak<Mutex<Path>>)>>,
+    active_session: Mutex<Option<(String, Uuid, Reason, std::sync::Weak<Mutex<Path>>)>>,
     pub(crate) file: IdentityFile,
     pub(crate) discovery: Arc<Discovery>,
     addresses: AsyncMutex<Addresses>,
     cursor: AtomicU64,
+    method_cursors: [AtomicU64; 2],
+    preferences: [Mutex<adaptive::Preference>; 2],
+    last_calls: Mutex<[Option<(Uuid, Reason)>; 2]>,
     requests: Semaphore,
     metrics: Arc<super::metrics::Metrics>,
 }
@@ -125,6 +135,9 @@ impl Client {
                 peers: Vec::new(),
                 refresh_at: now,
             }),
+            method_cursors: Default::default(),
+            preferences: Default::default(),
+            last_calls: Default::default(),
             cursor: AtomicU64::new(u64::from_le_bytes(
                 Uuid::new_v4().as_bytes()[..8].try_into().unwrap(),
             )),
@@ -211,6 +224,12 @@ impl Client {
                         }
                         next.push(Arc::new(Peer {
                             address: endpoint.certificate.claims.node_id,
+                            affinity: routing::affinity(
+                                self.identity.node_id,
+                                endpoint.certificate.claims.node_id,
+                            ),
+                            samples: Default::default(),
+                            unary_attempts: Default::default(),
                             endpoint,
                             route: Default::default(),
                             statistics: Default::default(),
@@ -283,23 +302,65 @@ impl Client {
         Ok(conn)
     }
 
-    async fn select(&self, excluded: &HashSet<Uuid>) -> Result<Arc<Peer>, Status> {
+    async fn select(
+        &self,
+        excluded: &HashSet<Uuid>,
+        request: Request,
+        reserve_remote: bool,
+    ) -> Result<(Arc<Peer>, Reason), Status> {
         loop {
             let peers = self.peers().await?;
-            let cursor = self.cursor.fetch_add(1, Ordering::Relaxed);
+            let region = self.region.as_deref().filter(|value| !value.is_empty());
             let now = Instant::now();
             let mut next_retry: Option<Instant> = None;
-            for offset in 0..peers.len() {
-                let peer =
-                    &peers[(cursor.wrapping_add(offset as u64) % peers.len() as u64) as usize];
+            let mut ready = Vec::with_capacity(peers.len());
+            let mut has_local = false;
+            for peer in &peers {
+                has_local |= region.is_some() && region == peer.endpoint.region.as_deref();
                 if excluded.contains(&peer.address) {
                     continue;
                 }
                 let retry_at = peer.health.lock().unwrap().retry_at;
                 if retry_at <= now {
-                    return Ok(peer.clone());
+                    ready.push(peer);
+                } else {
+                    next_retry = Some(next_retry.map_or(retry_at, |next| next.min(retry_at)));
                 }
-                next_retry = Some(next_retry.map_or(retry_at, |next| next.min(retry_at)));
+            }
+            let method = match request {
+                Request::Unary(method) if has_local => adaptive::index(method),
+                _ => None,
+            };
+            // A repeated sequence of operations must give each method a sample on each local control.
+            let cursor = method
+                .map_or(&self.cursor, |i| &self.method_cursors[i])
+                .fetch_add(1, Ordering::Relaxed);
+            let preference = match (method, region) {
+                (Some(index), Some(region)) if excluded.is_empty() => self.preferences[index]
+                    .lock()
+                    .unwrap()
+                    .choose(&ready, region, index, now),
+                _ => None,
+            };
+            if let Some((peer, reason)) = preference.or_else(|| {
+                routing::choose(
+                    &ready,
+                    region,
+                    has_local,
+                    peers.len(),
+                    request,
+                    cursor,
+                    reserve_remote,
+                )
+            }) {
+                let mut health = peer.health.lock().unwrap();
+                if health.retry_at > now {
+                    continue;
+                }
+                if health.failures > 0 {
+                    health.retry_at = now + ATTEMPT;
+                }
+                return Ok((peer.clone(), reason));
             }
             let Some(next_retry) = next_retry else {
                 return Err(Status::unavailable(
@@ -835,23 +896,40 @@ impl Client {
             let mut failures = 0;
             let mut attempts = 0;
             loop {
-                let peer = match self.select(&excluded).await {
-                    Ok(peer) => peer,
-                    Err(error) => return Err(error),
-                };
+                let (peer, reason) = self.select(&excluded, Request::Unary(method), failures >= 2).await?;
                 excluded.insert(peer.address);
                 let started = Instant::now();
+                peer.unary_attempts.fetch_add(1, Ordering::Relaxed);
                 let mut measured = self.metrics.attempt(&peer.statistics, attempts > 0);
                 attempts += 1;
                 let attempt = deadline.min(Instant::now() + ATTEMPT);
                 let result = tokio::time::timeout_at(attempt, async {
-                    let conn=self.connection(&peer).await?;
-                    let wide=method==wire::NodeMethod::NodeStorageAdvanceWindow && peer.route.lock().unwrap().latency.as_ref()
-                        .is_some_and(|l|l.measured(Instant::now()) && l.policy(Instant::now())==Policy::Coalesced);
-                    if let Some(id)=trace {tracing::trace!(target:"mokyu::rpc::timing",%id,?method,control=%peer.address,attempts,bytes,"sending unary");}
-                    let reply:O=control::call(&conn,method,&input,Some(u8::from(wide))).await?;
-                    self.observe_unary(&peer,&conn);
-                    if let Some(id)=trace {tracing::trace!(target:"mokyu::rpc::timing",%id,?method,control=%peer.address,bytes=reply.encoded_len(),elapsed_us=started.elapsed().as_micros() as u64,"received unary");}
+                    let conn = self.connection(&peer).await?;
+                    let wide = method == wire::NodeMethod::NodeStorageAdvanceWindow
+                        && peer.route.lock().unwrap().latency.as_ref().is_some_and(|path| {
+                            let now = Instant::now();
+                            path.measured(now) && path.policy(now) == Policy::Coalesced
+                        });
+                    if let Some(id) = trace {
+                        tracing::trace!(target: "mokyu::rpc::timing", %id, ?method, control = %peer.address, attempts, bytes, "sending unary");
+                    }
+                    let index = adaptive::index(method);
+                    let sample = if attempts == 1 && !matches!(reason, Reason::Balanced | Reason::OnlyControl) {
+                        index.map(|index| (index, Instant::now()))
+                    } else {
+                        None
+                    };
+                    let reply: O = control::call(&conn, method, &input, Some(u8::from(wide))).await?;
+                    if let Some((index, start)) = sample {
+                        peer.samples.lock().unwrap()[index].record(Instant::now(), start.elapsed());
+                    }
+                    if let Some(index) = index {
+                        self.last_calls.lock().unwrap()[index] = Some((peer.address, reason));
+                    }
+                    self.observe_unary(&peer, &conn);
+                    if let Some(id) = trace {
+                        tracing::trace!(target: "mokyu::rpc::timing", %id, ?method, control = %peer.address, bytes = reply.encoded_len(), elapsed_us = started.elapsed().as_micros() as u64, "received unary");
+                    }
                     Ok(reply)
                 })
                 .await
@@ -882,7 +960,11 @@ impl Client {
                         if failures>=3 {return Err(error);}
                         if self.peers().await?.iter().all(|p|excluded.contains(&p.address)) { excluded.clear(); }
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        // An application rejection still proves that the control answered.
+                        peer.succeeded();
+                        return Err(error);
+                    }
                 }
             }
         })
@@ -944,7 +1026,9 @@ impl Client {
             let mut excluded = HashSet::new();
             let mut last = Status::unavailable("control is unavailable");
             for attempt in 0..3 {
-                let peer = self.select(&excluded).await?;
+                let (peer, reason) = self
+                    .select(&excluded, Request::Session, attempt == 2)
+                    .await?;
                 excluded.insert(peer.address);
                 let mut measured = self.metrics.attempt(&peer.statistics, attempt > 0);
                 let started = Instant::now();
@@ -994,8 +1078,12 @@ impl Client {
                         Policy::initial(self.region.as_deref(), welcome.region.as_deref()),
                         Instant::now(),
                     )));
-                    *self.active_session.lock().unwrap() =
-                        Some((peer.endpoint.url.clone(), id, Arc::downgrade(&latency)));
+                    *self.active_session.lock().unwrap() = Some((
+                        peer.endpoint.url.clone(),
+                        id,
+                        reason,
+                        Arc::downgrade(&latency),
+                    ));
                     let valid_until = lease_deadline(started, welcome.valid_for_ms)?;
                     Ok(Session {
                         peer: peer.address,
@@ -1053,10 +1141,17 @@ impl Client {
         if let Some(pool) = self.node_pool.get() {
             value["transport"] = serde_json::json!(pool.statistics());
         }
-        value["session_path"] = self.active_session.lock().unwrap().as_ref().and_then(|(address,control,path)| {
+        value["session_path"] = self.active_session.lock().unwrap().as_ref().and_then(|(address,control,reason,path)| {
             let state = path.upgrade()?;
-            Some(serde_json::json!({"address":address,"control_id":control,"latency":state.lock().unwrap().snapshot()}))
+            Some(serde_json::json!({"address":address,"control_id":control,"reason":reason,"latency":state.lock().unwrap().snapshot()}))
         }).unwrap_or_default();
+        let last = self.last_calls.lock().unwrap();
+        let describe = |route: Option<(Uuid, Reason)>| {
+            route.map(|(id, reason)| serde_json::json!({"control_id":id,"reason":reason}))
+        };
+        value["last_calls"] =
+            serde_json::json!({"open_read":describe(last[0]),"publish_write":describe(last[1])});
+        drop(last);
         value["peers"] =
             self.addresses
                 .try_lock()
@@ -1065,7 +1160,7 @@ impl Client {
                     addresses.peers.iter().map(|peer| {
                 let state = peer.statistics.snapshot();
                 let route = peer.route.lock().unwrap();
-                serde_json::json!({"address": peer.endpoint.url, "control_id": route.control, "variable":route.variable,"latency":route.latency.as_ref().map(Path::snapshot), "attempts": state["started"],
+                serde_json::json!({"address": peer.endpoint.url, "node_id": peer.address, "control_id": route.control, "region": peer.endpoint.region, "unary_attempts":peer.unary_attempts.load(Ordering::Relaxed), "variable":route.variable,"latency":route.latency.as_ref().map(Path::snapshot), "attempts": state["started"],
                     "failed": state["failed"], "canceled": state["canceled"],
                     "duration_ms": state["duration_ms"]})
             }).collect::<Vec<_>>()
