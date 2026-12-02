@@ -20,6 +20,7 @@ use tonic::Status;
 #[derive(Clone)]
 pub(crate) enum Services {
     None,
+    Relay(Arc<super::relay::Relay>),
     Storage(Arc<crate::node::storage::server::Service>),
     Data {
         relay: Arc<crate::storage::relay::receiver::Receiver>,
@@ -45,8 +46,14 @@ pub(crate) async fn run(
         Some(client.discovery.as_ref()),
     );
     tokio::pin!(monitor);
-    let file = Arc::new(file);
-    let listener = if file.certificate.claims.role == "worker" {
+    let hosts = instance.hosts.watch();
+    tokio::pin!(hosts);
+    let directory = client
+        .discovery
+        .follow(&file, &pool, instance.region.as_deref());
+    tokio::pin!(directory);
+    let file = Arc::new(file.clone());
+    let listener = if file.certificate.claims.role == "worker" && instance.listen_node.is_none() {
         None
     } else {
         let listener = TcpListener::bind(directory::listen(instance)?)
@@ -61,16 +68,18 @@ pub(crate) async fn run(
     loop {
         tokio::select! {
             result = &mut monitor => return result,
+            _ = &mut hosts => unreachable!(),
+            _ = &mut directory => unreachable!(),
             _ = maintenance.tick() => pool.maintain(),
             Some(call) = calls.control.recv() => { tasks.spawn(handle(services.clone(),call)); }
             Some(call) = calls.data.recv() => { tasks.spawn(handle(services.clone(),call)); }
             socket = async { listener.as_ref().unwrap().accept().await }, if listener.is_some() => {
                 let (socket,_) = socket?;
                 let Ok(permit) = permits.clone().try_acquire_owned() else { continue; };
-                let (file,client,pool) = (file.clone(),client.clone(),pool.clone());
+                let (file,client,pool,services) = (file.clone(),client.clone(),pool.clone(),services.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
-                    if let Err(error) = accept(socket,&file,&client,&pool).await {
+                    if let Err(error) = accept(socket,&file,&client,&pool,&services).await {
                         tracing::debug!(%error,"node connection refused");
                     }
                 });
@@ -85,8 +94,34 @@ async fn accept(
     file: &IdentityFile,
     client: &Client,
     pool: &Arc<Pool>,
+    services: &Services,
 ) -> Result<()> {
     let link = noise::accept(socket, file).await?;
+    if !link.pooled
+        && let Services::Relay(relay) = services
+    {
+        ensure!(
+            link.lane == noise::Lane::Control,
+            "directory lookup requires the control lane"
+        );
+        let caller = link.peer.clone();
+        let (_connection, mut incoming) = super::connection::Connection::start(link, false, 1);
+        if let Ok(Some(mut stream)) =
+            tokio::time::timeout(Duration::from_secs(5), incoming.recv()).await
+        {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let method = control::read_method(&mut stream).await?;
+                ensure!(
+                    method == wire::NodeMethod::NodeIdentityDirectory,
+                    "unsupported standalone relay call"
+                );
+                relay.directory(&caller, method, &mut stream).await?;
+                anyhow::Ok(())
+            })
+            .await??;
+        }
+        return Ok(());
+    }
     ensure!(link.pooled, "native session required");
     if matches!(link.peer.claims.role.as_str(), "control" | "single_control") {
         let controls = client.discovery.controls(file, false).await?;
@@ -116,6 +151,15 @@ pub(crate) async fn handle(services: Services, mut call: Call) {
     };
     let method = NodeMethod::try_from(i32::from(number)).ok();
     let result = match (services, method) {
+        (Services::Relay(relay), Some(NodeMethod::NodeIdentityTunnel)) => {
+            return relay.serve(call).await;
+        }
+        (
+            Services::Relay(relay),
+            Some(method @ (NodeMethod::NodeIdentityDirectory | NodeMethod::NodeIdentityFollow)),
+        ) if call.lane == noise::Lane::Control => {
+            relay.directory(&call.peer, method, &mut call.stream).await
+        }
         (_, Some(NodeMethod::NodeTransportEcho)) => {
             tokio::time::timeout(Duration::from_secs(10), echo(&mut call.stream))
                 .await

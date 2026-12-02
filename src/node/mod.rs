@@ -128,6 +128,7 @@ pub(crate) struct NodeContext {
     pub(crate) statistics: crate::status::stats::Statistics,
     io: Arc<io::Io>,
     cache_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub(crate) relay_tunnels: std::sync::atomic::AtomicUsize,
     handoff_checked: std::sync::atomic::AtomicU64,
     foreground: Mutex<std::sync::Weak<reads::Reads>>,
     pub(crate) serving: AtomicBool,
@@ -146,7 +147,8 @@ impl NodeContext {
                 .await?
                 .context("node.json is required; provision this node on control first")?;
         ensure!(
-            identity.certificate.claims.role == role && matches!(role, "data" | "worker" | "node"),
+            identity.certificate.claims.role == role
+                && matches!(role, "data" | "worker" | "node" | "relay"),
             "node identity does not match process role"
         );
         let client = Client::new(
@@ -157,6 +159,7 @@ impl NodeContext {
                 .context("control_url is required")?,
             &config.instance.data_path,
             identity,
+            config.instance.hosts.clone(),
         )?;
         let client = Arc::new(
             client
@@ -180,6 +183,7 @@ impl NodeContext {
             statistics: crate::status::stats::Statistics::default(),
             io: Arc::new(io::Io::default()),
             cache_epoch: Arc::default(),
+            relay_tunnels: Default::default(),
             handoff_checked: Default::default(),
             foreground: Mutex::default(),
             serving: AtomicBool::new(false),

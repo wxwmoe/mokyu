@@ -259,6 +259,13 @@ impl crate::model::cluster::NodeSessions for Backend {
     async fn control_directory(&self) -> Result<Vec<(i64, Option<String>)>> {
         Ok(super::control_directory().fetch_all(&self.pool).await?)
     }
+    async fn directory_revision(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT node_directory_revision FROM mokyu_meta WHERE singleton")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
     async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>> {
         super::registered_endpoint(self, id).await
     }

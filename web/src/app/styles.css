@@ -779,6 +779,7 @@ body { background: radial-gradient(ellipse at 85% 0%, color-mix(in srgb, var(--r
 .node-state[data-tone='gray'] { color: var(--gray); background: var(--gray-soft); }
 .node-detail-status { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; align-items: center; }
 .node-detail-section { margin-top: 24px; }
+.node-connection .facts { grid-template-columns: fit-content(46%) minmax(0, 1fr); }
 .node-handoff { padding: 16px; border: 1px solid var(--line-soft); border-radius: 12px; }
 .node-handoff h3 { justify-content: space-between; }
 .node-handoff .field-help { margin: 0; }

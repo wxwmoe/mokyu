@@ -123,7 +123,7 @@ pub(crate) fn validate_runtime(instance: &Instance, runtime: &RuntimeSettings) -
     for listen in [
         &instance.listen_s3,
         &instance.listen_web,
-        &instance.listen_control,
+        &instance.listen_mgmt,
     ] {
         listen
             .parse::<std::net::SocketAddr>()
@@ -131,8 +131,8 @@ pub(crate) fn validate_runtime(instance: &Instance, runtime: &RuntimeSettings) -
     }
     ensure!(
         instance.listen_s3 != instance.listen_web
-            && instance.listen_s3 != instance.listen_control
-            && instance.listen_web != instance.listen_control,
+            && instance.listen_s3 != instance.listen_mgmt
+            && instance.listen_web != instance.listen_mgmt,
         "listeners must be distinct"
     );
     for value in [
@@ -266,7 +266,7 @@ impl Config {
         }
         ensure!(
             c.instance.control_url.is_none(),
-            "control_url is only valid for data, worker or node configuration"
+            "instance.control_url is only valid for remote nodes"
         );
         Ok(())
     }

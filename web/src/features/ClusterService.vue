@@ -30,15 +30,21 @@ const detail = useQuery({ queryKey: ['cluster-node-status', selected], enabled: 
 const runtime = useQuery({ queryKey: ['runtime-insights'], queryFn: ({ signal }) => api<Runtime>('/api/v1/usage/runtime', { signal }), refetchInterval: 15_000 })
 const history = useQuery({ queryKey: ['cluster-node-runtime', selected], enabled: computed(() => !!selected.value), queryFn: ({ signal }) => api<components['schemas']['NodeRuntime']>(`/api/v1/cluster/nodes/${encodeURIComponent(selected.value)}/runtime`, { signal }), refetchInterval: () => selected.value ? 30_000 : false })
 const nodeRequests = computed(() => (history.data.value?.history || []).map((p, i, all) => { const before = all[i - 1], seconds = before ? p.uptime_seconds - before.uptime_seconds : 0; return { at: p.received_at, epoch: p.boot_id, value: before?.boot_id === p.boot_id && seconds > 0 && seconds <= p.interval_seconds * 3 && Number(p.point.requests) >= Number(before.point.requests) ? (Number(p.point.requests) - Number(before.point.requests)) / seconds : null } }))
-type ControlRoute = { control_id: string; reason: string }
+type ControlRoute = { ingress_id?: string; control_id: string; reason: string; probes?: { ingress_rtt_us?: number | null; executor_rtt_us?: number | null } }
 type ControlPeer = { node_id: string; region?: string; unary_attempts: number }
-type RpcRoutes = { session_path?: ControlRoute | null; last_calls?: { open_read?: ControlRoute | null; publish_write?: ControlRoute | null }; peers?: ControlPeer[] | null }
+type RpcRoutes = { directory_revision?: number; session_path?: ControlRoute | null; last_calls?: { open_read?: ControlRoute | null; publish_write?: ControlRoute | null }; peers?: ControlPeer[] | null }
 type Snapshot = { rpc?: RpcRoutes; control_operations?: number; work?: string; runtime?: { started_at: string; uptime_seconds: number; http: Record<string, { active: number; started: number; failed: number }> }; process_memory?: { rss_bytes: number | null }; db_pool_idle?: number; db_pool_size?: number; cache?: Record<string, number>; response_cache?: Record<string, unknown>; compression?: Record<string, unknown>; read_replica?: Record<string, unknown> | null; io?: { backend_queues: Record<string, { running: number; limit: number; queued: Record<string, number>; oldest_wait_seconds: number }> } }
 const snapshot = computed(() => detail.data.value?.status as Snapshot | null)
 const connection = computed(() => detail.data.value?.connection)
 const transport = computed(() => detail.data.value?.transport)
 const peerNames = computed(() => new Map(nodes.data.value?.items.map(node => [node.id, node.name])))
 const routes = computed(() => snapshot.value?.rpc)
+function routeName(route: ControlRoute) {
+  const name = (id: string) => peerNames.value.get(id) || id
+  return route.ingress_id && route.ingress_id !== route.control_id
+    ? t('nodeRouteVia', { ingress: name(route.ingress_id), executor: name(route.control_id) })
+    : name(route.control_id)
+}
 const destinations = computed(() => (routes.value?.peers || []).filter(peer => peer.unary_attempts > 0))
 const recentCalls = computed(() => [
   { label: 'nodeRouteRead', route: routes.value?.last_calls?.open_read },
@@ -64,11 +70,11 @@ const total = computed(() => counts.value.filter(row => row.contact !== 'release
 const online = computed(() => counts.value.filter(row => row.contact === 'online').reduce((sum, row) => sum + Number(row.count), 0))
 const pending = computed(() => counts.value.filter(row => row.contact !== 'released' && row.configuration === 'restart_required').reduce((sum, row) => sum + Number(row.count), 0))
 const unknown = computed(() => counts.value.filter(row => row.contact !== 'released' && row.configuration === 'unknown').reduce((sum, row) => sum + Number(row.count), 0))
-const roles = computed(() => ['control', 'data', 'worker', 'storage'].map(role => ({
+const roles = computed(() => ['control', 'relay', 'data', 'worker', 'storage'].map(role => ({
   role,
   count: counts.value.filter(row => row.contact !== 'released' && nodeRoles(row.role).includes(role)).reduce((sum, row) => sum + Number(row.count), 0),
 })))
-const roleOptions = computed(() => [{ value: '', label: t('clusterAllRoles') }, ...['control', 'data', 'worker', 'node', 'storage'].map(value => ({ value, label: t('nodeRole_' + value) }))])
+const roleOptions = computed(() => [{ value: '', label: t('clusterAllRoles') }, ...['control', 'relay', 'data', 'worker', 'node', 'storage'].map(value => ({ value, label: t('nodeRole_' + value) }))])
 const contactOptions = computed(() => [{ value: '', label: t('clusterAllContacts') }, ...['online', 'unresponsive', 'not_reported', 'released'].map(value => ({ value, label: t('nodeState_' + value) }))])
 const workOptions = computed(() => [{ value: '', label: t('clusterAllWork') }, ...['normal', 'starting', 'maintenance', 'restricted', 'recovery', 'unknown'].map(value => ({ value, label: t('nodeState_' + value) }))])
 const available = computed(() => counts.value.filter(row => row.contact === 'online' && row.work === 'normal').reduce((sum, row) => sum + Number(row.count), 0))
@@ -86,7 +92,7 @@ function refresh() { void overview.refetch(); void nodes.refetch(); void runtime
     <p v-if="overview.data.value.remote_work && !overview.data.value.ready_workers">{{ t('singleControlWaiting') }}</p>
   </section>
   <div class="service-metrics cluster-summary">
-    <section class="surface service-metric sky"><Network :size="25" /><span>{{ t('clusterNodesOnline') }}</span><strong>{{ online }} / {{ total }}</strong><small>{{ t('clusterAvailable', { count: available }) }}</small><small>{{ t('clusterContactHint') }}</small></section>
+    <section class="surface service-metric sky"><Network :size="25" /><span>{{ t('clusterNodesOnline') }}</span><strong>{{ online }} / {{ total }}</strong><small>{{ t('clusterAvailable', { count: available }) }}</small><small v-if="overview.data.value && counts.some(row => row.role === 'relay' && row.contact !== 'released')">{{ t('clusterReadyControls', { full: overview.data.value.ready_controls, relays: overview.data.value.ready_relays }) }}</small><small>{{ t('clusterContactHint') }}</small></section>
     <section class="surface service-metric lilac"><HeartPulse :size="25" /><span>{{ t('clusterRoles') }}</span><div class="cluster-role-counts"><span v-for="{ role, count } in roles" :key="role">{{ t(role === 'storage' ? 'clusterRoleStorage' : 'nodeRole_' + role) }} <strong>{{ overview.data.value ? count : '—' }}</strong></span></div><small>{{ t('clusterRolesHint') }}</small></section>
     <section class="surface service-metric mint"><Settings2 :size="25" /><span>{{ t('clusterConfiguration') }}</span><strong>{{ !overview.data.value || !total ? t('nodeState_unknown') : pending ? t('clusterPending', { count: pending }) : unknown ? t('clusterUnknown', { count: unknown }) : t('clusterValuesApplied') }}</strong><RouterLink class="text-button" to="/runtime-config">{{ t('clusterDeploymentSettings') }}<ArrowUpRight :size="15" /></RouterLink></section>
   </div>
@@ -127,16 +133,20 @@ function refresh() { void overview.refetch(); void nodes.refetch(); void runtime
         <dl class="facts">
           <dt>{{ t('nodeConnectionState') }}</dt><dd><span class="badge node-state" :data-tone="nodeTone(connection.phase)">{{ connectionPhase }}</span></dd>
           <dt>{{ t('nodeControlAddress') }}</dt><dd>{{ connection.control.url }}</dd>
+          <template v-if="routes?.session_path?.ingress_id && routes.session_path.ingress_id !== routes.session_path.control_id"><dt>{{ t('nodeRouteIngress') }}</dt><dd>{{ peerNames.get(routes.session_path.ingress_id) || routes.session_path.ingress_id }}</dd></template>
           <dt>{{ t('nodeControlInstance') }}</dt><dd :title="connection.control.id || undefined">{{ connection.control.id ? (peerNames.get(connection.control.id) || connection.control.id) : '—' }}</dd>
           <template v-if="routes?.session_path?.reason"><dt>{{ t('nodeSessionRoute') }}</dt><dd>{{ t('nodeRoute_' + routes.session_path.reason) }}</dd></template>
           <dt>{{ t('nodeControlPeer') }}</dt><dd>{{ connection.control.peer ?? '—' }}</dd>
+          <template v-if="routes?.directory_revision"><dt>{{ t('nodeDirectoryRevision') }}</dt><dd>{{ routes.directory_revision }}</dd></template>
+          <template v-if="routes?.session_path?.ingress_id !== routes?.session_path?.control_id && routes?.session_path?.probes?.ingress_rtt_us != null"><dt>{{ t('nodeIngressLatency') }}</dt><dd>{{ milliseconds(Math.round(routes.session_path.probes.ingress_rtt_us / 100) / 10) }}</dd></template>
+          <template v-if="routes?.session_path?.probes?.executor_rtt_us != null"><dt>{{ t('nodeExecutorLatency') }}</dt><dd>{{ milliseconds(Math.round(routes.session_path.probes.executor_rtt_us / 100) / 10) }}</dd></template>
           <dt>{{ t('nodeRpcLatency') }}</dt><dd>{{ milliseconds(connection.rpc.p50_ms) }} / {{ milliseconds(connection.rpc.p95_ms) }} / {{ milliseconds(connection.rpc.p99_ms) }}</dd>
           <template v-if="connection.control.last_error"><dt>{{ t('nodeLastError') }}</dt><dd>{{ connection.control.last_error }}</dd></template>
         </dl><p class="field-help">{{ t('nodeRpcCounts', { requests: connection.rpc.requests, retries: connection.rpc.retries, failures: connection.rpc.failures }) }}</p>
       </section>
       <details v-if="destinations.length" class="node-detail-section node-peer-pools node-rpc-routes">
         <summary>{{ t('nodeRpcDestinations') }}</summary>
-        <dl v-if="recentCalls.length" class="facts"><template v-for="call in recentCalls" :key="call.label"><dt>{{ t(call.label) }}</dt><dd v-if="call.route">{{ peerNames.get(call.route.control_id) || call.route.control_id }} · {{ t('nodeRoute_' + call.route.reason) }}</dd></template></dl>
+        <dl v-if="recentCalls.length" class="facts"><template v-for="call in recentCalls" :key="call.label"><dt>{{ t(call.label) }}</dt><dd v-if="call.route">{{ routeName(call.route) }} · {{ t('nodeRoute_' + call.route.reason) }}</dd></template></dl>
         <dl class="facts"><template v-for="peer in destinations" :key="peer.node_id"><dt :title="peer.node_id">{{ peerNames.get(peer.node_id) || peer.node_id }}<template v-if="peer.region"> · {{ peer.region }}</template></dt><dd>{{ t('nodeRouteAttempts', { count: peer.unary_attempts }) }}</dd></template></dl>
       </details>
       <details v-if="peerLanes.length" class="node-detail-section node-peer-pools">

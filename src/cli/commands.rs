@@ -680,7 +680,7 @@ pub enum Cluster {
     },
     Create {
         name: String,
-        #[arg(value_parser = ["data", "worker", "node", "storage"])]
+        #[arg(value_parser = ["data", "worker", "node", "storage", "relay"])]
         role: String,
     },
     Rotate {

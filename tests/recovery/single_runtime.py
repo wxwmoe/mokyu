@@ -21,7 +21,7 @@ config = tomllib.loads(path.read_text())
 data = Path(os.environ['MOKYU_TEST_DATA'])
 binary = os.environ['MOKYU_TEST_BINARY']
 command = [binary, '--config', str(path)]
-url = 'http://127.0.0.1:' + config['instance'].get('listen_control', '127.0.0.1:9002').rsplit(':', 1)[1] + '/api/v1/cli'
+url = 'http://127.0.0.1:' + config['instance'].get('listen_mgmt', '127.0.0.1:9002').rsplit(':', 1)[1] + '/api/v1/cli'
 db = psycopg.connect(Path(os.environ['MOKYU_TEST_DATABASE_FILE']).read_text(), autocommit=True)
 key = config['instance']['deployment_key']
 pid_file = Path(os.environ['MOKYU_TEST_PID_FILE'])

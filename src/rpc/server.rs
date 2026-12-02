@@ -46,8 +46,11 @@ pub(crate) async fn native(
             .transport_identity(claims, &app.secrets.credential_key)
             .await
             .map_err(|_| Status::permission_denied("node identity is inactive"))?;
-        if !matches!(node.role.as_str(), "data" | "worker" | "node" | "storage")
-            || (node.role == "storage" && !method.admits_storage())
+        if !matches!(
+            node.role.as_str(),
+            "data" | "worker" | "node" | "storage" | "relay"
+        ) || (node.role == "storage" && !method.admits_storage())
+            || (node.role == "relay" && !method.admits_relay())
         {
             return Err(Status::permission_denied(
                 "role cannot use this control method",
@@ -1270,6 +1273,11 @@ impl NodeControl for Service {
         let input = request.into_inner();
         let id = Uuid::parse_str(&input.node_id)
             .map_err(|_| Status::invalid_argument("invalid peer identity"))?;
+        if caller.role == "relay" && input.certificate_json.is_empty() {
+            return Err(Status::permission_denied(
+                "relays validate presented identities",
+            ));
+        }
         if !input.certificate_json.is_empty() {
             let certificate: crate::cluster::certificate::Certificate =
                 serde_json::from_slice(&input.certificate_json)
@@ -1567,6 +1575,11 @@ impl Service {
             crate::config::storage::label(region, "region")
                 .map_err(|_| Status::invalid_argument("invalid node region"))?;
         }
+        if !(500..=5000).contains(&hello.probe_interval_ms) {
+            return Err(Status::invalid_argument("invalid node probe interval"));
+        }
+        let local = hello.region.is_some() && hello.region == self.app.config.instance.region;
+        let probe_interval_ms = hello.probe_interval_ms.max(if local { 500 } else { 1000 });
         if hello.previous_epoch > i64::MAX as u64 {
             return Err(Status::invalid_argument("invalid node epoch"));
         }
@@ -1622,7 +1635,7 @@ impl Service {
             let epoch = snapshot.epoch;
             yield wire::SessionReply { message: Some(wire::session_reply::Message::Welcome(wire::Welcome {
                 run: Some(wire::Run { boot_id: run.boot.to_string(), fence: run.fence.to_string() }),
-                epoch: epoch as u64, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)), control_id, region: app.config.instance.region.clone(), probe_ticket:probe_ticket(), control_time_us:chrono::Utc::now().timestamp_micros(),
+                probe_interval_ms, epoch: epoch as u64, valid_for_ms: snapshot.valid_for_ms as u64, state: Some(state(&snapshot)), control_id, region: app.config.instance.region.clone(), probe_ticket:probe_ticket(), control_time_us:chrono::Utc::now().timestamp_micros(),
             })) };
             let mut hints = crate::cluster::notifications::Hints::default();
             let mut schedule = super::notifications::HintSchedule::default();

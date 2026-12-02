@@ -1,5 +1,5 @@
 # For the primary in single or single_control mode, or for `mokyu control`.
-# Data and worker use config.node.example.toml.
+# Data, worker, combined nodes, and relays use config.node.example.toml.
 [database]
 type = "postgres" # postgres | mysql | sqlite
 host = "postgres"
@@ -24,9 +24,9 @@ ssl_mode = "prefer"
 #password_file = "secrets/replica-password"
 
 [instance]
-# Required in single_control and cluster modes. Other nodes dial this TCP address.
+# Required in single_control and cluster modes. Other nodes use this address to connect.
 #node_url = "tcp://control-1.internal.example:9003"
-#listen_node = "0.0.0.0:9003"
+#node_hosts = "/config/hosts"
 # Generate once with `mokyu tool keygen`; keep it on single/control only.
 deployment_key = "REPLACE_WITH_MOKYU_TOOL_KEYGEN_OUTPUT"
 # Control must set a unique name; the single container defaults to `single`.
@@ -34,9 +34,10 @@ deployment_key = "REPLACE_WITH_MOKYU_TOOL_KEYGEN_OUTPUT"
 #region = "dc-1" # Instance topology; independent of S3 bucket regions.
 
 # Listeners
-listen_control = "0.0.0.0:9002"
-listen_web = "0.0.0.0:9001"
 listen_s3 = "0.0.0.0:9000"
+listen_web = "0.0.0.0:9001"
+listen_mgmt = "0.0.0.0:9002"
+#listen_node = "0.0.0.0:9003"
 
 # Local directories
 data_path = "/data"

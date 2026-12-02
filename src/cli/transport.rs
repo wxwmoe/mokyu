@@ -77,9 +77,9 @@ pub(super) fn cli_target(explicit: Option<&Path>) -> Result<CliTarget> {
         crate::runtime::testing::cli_instance(&text)?
     };
     let control: std::net::SocketAddr = instance
-        .listen_control
+        .listen_mgmt
         .parse()
-        .context("invalid control listener")?;
+        .context("invalid instance.listen_mgmt")?;
     let auth = credentials(&instance);
     Ok(CliTarget {
         base: format!("http://127.0.0.1:{}", control.port()),
@@ -126,7 +126,7 @@ mod tests {
         std::fs::create_dir(&directory)?;
         let path = directory.join("config.toml");
         let value = format!(
-            "[instance]\ncontrol_url='https://control.example'\nlisten_control='0.0.0.0:19002'\ndata_path='{}'\n",
+            "[instance]\ncontrol_url='https://control.example'\nlisten_mgmt='0.0.0.0:19002'\ndata_path='{}'\n",
             directory.display()
         );
         std::fs::write(&path, &value)?;

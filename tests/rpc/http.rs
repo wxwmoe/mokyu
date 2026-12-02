@@ -447,7 +447,7 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
     let context = controls
         .context(Controls::data_config(&config)?, "data")
         .await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let mut states = context.subscribe();
     let running = context.clone();
     let driver = tokio::spawn(async move {
@@ -603,9 +603,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(10), peer_driver).await???;
         peer_server.abort();
         fixture("part-cache-matrix").await?;
-        controls.choose(&[1]);
+        controls.choose(&[1]).await;
 
-        context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
             state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
@@ -646,9 +645,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         worker = tokio::spawn(crate::node::work::Worker::new(context.clone())?.run());
         fixture("write-cache-restarted").await?;
         fixture("write-cache-lost").await?;
-        controls.choose(&[1]);
+        controls.choose(&[1]).await;
 
-        context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
             state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
@@ -747,10 +745,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
             fixture("migration-conflicts").await?;
             fixture("migration-reply-seed").await?;
             fixture("migration-committed").await?;
-            controls.choose(&[1]);
+            controls.choose(&[1]).await;
 
-            context.client.addresses.lock().await.refresh_at = Instant::now();
-            background.client.addresses.lock().await.refresh_at = Instant::now();
             fixture("stop-first").await?;
             node_state(&mut states, |state| {
                 state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
@@ -784,9 +780,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("conversion-packing").await?;
         fixture("conversion-reply-seed").await?;
         fixture("conversion-committed").await?;
-        controls.choose(&[1]);
+        controls.choose(&[1]).await;
 
-        context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
             state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
@@ -821,9 +816,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("processing-shared").await?;
         fixture("processing-replay-seed").await?;
         fixture("processing-committed").await?;
-        controls.choose(&[1]);
+        controls.choose(&[1]).await;
 
-        context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
             state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
@@ -853,9 +847,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("packing-packed").await?;
         fixture("packing-unpack-seed").await?;
         fixture("packing-unpack-committed").await?;
-        controls.choose(&[1]);
+        controls.choose(&[1]).await;
 
-        context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
             state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
@@ -889,9 +882,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
         fixture("rewrite-chunks-check").await?;
         fixture("rewrite-pack-seed").await?;
         fixture("rewrite-pack-committed").await?;
-        controls.choose(&[1]);
+        controls.choose(&[1]).await;
 
-        context.client.addresses.lock().await.refresh_at = Instant::now();
         fixture("stop-first").await?;
         node_state(&mut states, |state| {
             state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())
@@ -1088,9 +1080,8 @@ async fn node_http_reads(case: HttpCase) -> Result<()> {
     } else {
         None
     };
-    controls.choose(&[0, 1]);
+    controls.choose(&[0, 1]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     if let Some(publishing) = publishing {
         publishing.await??;
         fixture(if complete {

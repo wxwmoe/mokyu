@@ -8,10 +8,7 @@ use snow::{Builder, StatelessTransportState};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{
-        TcpStream,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
+    net::TcpStream,
     time::timeout,
 };
 use uuid::Uuid;
@@ -42,6 +39,8 @@ struct Hello {
 }
 
 pub(crate) struct Link {
+    pub(super) remote_ip: Option<std::net::IpAddr>,
+    pub(super) mapped: bool,
     pub(crate) peer: Certificate,
     pub(crate) lane: Lane,
     pub(crate) connection: Uuid,
@@ -52,14 +51,14 @@ pub(crate) struct Link {
 }
 
 pub(crate) struct Reader {
-    socket: OwnedReadHalf,
+    socket: BoxRead,
     noise: Arc<StatelessTransportState>,
     nonce: u64,
     encrypted: Vec<u8>,
 }
 
 pub(crate) struct Writer {
-    socket: OwnedWriteHalf,
+    socket: BoxWrite,
     noise: Arc<StatelessTransportState>,
     nonce: u64,
     encrypted: Vec<u8>,
@@ -166,13 +165,54 @@ pub(crate) async fn accept(socket: TcpStream, local: &IdentityFile) -> Result<Li
         .context("inbound node handshake timed out")?
 }
 
+type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
+type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
+
+trait Carrier: AsyncRead + AsyncWrite + Send + Unpin + Sized + 'static {
+    fn prepare(&self) -> Result<(Option<std::net::IpAddr>, Option<String>)>;
+    fn halves(self) -> (BoxRead, BoxWrite);
+}
+
+impl Carrier for TcpStream {
+    fn prepare(&self) -> Result<(Option<std::net::IpAddr>, Option<String>)> {
+        self.set_nodelay(true)?;
+        Ok((Some(self.peer_addr()?.ip()), super::tcp::prefer_bbr(self)))
+    }
+    fn halves(self) -> (BoxRead, BoxWrite) {
+        let (read, write) = self.into_split();
+        (Box::new(read), Box::new(write))
+    }
+}
+
+impl Carrier for super::connection::Stream {
+    fn prepare(&self) -> Result<(Option<std::net::IpAddr>, Option<String>)> {
+        Ok((None, None))
+    }
+    fn halves(self) -> (BoxRead, BoxWrite) {
+        let (read, write) = tokio::io::split(self);
+        (Box::new(read), Box::new(write))
+    }
+}
+
+pub(super) async fn inner(
+    stream: super::connection::Stream,
+    local: &IdentityFile,
+    executor: Option<&Certificate>,
+) -> Result<Link> {
+    timeout(
+        HANDSHAKE_TIMEOUT,
+        handshake(stream, local, executor.map(|c| (c, Lane::Control, false))),
+    )
+    .await
+    .context("relay handshake timed out")?
+}
+
 async fn handshake(
-    mut socket: TcpStream,
+    mut socket: impl Carrier,
     local: &IdentityFile,
     target: Option<(&Certificate, Lane, bool)>,
 ) -> Result<Link> {
-    let congestion = super::tcp::prefer_bbr(&socket);
-    socket.set_nodelay(true)?;
+    let (remote_ip, congestion) = socket.prepare()?;
     let mine = &local.certificate.claims;
     let private = decode::<32>(&local.private_key)?;
     let builder = Builder::new(SUITE.parse()?)
@@ -233,6 +273,8 @@ async fn handshake(
     };
     let (reader, writer) = complete(socket, handshake, target.is_some()).await?;
     Ok(Link {
+        remote_ip,
+        mapped: false,
         peer,
         lane,
         connection,
@@ -244,13 +286,13 @@ async fn handshake(
 }
 
 async fn complete(
-    socket: TcpStream,
+    socket: impl Carrier,
     handshake: snow::HandshakeState,
     initiated: bool,
 ) -> Result<(Reader, Writer)> {
     let transcript = handshake.get_handshake_hash().to_vec();
     let noise = Arc::new(handshake.into_stateless_transport_mode()?);
-    let (rx, tx) = socket.into_split();
+    let (rx, tx) = socket.halves();
     let mut reader = Reader {
         socket: rx,
         noise: noise.clone(),

@@ -89,6 +89,19 @@ mod tests {
     }
 
     #[test]
+    fn relay_has_its_own_startup_and_provisioning_role() {
+        let args = Args::try_parse_from(["mokyu", "relay"]).unwrap();
+        assert!(matches!(args.command, Some(Command::Relay)));
+        let create =
+            |role: &str| Args::try_parse_from(["mokyu", "cli", "cluster", "create", "hk-1", role]);
+        assert!(matches!(
+            create("relay").unwrap().command,
+            Some(Command::Cli { command: cli::Command::Cluster(cli::Cluster::Create { role, .. }) }) if role == "relay"
+        ));
+        assert!(create("regional").is_err());
+    }
+
+    #[test]
     fn combined_node_has_one_role_and_provisioned_identity() {
         let args = Args::try_parse_from(["mokyu", "node"]).unwrap();
         assert!(matches!(
@@ -112,11 +125,13 @@ mod tests {
 pub(super) enum Command {
     /// Start a standalone test bucket with local storage.
     Testing,
-    /// Run the management/control role.
+    /// Run a database-backed control.
     Control {
         #[arg(long)]
         maintenance: bool,
     },
+    /// Relay node control requests to a database-backed control.
+    Relay,
     /// Run the background worker role.
     Worker {
         #[arg(long)]
@@ -157,4 +172,6 @@ pub(super) enum ToolCommand {
     Keygen,
     /// Print the management API schema without accessing service state.
     Openapi,
+    /// Refresh a stopped node's signed routing directory using its configured discovery URL.
+    Rediscover,
 }

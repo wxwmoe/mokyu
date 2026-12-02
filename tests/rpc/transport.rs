@@ -33,6 +33,8 @@ async fn fixture_identity(
 }
 
 struct Controls {
+    key: Key,
+    clients: Mutex<Vec<(std::sync::Weak<Discovery>, IdentityFile)>>,
     members: Vec<Endpoint>,
     visible: Arc<RwLock<(i64, Vec<usize>)>>,
     path: tempfile::TempDir,
@@ -78,6 +80,7 @@ impl Controls {
                         return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
                     }
                     let directory = Directory {
+                        seed: true,
                         deployment,
                         revision,
                         expires_at: chrono::Utc::now().timestamp() + 1,
@@ -96,6 +99,8 @@ impl Controls {
             axum::serve(listener, router).await.unwrap();
         });
         Ok(Self {
+            key,
+            clients: Default::default(),
             members,
             visible,
             path: tempfile::tempdir()?,
@@ -104,10 +109,38 @@ impl Controls {
         })
     }
 
-    fn choose(&self, indices: &[usize]) {
-        let mut set = self.visible.write().unwrap();
-        set.0 += 1;
-        set.1 = indices.to_vec();
+    fn signed(&self) -> Result<Announcement> {
+        let (revision, visible) = self.visible.read().unwrap().clone();
+        Announcement::sign(
+            &self.key,
+            self.members[0].certificate.claims.deployment_id,
+            visible
+                .into_iter()
+                .map(|i| Ok((revision, Some(serde_json::to_string(&self.members[i])?))))
+                .collect::<Result<Vec<_>>>()?,
+            chrono::Utc::now().timestamp(),
+        )
+    }
+
+    async fn choose(&self, indices: &[usize]) {
+        {
+            let mut set = self.visible.write().unwrap();
+            set.0 += 1;
+            set.1 = indices.to_vec();
+        }
+        if indices.is_empty() {
+            return;
+        }
+        let routes = self.signed().unwrap();
+        let subscribers = self.clients.lock().unwrap().clone();
+        for (weak, file) in subscribers {
+            if let Some(discovery) = weak.upgrade() {
+                discovery
+                    .apply_test_announcement(&file, &routes)
+                    .await
+                    .unwrap();
+            }
+        }
     }
 
     fn client(&self, _origin: &str, file: IdentityFile) -> Result<Client> {
@@ -116,7 +149,7 @@ impl Controls {
             .path()
             .join(file.certificate.claims.node_id.to_string());
         std::fs::create_dir_all(&path)?;
-        let client = Client::new(&self.origin, &path, file)?;
+        let client = Client::new(&self.origin, &path, file, Default::default())?;
         self.attach(&client);
         Ok(client)
     }
@@ -140,6 +173,11 @@ impl Controls {
     }
 
     fn attach(&self, client: &Client) {
+        client.discovery.seed(&self.signed().unwrap()).unwrap();
+        self.clients
+            .lock()
+            .unwrap()
+            .push((Arc::downgrade(&client.discovery), client.file.clone()));
         let (pool, mut incoming) = super::super::transport::pool::Pool::bounded(16, 64);
         client.node_pool.set(pool).ok().unwrap();
         client.cursor.store(0, Ordering::Relaxed);
@@ -307,9 +345,8 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     fixture("resume-welcome").await?;
     fixture("session-internal").await?;
 
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("session-internal-retried").await?;
     assert!(!driver.is_finished());
     assert_eq!(states.borrow().phase, Phase::Recovering);
@@ -323,9 +360,8 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     .await?;
     assert!(Arc::ptr_eq(&context.snapshot()?.lease, &held));
 
-    controls.choose(&[0, 1]);
+    controls.choose(&[0, 1]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("stop-first").await?;
     // Unary is still usable while the separate session connection recovers.
     assert_eq!(
@@ -383,9 +419,8 @@ async fn node_runtime_recovers_without_database_or_resurrecting_old_work() -> Re
     .await?;
     fresh.check()?;
     fixture("start-first").await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     node_state(&mut states, |state| {
         state.phase == Phase::Draining
             && state.epoch > draining.epoch
@@ -504,11 +539,10 @@ async fn node_rpc_balances_controls_and_recovers_sessions() -> Result<()> {
             .code(),
         Code::Aborted
     );
-    controls.choose(&[index]);
-    client.discovery.controls(&client.file, true).await?;
-    client.addresses.lock().await.refresh_at = Instant::now();
+    controls.choose(&[index]).await;
+
     assert_eq!(client.peers().await?.len(), 1);
-    controls.choose(&[]);
+    controls.choose(&[]).await;
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert_eq!(client.sync(run.clone(), vec![]).await?.settings.len(), 5);
     let conn = client.connection(&peer).await?;
@@ -521,12 +555,9 @@ async fn node_rpc_balances_controls_and_recovers_sessions() -> Result<()> {
             .unwrap_err();
     assert_eq!(error.code(), Code::Unimplemented);
     client.pool()?.retire(&peer.endpoint.certificate);
-    assert_eq!(
-        client.connection(&peer).await.err().unwrap().code(),
-        Code::Unavailable
-    );
-    controls.choose(&[index]);
-    client.discovery.controls(&client.file, true).await?;
+    assert!(client.connection(&peer).await.is_ok());
+    controls.choose(&[index]).await;
+
     client.close(run).await?;
     Ok(())
 }

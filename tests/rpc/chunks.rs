@@ -84,11 +84,11 @@ async fn upload(
 }
 
 async fn origins(context: &NodeContext, controls: &Controls, values: Vec<usize>) {
-    controls.choose(&values);
+    controls.choose(&values).await;
 
     let ready = {
-        let mut addresses = context.client.addresses.lock().await;
-        addresses.refresh_at = Instant::now();
+        let addresses = context.client.addresses.lock().await;
+
         addresses
             .peers
             .iter()
@@ -131,7 +131,7 @@ async fn node_chunk_batches_upload_once_replay_and_publish_over_rpc() -> Result<
     let context = controls
         .context(Controls::data_config(&config)?, "data")
         .await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;

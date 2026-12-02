@@ -28,6 +28,11 @@ async fn configured(node: &NodeContext) -> Result<()> {
 
 async fn background(node: Arc<NodeContext>) -> Result<()> {
     configured(&node).await?;
+    if node.client.identity.role == "relay" {
+        node.serving
+            .store(true, std::sync::atomic::Ordering::Release);
+        return node.report().await;
+    }
     let reads = Reads::new(node.clone())?;
     let worker = Worker::new(node.clone())?;
     if node.client.identity.role == "worker" {
@@ -118,15 +123,33 @@ pub(super) async fn run(
 ) -> Result<()> {
     let node = NodeContext::new(config, role.title()).await?;
     tracing::info!(version=env!("CARGO_PKG_VERSION"), role=role.title(), node_id=%node.client.identity.node_id, "starting Mokyu node");
-    let status_listener = TcpListener::bind(&node.config.instance.listen_control)
+    let status_listener = TcpListener::bind(&node.config.instance.listen_mgmt)
         .await
         .context("status listener")?;
     let (stopping, _) = watch::channel(false);
     let (status_stopping, _) = watch::channel(false);
     let connections = Arc::new(Semaphore::new(0));
+    let relay =
+        matches!(role, Role::Relay).then(|| crate::rpc::transport::relay::Relay::new(&node));
+    let mut management = crate::node::status::router(node.clone());
+    if let Some(relay) = relay.clone() {
+        management = management.route(
+            crate::cluster::directory::PATH,
+            axum::routing::get(move || {
+                let relay = relay.clone();
+                async move {
+                    relay
+                        .seed()
+                        .await
+                        .map(axum::Json)
+                        .map_err(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        );
+    }
     let mut status: BoxFuture<'_, Result<()>> = Box::pin(serve_http(
         status_listener,
-        crate::node::status::router(node.clone()),
+        management,
         Arc::new(Semaphore::new(4)),
         4,
         status_stopping.subscribe(),
@@ -149,14 +172,20 @@ pub(super) async fn run(
         crate::cluster::identity::read_identity(&node.config.instance.data_path.join("node.json"))
             .await?
             .context("node.json is required")?;
-    let (pool, incoming) = crate::rpc::transport::pool::Pool::new(&start_budget);
+    let (pool, incoming) = crate::rpc::transport::pool::Pool::new(
+        &start_budget,
+        &node.config.instance.hosts,
+        relay.is_some(),
+    );
     node.client
         .node_pool
         .set(pool.clone())
         .map_err(|_| anyhow::anyhow!("node transport already active"))?;
     let mut workers: BoxFuture<'_, Result<()>> = Box::pin(background(node.clone()));
     use crate::rpc::transport::participant::Services;
-    let inbound = if matches!(role, Role::Data | Role::Node) {
+    let inbound = if let Some(relay) = relay {
+        Services::Relay(relay)
+    } else if matches!(role, Role::Data | Role::Node) {
         Services::Data {
             relay: crate::storage::relay::receiver::Receiver::new(node.clone())?,
             pending: Arc::new(crate::cluster::pending::io::Serving::new(

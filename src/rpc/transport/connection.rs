@@ -1,6 +1,6 @@
 use super::{
     noise::{Link, RECORD_LIMIT},
-    stream::Usage,
+    stream::{Permits, Usage},
 };
 use anyhow::Result;
 use std::sync::{Arc, atomic::Ordering};
@@ -16,10 +16,13 @@ use tokio::{
 use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 
 pub(crate) use super::stream::Stream;
-type Opening = oneshot::Sender<Result<Stream, tonic::Status>>;
+type Opening = (oneshot::Sender<Result<Stream, tonic::Status>>, Permits);
 
 #[derive(Clone)]
 pub(crate) struct Connection {
+    pub(crate) executor: Option<uuid::Uuid>,
+    pub(super) remote_ip: Option<std::net::IpAddr>,
+    pub(super) mapped: bool,
     opens: mpsc::Sender<Opening>,
     pub(super) congestion: Option<String>,
     usage: Arc<Usage>,
@@ -60,22 +63,44 @@ impl Connection {
     pub(crate) fn close(&self) {
         self.stop.send_replace(true);
     }
+    pub(super) fn drain(&self) {
+        self.usage.local.close();
+        if self.in_flight() == 0 {
+            return self.close();
+        }
+        let connection = self.clone();
+        tokio::spawn(async move {
+            while connection.in_flight() > 0 && !connection.opens.is_closed() {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            connection.close();
+        });
+    }
     pub(crate) fn is_closed(&self) -> bool {
         self.opens.is_closed()
     }
 
     pub(crate) async fn open(&self) -> Result<Stream, tonic::Status> {
+        if self.usage.local.is_closed() {
+            return Err(tonic::Status::unavailable("node address is draining"));
+        }
+        let permits = self.usage.reserve().ok_or_else(|| {
+            self.usage.waits.fetch_add(1, Ordering::Relaxed);
+            tonic::Status::resource_exhausted("node stream budget is full")
+        })?;
         let (tx, rx) = oneshot::channel();
         let started = tokio::time::Instant::now();
-        self.opens.try_send(tx).map_err(|err| match err {
-            mpsc::error::TrySendError::Full(_) => {
-                self.usage.waits.fetch_add(1, Ordering::Relaxed);
-                tonic::Status::resource_exhausted("node stream queue is full")
-            }
-            mpsc::error::TrySendError::Closed(_) => {
-                tonic::Status::unavailable("node connection closed")
-            }
-        })?;
+        self.opens
+            .try_send((tx, permits))
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    self.usage.waits.fetch_add(1, Ordering::Relaxed);
+                    tonic::Status::resource_exhausted("node stream queue is full")
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    tonic::Status::unavailable("node connection closed")
+                }
+            })?;
         let result = rx
             .await
             .map_err(|_| tonic::Status::unavailable("node stream closed before opening"))?;
@@ -113,7 +138,7 @@ impl Connection {
         physical: Option<OwnedSemaphorePermit>,
     ) -> (Self, mpsc::Receiver<Stream>) {
         let data = link.lane == super::noise::Lane::Data;
-        Self::multiplex(
+        let (mut connection, incoming) = Self::multiplex(
             super::noise::Socket {
                 reader: link.reader,
                 writer: link.writer,
@@ -124,7 +149,11 @@ impl Connection {
             global,
             physical,
             data,
-        )
+        );
+        connection.executor = Some(link.peer.claims.node_id);
+        connection.remote_ip = link.remote_ip;
+        connection.mapped = link.mapped;
+        (connection, incoming)
     }
 
     pub(crate) fn from_socket(
@@ -164,10 +193,12 @@ impl Connection {
         let (socket, pipe) = tokio::io::duplex(RECORD_LIMIT);
         let (mut plain_rx, mut plain_tx) = tokio::io::split(pipe);
         let mut config = yamux::Config::default();
+        // Both ends may open their full allowance before observing the other end's streams.
+        let wire_streams = max_streams * 2;
         config
             .set_split_send_size(super::records::FRAME)
-            .set_max_num_streams(max_streams)
-            .set_max_connection_receive_window(Some(max_streams * 256 * 1024));
+            .set_max_num_streams(wire_streams)
+            .set_max_connection_receive_window(Some(wire_streams * 256 * 1024));
         let mode = if initiated {
             yamux::Mode::Client
         } else {
@@ -213,6 +244,9 @@ impl Connection {
         });
         (
             Self {
+                executor: None,
+                remote_ip: None,
+                mapped: false,
                 opens,
                 usage,
                 stop,
@@ -239,7 +273,7 @@ async fn drive(
                     Poll::Pending => {}
                 }
             }
-            if pending.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            if pending.as_ref().is_some_and(|(reply, _)| reply.is_closed()) {
                 pending = None;
                 cx.waker().wake_by_ref();
             }
@@ -247,16 +281,14 @@ async fn drive(
                 && let Poll::Ready(stream) = connection.poll_new_outbound(cx)
             {
                 let stream = stream?;
-                let stream = usage
-                    .wrap(stream)
-                    .ok_or_else(|| tonic::Status::resource_exhausted("node stream budget is full"));
-                let _ = pending.take().unwrap().send(stream);
+                let (reply, permits) = pending.take().unwrap();
+                let _ = reply.send(Ok(usage.wrap(stream, permits)));
                 cx.waker().wake_by_ref();
             }
             match ready!(connection.poll_next_inbound(cx)) {
                 Some(Ok(stream)) => {
-                    if let Some(stream) = usage.wrap(stream) {
-                        let _ = incoming.try_send(stream);
+                    if let Some(permits) = usage.reserve() {
+                        let _ = incoming.try_send(usage.wrap(stream, permits));
                     }
                     Poll::Ready(Ok(true))
                 }

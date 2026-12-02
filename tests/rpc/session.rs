@@ -3,6 +3,47 @@ use crate::model::{node::NodeReport, node_pack, node_work};
 use serde_json::json;
 
 #[tokio::test]
+#[ignore = "requires an isolated control and a newly issued node identity"]
+async fn node_session_recovers_after_a_delayed_hello() -> Result<()> {
+    ensure!(std::env::var("MOKYU_TEST_ALLOW_STATE_CHANGES")? == "isolated-only");
+    let controls = Controls::new().await?;
+    let file = fixture_identity(std::env::var("MOKYU_TEST_NODE_STATE")?).await?;
+    let client = controls.client(&controls.origin, file)?;
+    let boot = Uuid::new_v4();
+    let acknowledged = Uuid::new_v4();
+    let first = client.open(boot, acknowledged, 0).await?;
+    let epoch = first.welcome.epoch;
+    let run = first.welcome.run.clone().unwrap();
+    let mut late = client.open(boot, acknowledged, 0).await?;
+    assert!(late.welcome.epoch > epoch);
+    let mut recovered = client
+        .reopen_session(boot, Uuid::new_v4(), epoch, Some(acknowledged))
+        .await?;
+    assert_eq!(recovered.connection_id, acknowledged);
+    assert_eq!(recovered.welcome.run.as_ref(), Some(&run));
+    assert_eq!(
+        late.pulse(1, false).await.unwrap_err().code(),
+        Code::Aborted
+    );
+    recovered.pulse(1, false).await?;
+
+    let mut winner = client
+        .open(boot, Uuid::new_v4(), recovered.welcome.epoch)
+        .await?;
+    for old_boot in [boot, Uuid::new_v4()] {
+        let error = client
+            .reopen_session(old_boot, Uuid::new_v4(), epoch, Some(acknowledged))
+            .await
+            .err()
+            .context("an obsolete connection replaced the winner")?;
+        assert_eq!(error.code(), Code::Aborted);
+    }
+    winner.pulse(1, false).await?;
+    client.close(run).await?;
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires two isolated controls and TLS origins; see tests/README.md"]
 async fn node_sessions_push_reports_and_close() -> Result<()> {
     assert_eq!(

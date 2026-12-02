@@ -1,6 +1,7 @@
 pub(crate) mod certificate;
 pub(crate) mod directory;
 pub(crate) mod handoff;
+pub(crate) mod hosts;
 pub(crate) mod identity;
 pub(crate) mod notifications;
 pub(crate) mod pending;

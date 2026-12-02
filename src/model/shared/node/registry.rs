@@ -346,6 +346,9 @@ impl NodeSessions for Backend {
     async fn control_directory(&self) -> Result<Vec<(i64, Option<String>)>> {
         q::directory_rows(self).await
     }
+    async fn directory_revision(&self) -> Result<i64> {
+        q::directory_revision(self).await
+    }
     async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>> {
         q::registered_endpoint(self, id).await
     }
@@ -475,7 +478,7 @@ impl NodeSessions for Backend {
             s3s::s3_error!(AccessDenied)
         );
         ensure!(
-            matches!(role, "data" | "worker" | "node" | "storage"),
+            matches!(role, "data" | "worker" | "node" | "storage" | "relay"),
             s3s::s3_error!(InvalidArgument)
         );
         valid_name(name)?;

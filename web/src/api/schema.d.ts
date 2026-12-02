@@ -3009,6 +3009,10 @@ export interface components {
             nodes: components["schemas"]["NodeCount"][];
             /** Format: date-time */
             observed_at: string;
+            /** Format: int64 */
+            ready_controls: number;
+            /** Format: int64 */
+            ready_relays: number;
             settings: components["schemas"]["SettingCount"][];
         };
         ClusterRuntime: {

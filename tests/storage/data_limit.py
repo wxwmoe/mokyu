@@ -45,7 +45,7 @@ def run(root):
             + (f'data_limit="{limit}"\n' if limit else "")
             + f'min_free_space="{floor}"\n'
             'listen_s3="127.0.0.1:19000"\nwrite_memory_size="0B"\n'
-            'listen_web="127.0.0.1:19001"\nlisten_control="127.0.0.1:19002"\n'
+            'listen_web="127.0.0.1:19001"\nlisten_mgmt="127.0.0.1:19002"\n'
             'cache_size="4MiB"\nimage_cache_size="4MiB"\n'
         )
         config.chmod(0o600)

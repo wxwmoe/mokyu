@@ -201,7 +201,7 @@ async fn node_read_resources_renew_reconnect_and_release_automatically() -> Resu
     let context = controls
         .context(Controls::data_config(&config)?, "data")
         .await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
@@ -321,9 +321,8 @@ async fn node_read_resources_renew_reconnect_and_release_automatically() -> Resu
     fixture("assert-live-read").await?;
     tokio::fs::remove_file(fault).await?;
     fixture("assert-no-reads").await?;
-    controls.choose(&[0, 1]);
+    controls.choose(&[0, 1]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     let started = Instant::now();
     let reply = context
         .client

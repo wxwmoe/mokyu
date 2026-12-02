@@ -26,9 +26,9 @@ type = "sqlite"
 
 [instance]
 deployment_key = "REPLACE_WITH_MOKYU_TOOL_KEYGEN_OUTPUT"
-listen_control = "0.0.0.0:9002"
-listen_web = "0.0.0.0:9001"
 listen_s3 = "0.0.0.0:9000"
+listen_web = "0.0.0.0:9001"
+listen_mgmt = "0.0.0.0:9002"
 data_path = "/data"
 min_free_space = "1GiB"
 stream_memory_budget = "256MiB"

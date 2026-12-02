@@ -406,15 +406,32 @@ impl Node {
 
     async fn drive(&self) -> Result<()> {
         let mut connection = Uuid::new_v4();
+        let mut acknowledged = None;
         let mut epoch = 0;
         let mut report_sequence = 0;
+        let mut handoff = None;
         loop {
-            self.connection.lock().unwrap().phase = "connecting";
-            let outcome = match self.client.open(self.boot, connection, epoch).await {
+            let opened = if let Some(session) = handoff.take() {
+                Ok(session)
+            } else {
+                self.connection.lock().unwrap().phase = "connecting";
+                self.client
+                    .reopen_session(self.boot, connection, epoch, acknowledged)
+                    .await
+            };
+            let outcome = match opened {
                 Ok(mut session) => {
                     epoch = session.welcome.epoch;
+                    acknowledged = Some(session.connection_id);
                     connection = Uuid::new_v4();
-                    self.connected(&mut session, &mut report_sequence).await
+                    let route = session.link.clone();
+                    tokio::select! {
+                        biased;
+                        next = self.client.follow_session(route,self.boot,connection,epoch) => {
+                            match next { Ok(replacement) => {handoff = Some(replacement); continue;} Err(error) => Err(error) }
+                        }
+                        result = self.connected(&mut session, &mut report_sequence) => result,
+                    }
                 }
                 Err(error) => Err(error),
             };
@@ -450,7 +467,7 @@ impl Node {
                     | "control_url"
                     | "node_url"
                     | "listen_node"
-                    | "listen_control"
+                    | "listen_mgmt"
                     | "storage_group"
                     | "storage_purpose"
                     | "data_path"
@@ -505,6 +522,7 @@ pub(crate) async fn run(config: NodeConfig, budget: Budget) -> Result<()> {
         config.instance.control_url.as_deref().unwrap(),
         &config.instance.data_path,
         identity.clone(),
+        config.instance.hosts.clone(),
     )?
     .with_region(config.instance.region.clone());
     let node = Arc::new(Node {
@@ -535,7 +553,7 @@ pub(crate) async fn run(config: NodeConfig, budget: Budget) -> Result<()> {
             epoch: 0,
         }),
     });
-    let local = TcpListener::bind(&node.config.instance.listen_control)
+    let local = TcpListener::bind(&node.config.instance.listen_mgmt)
         .await
         .context("storage status listener")?;
     let (stopping, _) = watch::channel(false);
@@ -558,7 +576,8 @@ pub(crate) async fn run(config: NodeConfig, budget: Budget) -> Result<()> {
         std::future::pending::<()>().await;
     };
     tokio::pin!(services, driver);
-    let (pool, incoming) = crate::rpc::transport::pool::Pool::new(&node.budget);
+    let (pool, incoming) =
+        crate::rpc::transport::pool::Pool::new(&node.budget, &node.config.instance.hosts, false);
     node.client
         .node_pool
         .set(pool.clone())

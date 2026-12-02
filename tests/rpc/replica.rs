@@ -13,7 +13,7 @@ async fn node_read_replicas_validate_markers_and_fall_back() -> Result<()> {
         serde_json::from_slice(&tokio::fs::read(std::env::var("MOKYU_TEST_READ_FIXTURE")?).await?)?;
     let expected = tokio::fs::read(&setup.body_path).await?;
     let controls = Controls::new().await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let client = controls.client(&std::env::var("MOKYU_TEST_CONTROL_URL")?, identity)?;
     let boot = Uuid::new_v4();
     let mut session = client.open(boot, Uuid::new_v4(), 0).await?;
@@ -34,9 +34,8 @@ async fn node_read_replicas_validate_markers_and_fall_back() -> Result<()> {
         "peer",
     ] {
         if case == "peer" {
-            controls.choose(&[0, 1]);
+            controls.choose(&[0, 1]).await;
 
-            client.addresses.lock().await.refresh_at = Instant::now();
             let epoch = session.welcome.epoch;
             drop(session);
             fixture("stop-first").await?;

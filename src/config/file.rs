@@ -66,12 +66,16 @@ impl Config {
     pub fn load(path: &Path) -> Result<(Self, Secrets, Budget)> {
         let text = fs::read_to_string(path).context("cannot read configuration")?;
         // TOML errors may include the offending line; never include configuration values in errors.
+        let raw: toml::Value =
+            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid TOML configuration"))?;
+        ensure!(
+            raw.get("database").is_some(),
+            "a [database] section is required for single-container and control processes"
+        );
         let file: FileConfig = toml::from_str(&text).map_err(|_| {
             anyhow::anyhow!("invalid TOML configuration, unknown field or wrong type")
         })?;
         let mut c = file.into_config();
-        let raw: toml::Value =
-            toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid TOML configuration"))?;
         if let Some(sections) = raw.as_table() {
             for (section, value) in sections {
                 if let Some(fields) = value.as_table() {
@@ -82,6 +86,8 @@ impl Config {
             }
         }
         let base = path.parent().unwrap_or(Path::new("."));
+        c.instance.hosts =
+            crate::cluster::hosts::Hosts::load(base, c.instance.node_hosts.as_deref())?;
         Self::resolve(c, base)
     }
 

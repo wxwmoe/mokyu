@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
 };
 
@@ -126,6 +126,88 @@ async fn native_pool_simultaneous_dials_and_worker_reverse_calls() -> Result<()>
     );
     assert_eq!(pong?, ping);
     lt.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_control_stream_budget_preserves_existing_streams() -> Result<()> {
+    let deployment = Uuid::new_v4();
+    let local = identity(deployment, "relay")?;
+    let (sender, _) = Pool::bounded(1, STREAMS);
+    let (receiver, mut calls) = Pool::bounded(1, STREAMS);
+    let (target, listener) = listening(&identity(deployment, "control")?, &receiver).await?;
+    let connection = sender.connection(&local, &target, Lane::Control).await?;
+    timeout(Duration::from_secs(5), async {
+        let mut held = Vec::new();
+        for _ in 0..STREAMS {
+            let mut stream = connection.open().await?;
+            stream.write_u8(7).await?;
+            let mut incoming = calls.control.recv().await.context("missing stream")?.stream;
+            assert_eq!(incoming.read_u8().await?, 7);
+            held.push((stream, incoming));
+        }
+        let error = connection
+            .open()
+            .await
+            .err()
+            .context("accepted extra stream")?;
+        assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+        for (mut stream, mut incoming) in held {
+            incoming.write_u8(11).await?;
+            assert_eq!(stream.read_u8().await?, 11);
+        }
+        assert!(connection.open().await.is_ok());
+        anyhow::Ok(())
+    })
+    .await??;
+    listener.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_tunnels_share_control_connections_without_blocking_short_calls() -> Result<()> {
+    let deployment = Uuid::new_v4();
+    let relay = identity(deployment, "relay")?;
+    let full = identity(deployment, "control")?;
+    let (client, _) = Pool::bounded(4, 64);
+    let (server, mut calls) = Pool::bounded(4, 64);
+    let (endpoint, listener) = listening(&full, &server).await?;
+    let mut tunnels = Vec::new();
+    timeout(Duration::from_secs(10), async {
+        for _ in 0..32 {
+            let conn = client.connection(&relay, &endpoint, Lane::Control).await?;
+            let mut stream = conn.open().await?;
+            stream
+                .write_u16(wire::NodeMethod::NodeIdentityForward as u16)
+                .await?;
+            let incoming = calls
+                .control
+                .recv()
+                .await
+                .context("missing forwarded stream")?;
+            tunnels.push((stream, incoming));
+        }
+        let conn = client.connection(&relay, &endpoint, Lane::Control).await?;
+        let ping = wire::NodeEcho { nonce: 32 };
+        let (reply, ()) = tokio::try_join!(
+            async {
+                anyhow::Ok(
+                    control::unary::<_, wire::NodeEcho>(
+                        &conn,
+                        wire::NodeMethod::NodeTransportEcho,
+                        &ping,
+                    )
+                    .await?,
+                )
+            },
+            async { echo(calls.control.recv().await.context("missing echo")?).await },
+        )?;
+        assert_eq!(reply, ping);
+        anyhow::Ok(())
+    })
+    .await??;
+    assert!((2..=4).contains(&client.statistics().connections[0].connections));
+    listener.abort();
     Ok(())
 }
 

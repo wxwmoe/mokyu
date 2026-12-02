@@ -1,4 +1,4 @@
--- Generated from the complete mysql migration chain through 20261202044500.
+-- Generated from the complete mysql migration chain through 20261202104800.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET @mokyu_schema_foreign_keys=@@foreign_key_checks;
@@ -1405,7 +1405,7 @@ CREATE TABLE `nodes` (
   UNIQUE KEY `control_slot` (`control_slot`),
   KEY `nodes_data_region` (`data_region`),
   CONSTRAINT `nodes_chk_2` CHECK ((`credential_generation` > 0)),
-  CONSTRAINT `nodes_role` CHECK ((`role` in (_ascii'control',_ascii'data',_ascii'worker',_ascii'node',_ascii'storage')))
+  CONSTRAINT `nodes_role` CHECK ((`role` in (_utf8mb4'control',_utf8mb4'relay',_utf8mb4'data',_utf8mb4'worker',_utf8mb4'node',_utf8mb4'storage')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `nonce_counters` (
@@ -1440,7 +1440,7 @@ CREATE TABLE `notification_consumers` (
   `expires_at` datetime(6) NOT NULL,
   PRIMARY KEY (`node_id`),
   CONSTRAINT `notification_consumers_ibfk_1` FOREIGN KEY (`node_id`) REFERENCES `nodes` (`id`) ON DELETE CASCADE,
-  CONSTRAINT `notification_consumers_role` CHECK ((`role` in (_utf8mb4'control',_utf8mb4'data',_utf8mb4'worker',_utf8mb4'node',_utf8mb4'storage')))
+  CONSTRAINT `notification_consumers_role` CHECK ((`role` in (_utf8mb4'control',_utf8mb4'relay',_utf8mb4'data',_utf8mb4'worker',_utf8mb4'node',_utf8mb4'storage')))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE `object_time_points` (
@@ -3529,7 +3529,21 @@ CREATE TRIGGER `journal_version_remove` AFTER DELETE ON `object_versions` FOR EA
     END IF;
 END;
 
-CREATE TRIGGER `nodes_directory_update` AFTER UPDATE ON `nodes` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND OLD.role='control' AND (NOT (BINARY OLD.node_endpoint <=> BINARY NEW.node_endpoint) OR OLD.enabled<>NEW.enabled OR OLD.credential_generation<>NEW.credential_generation);
+CREATE TRIGGER `nodes_directory_delete` AFTER DELETE ON `nodes` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND OLD.node_endpoint IS NOT NULL;
+
+CREATE TRIGGER `nodes_directory_update` AFTER UPDATE ON `nodes` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND (OLD.node_endpoint IS NOT NULL OR NEW.node_endpoint IS NOT NULL) AND (NOT(BINARY OLD.node_endpoint <=> BINARY NEW.node_endpoint) OR OLD.enabled<>NEW.enabled OR OLD.credential_generation<>NEW.credential_generation OR NOT(OLD.endpoint_generation <=> NEW.endpoint_generation));
+
+CREATE TRIGGER `node_directory_handoff_delete` AFTER DELETE ON `node_handoffs` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND OLD.state='offline_ready';
+
+CREATE TRIGGER `node_directory_handoff_insert` AFTER INSERT ON `node_handoffs` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND NEW.state='offline_ready';
+
+CREATE TRIGGER `node_directory_handoff_update` AFTER UPDATE ON `node_handoffs` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND ((OLD.state='offline_ready')<>(NEW.state='offline_ready'));
+
+CREATE TRIGGER `node_directory_rotation_delete` AFTER DELETE ON `node_key_rotations` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND OLD.phase='fencing';
+
+CREATE TRIGGER `node_directory_rotation_insert` AFTER INSERT ON `node_key_rotations` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND NEW.phase='fencing';
+
+CREATE TRIGGER `node_directory_rotation_update` AFTER UPDATE ON `node_key_rotations` FOR EACH ROW UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1 AND ((OLD.phase='fencing')<>(NEW.phase='fencing'));
 
 CREATE TRIGGER `objects_capture_delete` AFTER DELETE ON `objects` FOR EACH ROW BEGIN
     DECLARE readers INTEGER DEFAULT 0;

@@ -23,11 +23,7 @@ pub(crate) fn validate(instance: &Instance, role: &str) -> Result<()> {
         label(region, "instance.region")?;
     }
     match role {
-        "single" if instance.node_url.is_none() && instance.listen_node.is_none() => {}
-        "worker" => ensure!(
-            instance.node_url.is_none() && instance.listen_node.is_none(),
-            "standalone workers use outgoing connections"
-        ),
+        "single" | "worker" if instance.node_url.is_none() && instance.listen_node.is_none() => {}
         _ => {
             crate::cluster::directory::listen(instance)?;
         }
@@ -208,7 +204,7 @@ mod tests {
         ] {
             assert!(validate(&i, role).is_ok());
         }
-        assert!(validate(&i, "worker").is_err());
+        assert!(validate(&i, "worker").is_ok());
         assert!(validate(&i, "storage").is_err());
         i.storage_group = Some("host-a".into());
         assert!(validate(&i, "storage").is_ok());

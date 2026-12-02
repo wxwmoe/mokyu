@@ -29,14 +29,13 @@ async fn node_write_admission_recovers_replies_and_renews_over_sessions() -> Res
     let context = controls
         .context(Controls::data_config(&config)?, "data")
         .await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
     let snapshot = context.snapshot()?;
-    controls.choose(&[0, 1]);
+    controls.choose(&[0, 1]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("writes-lose-reply").await?;
     context.client.cursor.store(0, Ordering::Relaxed);
     let mut input = wire::BeginWriteRequest {

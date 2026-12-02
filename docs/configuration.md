@@ -1,6 +1,6 @@
 # 配置参考
 
-默认配置路径为 `/config/config.toml`。单容器与 control、data/worker/node、storage 各有对应模板。远端角色从 `[instance]` 读取 `control_url`，使用本机 `node.json` 验证 control 宣告，再经节点端口同步管理设置。部署密钥和数据库连接配置只交给控制面。[主容器配置](../config.example.toml) · [数据与工作节点配置](../config.node.example.toml) · [存储节点配置](../config.storage.example.toml)
+默认配置路径为 `/config/config.toml`。单容器与 control、data/worker/node/relay、storage 各有对应模板。远端角色从 `[instance]` 读取 `control_url`，使用本机 `node.json` 验证 control 宣告，再经节点端口同步管理设置。部署密钥和数据库连接配置只交给单容器或群集主控。[主容器配置](../config.example.toml) · [远端节点配置](../config.node.example.toml) · [存储节点配置](../config.storage.example.toml)
 
 未知字段、错误类型、超范围数值和无法满足本机内存预算的配置会拒绝启动。保存需要重启的字段时只显示 `restart_required`，新值不会阻塞请求，也不会在当前进程中假装已经生效。
 
@@ -27,7 +27,7 @@
 
 最低兼容版本不代表推荐部署版本。新部署建议选择仍在维护的稳定版或 LTS，并安装该系列最新补丁。
 
-单主控群集由主容器独占元数据库，SQLite 文件仅挂载到主容器。多控制节点群集由 control 连接 PostgreSQL。data/worker/node 从 `instance.control_url` 读取 control 宣告，再通过节点端口调用 RPC，数据库不必向这些节点开放。Mokyu 不执行 PostgreSQL 故障转移，数据库高可用由部署环境提供。
+单主控群集由主容器独占元数据库，SQLite 文件仅挂载到主容器。多控制节点群集由 control 连接 PostgreSQL。data/worker/node/relay 从 `instance.control_url` 读取 control 宣告，再通过节点端口调用 RPC，数据库不必向这些节点开放。Mokyu 不执行 PostgreSQL 故障转移，数据库高可用由部署环境提供。
 
 SQLite 使用 WAL、外键和默认 FULL 同步，数据库及其 `-wal`、`-shm` 文件必须位于可写的本地持久文件系统，不支持网络共享盘。默认文件是 `/data/mokyu.db`；新建数据库和锁文件权限为 `0600`，新建父目录为 `0755`。一个数据库文件只允许一个 Mokyu 实例，符号链接按实际路径识别，数据库硬链接被拒绝。文件被替换或运行锁丢失时进程退出。
 
@@ -58,7 +58,11 @@ SQLite 的运行设置 `io.sqlite_synchronous` 可选 `full`（默认）、`norm
 
 所有角色可选 `instance.region`，用于实例拓扑，独立于 S3 桶地区。省略时不声明地区，修改后重启生效。
 
-单主控、多主控、data、node 和 storage 分别配置自己的 `instance.node_url` 和 `instance.listen_node`。例如，日本 data 在 `0.0.0.0:9003` 监听，宣告 `tcp://jp-data-1.internal.example:9003`，并将 `instance.region` 设为 `jp-tokyo`。给 S3 后端选择这个中转地区后，其他节点可凭 control 授权直接传送失败分片。单容器可省略节点地址，独立 worker 使用出站连接。
+单主控、多主控、relay、data、node 和 storage 分别配置自己的 `instance.node_url` 和 `instance.listen_node`。例如，日本 data 在 `0.0.0.0:9003` 监听，宣告 `tcp://jp-data-1.internal.example:9003`，并将 `instance.region` 设为 `jp-tokyo`。给 S3 后端选择这个中转地区后，其他节点可凭 control 授权直接传送失败分片。单容器可省略节点地址，独立 worker 可省略这两项，只主动连接其他节点。需要其他节点连入时，两项一起配置。
+
+如果希望本机优先走内网，可以在容器的 `/config/hosts` 写入 `10.24.0.8 jp-data-1.internal.example`。本机 Mokyu 会优先通过 `10.24.0.8:9003` 连接这个节点，并按原先宣告的身份验证对方。默认文件不存在、没有匹配的主机名或内网连接失败时，Mokyu 会尝试系统解析。这个设置只用于本机连接 `node_url`。9002 发现和 S3 后端仍使用原有的解析方式。
+
+每行填写一个 IPv4 或 IPv6 地址及对应的主机名，支持 `#` 注释。要使用其他文件，可设置 `instance.node_hosts`。相对路径从主配置文件所在目录计算，启动时必须能读取指定的文件。运行中可以替换文件，格式有误时会继续使用上一份有效映射。
 
 受管理的 S3 后端可在存储策略中设置 `relay_region`，留空时使用直传。该字段填写上面宣告的 Mokyu 地区名。后端原有的 `region` 填写 S3 签名地区。CLI 通过 `mokyu cli storage profile show` 和 `mokyu cli storage profile set` 读取和保存同一项策略。
 
@@ -76,16 +80,17 @@ SQLite 的运行设置 `io.sqlite_synchronous` 可选 `full`（默认）、`norm
 
 storage 必须配置 `storage_group`，`storage_purpose` 默认为 `primary`。启动和分组示例见[存储群集](storage-clusters.md#注册-storage)。
 
-字段按“身份、监听、本机目录、上传缓存、连接池和资源预算”排列。control 的 `instance.name` 是注册名；data/worker/node 的名称来自预创建身份；单容器省略时使用 `single`。
+字段按“身份、监听、本机目录、上传缓存、连接池和资源预算”排列。主控使用 `instance.name` 注册。地区中继和其他远端节点的名称来自预创建身份。单容器省略名称时使用 `single`。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
-| `instance.deployment_key` | 单容器/control 必填 | `mokyu tool keygen` 生成的 64 字符部署密钥，同一部署保持不变；data/worker/node 禁止配置 |
-| `instance.control_url` | data/worker/node 必填 | HTTPS 域名源地址，可含端口；不接受 IP 字面量、用户信息、路径或查询串；单容器/control 禁止配置 |
-| `instance.name` | 单容器为 `single` | control 必填部署内唯一名称；data/worker/node 由 `cluster create` 指定名称 |
-| `instance.listen_control` | single/control：`0.0.0.0:9002`；data/worker/node：`127.0.0.1:9002` | 单容器管理 HTTP；control 提供管理 HTTP 和只读节点宣告；data/worker/node 只提供本机状态与 CLI status |
-| `instance.listen_web` | `0.0.0.0:9001` | 公共读 Web 监听 |
+| `instance.deployment_key` | 单容器和群集主控必填 | 用 `mokyu tool keygen` 生成的 64 字符部署密钥，同一部署使用同一把密钥。地区中继和其他远端节点使用各自的 `node.json` |
+| `instance.control_url` | 地区中继和其他远端节点必填 | 首次发现 control 的 HTTP 或 HTTPS 地址。可填写域名、IPv4 或方括号内的 IPv6，可带端口。填写到主机或端口即可 |
+| `instance.name` | 单容器为 `single` | 主控填写部署内唯一名称。地区中继和其他远端节点在 `cluster create` 时命名 |
 | `instance.listen_s3` | `0.0.0.0:9000` | S3 监听 |
+| `instance.listen_web` | `0.0.0.0:9001` | 公共读 Web 监听 |
+| `instance.listen_mgmt` | 单容器、主控为 `0.0.0.0:9002`，其他节点为 `127.0.0.1:9002` | 管理 HTTP 监听。主容器提供管理界面和 CLI，启用群集时还提供节点发现。地区中继提供本机状态和首次发现，其他远端节点提供本机状态查询 |
+| `instance.listen_node` | 按角色配置，例如 `0.0.0.0:9003` | 节点间原生 TCP 监听，与此节点宣告的 `instance.node_url` 配合使用 |
 | `instance.data_path` | `/data` | 本节点目录，保存 pending、cache 和锁，群集角色另保存 node.json |
 | `instance.data_limit` | 不设总上限 | `data_path` 内的磁盘总额度，包含目录内 local 后端、缓存、暂存、日志和数据库；需重启 |
 | `instance.min_free_space` | `1GiB` | 本地文件写入后必须保留的空间 |
@@ -97,7 +102,7 @@ storage 必须配置 `storage_group`，`storage_purpose` 默认为 `primary`。�
 | `instance.upload_cache_size` | 自动 | 本地待上传暂存上限 |
 | `instance.image_cache_size` | `256MiB` | 管理预览与公共图片处理共用的派生图像缓存上限 |
 | `instance.request_connections` | 自动 | 本节点 HTTP/S3 请求连接池上限 |
-| `instance.database_connections` | 自动 | 单容器/control 数据库连接池上限，control 至少 5；data/worker/node 禁止配置 |
+| `instance.database_connections` | 自动 | 单容器/control 数据库连接池上限，control 至少 5；远端节点禁止配置 |
 | `instance.database_read_connections` | 启用从库时 `min(4, max(1, database_connections / 4))` | control 从库池的独立上限；正整数，需同时配置 replica_database；不扣减主库预算 |
 | `instance.cpu_jobs` | 自动 | 本节点压缩、哈希和加解密等阻塞计算预算 |
 | `instance.stream_memory_budget` | 自动 | 数据流临时内存预算，不是 RSS 硬限制 |
@@ -220,13 +225,14 @@ block key 在数据库生成，创建后算法和材料不可更改。支持 AES
 
 ```sh
 mokyu                 # 单容器模式
-mokyu control         # control
+mokyu control         # 多控制节点群集的主控
+mokyu relay           # 地区中继
 mokyu worker          # worker
 mokyu data            # data
-mokyu cli status      # 本机 control HTTP
+mokyu cli status      # 本机管理端口
 ```
 
-`mokyu cli` 访问 `127.0.0.1:instance.listen_control`。单容器和单主控的主容器使用部署密钥认证，多控制节点群集的 control 使用本机 `node.json` 凭据。worker/data/node 只提供 status。节点只有建立有效会话并完成配置同步后才启动数据入口或任务调度；连接中、恢复中、已隔离或停机排空状态可通过本机状态端口查询。数据库模式由单容器/control 的 `cluster mode single|cluster` 管理，成功切换后重启相应进程。
+`mokyu cli` 连接本机 `127.0.0.1`，端口取自 `instance.listen_mgmt`，默认为 9002。单容器和单主控的主容器使用部署密钥认证，多控制节点群集的主控使用本机 `node.json` 凭据。地区中继和其他远端节点的本机 CLI 提供 `status`。节点建立有效会话并完成配置同步后才启动数据入口或任务调度。连接、恢复、隔离或排空期间也可以查询本机状态。部署模式由单容器或主控的 `cluster mode single|single_control|cluster` 管理，成功切换后重启相应进程。
 
 图片处理属于桶设置，不依赖实例 TOML 开关。设置位置、默认输入上限、媒体库预览和独立的处理预算见[图片处理](image-processing.md)。
 

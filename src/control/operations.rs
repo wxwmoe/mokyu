@@ -523,6 +523,7 @@ async fn execute_inner(app: &Arc<App>, principal: &Principal, command: Command) 
                 }
                 ensure!(confirm, "cluster release requires --confirm");
                 app.node_sessions.release(&name).await?;
+                app.directory.changed.notify_one();
                 Ok(json!({"released": name}))
             }
         },

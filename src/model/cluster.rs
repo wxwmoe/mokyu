@@ -23,6 +23,7 @@ pub(crate) trait NodeSessions: Send + Sync {
     ) -> Result<Option<super::node_rotation::Rotation>>;
     async fn pin_node_key(&self, state: &NodeState, key: &Key, public: &str) -> Result<()>;
     async fn control_directory(&self) -> Result<Vec<(i64, Option<String>)>>;
+    async fn directory_revision(&self) -> Result<i64>;
     async fn node_endpoint(&self, id: Uuid) -> Result<Option<crate::cluster::directory::Endpoint>>;
     async fn announce_node_endpoint(
         &self,

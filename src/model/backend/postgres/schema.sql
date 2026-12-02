@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261202044500.
+-- Generated from the complete postgres migration chain through 20261202104800.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -2270,7 +2270,7 @@ CREATE TABLE public.nodes (
     endpoint_generation bigint,
     CONSTRAINT nodes_credential_generation_check CHECK ((credential_generation > 0)),
     CONSTRAINT nodes_name_check CHECK (((octet_length(name) >= 1) AND (octet_length(name) <= 128))),
-    CONSTRAINT nodes_role_check CHECK ((role = ANY (ARRAY['control'::text, 'data'::text, 'worker'::text, 'node'::text, 'storage'::text])))
+    CONSTRAINT nodes_role_check CHECK ((role = ANY (ARRAY['control'::text, 'relay'::text, 'data'::text, 'worker'::text, 'node'::text, 'storage'::text])))
 );
 
 CREATE TABLE public.nonce_counters (
@@ -2293,7 +2293,7 @@ CREATE TABLE public.notification_consumers (
     generation uuid NOT NULL,
     role text NOT NULL,
     expires_at timestamp with time zone NOT NULL,
-    CONSTRAINT notification_consumers_role_check CHECK ((role = ANY (ARRAY['control'::text, 'data'::text, 'worker'::text, 'node'::text, 'storage'::text])))
+    CONSTRAINT notification_consumers_role_check CHECK ((role = ANY (ARRAY['control'::text, 'relay'::text, 'data'::text, 'worker'::text, 'node'::text, 'storage'::text])))
 );
 
 CREATE TABLE public.notification_targets (
@@ -5077,9 +5077,23 @@ CREATE TRIGGER member_authorization AFTER INSERT OR DELETE OR UPDATE ON public.p
 
 CREATE TRIGGER multipart_tail_requested AFTER UPDATE OF requested ON public.multipart_tails FOR EACH ROW WHEN ((new.requested AND (NOT old.requested))) EXECUTE FUNCTION public.notify_multipart_tail();
 
+CREATE TRIGGER node_directory_handoff_delete AFTER DELETE ON public.node_handoffs FOR EACH ROW WHEN ((old.state = 'offline_ready'::text)) EXECUTE FUNCTION public.bump_node_directory();
+
+CREATE TRIGGER node_directory_handoff_insert AFTER INSERT ON public.node_handoffs FOR EACH ROW WHEN ((new.state = 'offline_ready'::text)) EXECUTE FUNCTION public.bump_node_directory();
+
+CREATE TRIGGER node_directory_handoff_update AFTER UPDATE ON public.node_handoffs FOR EACH ROW WHEN (((old.state = 'offline_ready'::text) <> (new.state = 'offline_ready'::text))) EXECUTE FUNCTION public.bump_node_directory();
+
+CREATE TRIGGER node_directory_rotation_delete AFTER DELETE ON public.node_key_rotations FOR EACH ROW WHEN ((old.phase = 'fencing'::text)) EXECUTE FUNCTION public.bump_node_directory();
+
+CREATE TRIGGER node_directory_rotation_insert AFTER INSERT ON public.node_key_rotations FOR EACH ROW WHEN ((new.phase = 'fencing'::text)) EXECUTE FUNCTION public.bump_node_directory();
+
+CREATE TRIGGER node_directory_rotation_update AFTER UPDATE ON public.node_key_rotations FOR EACH ROW WHEN (((old.phase = 'fencing'::text) <> (new.phase = 'fencing'::text))) EXECUTE FUNCTION public.bump_node_directory();
+
 CREATE TRIGGER node_handoff_changed AFTER INSERT OR UPDATE ON public.node_handoffs FOR EACH ROW EXECUTE FUNCTION public.notify_node_handoff();
 
-CREATE TRIGGER nodes_directory_update AFTER UPDATE OF node_endpoint, enabled, credential_generation ON public.nodes FOR EACH ROW WHEN (((old.role = 'control'::text) AND ((old.node_endpoint IS DISTINCT FROM new.node_endpoint) OR (old.enabled <> new.enabled) OR (old.credential_generation <> new.credential_generation)))) EXECUTE FUNCTION public.bump_node_directory();
+CREATE TRIGGER nodes_directory_delete AFTER DELETE ON public.nodes FOR EACH ROW WHEN ((old.node_endpoint IS NOT NULL)) EXECUTE FUNCTION public.bump_node_directory();
+
+CREATE TRIGGER nodes_directory_update AFTER UPDATE OF node_endpoint, enabled, credential_generation, endpoint_generation ON public.nodes FOR EACH ROW WHEN ((((old.node_endpoint IS NOT NULL) OR (new.node_endpoint IS NOT NULL)) AND ((old.node_endpoint IS DISTINCT FROM new.node_endpoint) OR (old.enabled <> new.enabled) OR (old.credential_generation <> new.credential_generation) OR (old.endpoint_generation IS DISTINCT FROM new.endpoint_generation)))) EXECUTE FUNCTION public.bump_node_directory();
 
 CREATE TRIGGER objects_capture AFTER INSERT OR DELETE OR UPDATE OF stream_id ON public.objects FOR EACH ROW EXECUTE FUNCTION public.mokyu_capture_object();
 

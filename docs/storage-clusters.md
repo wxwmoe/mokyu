@@ -25,7 +25,9 @@ mokyu cli cluster create storage-1 storage
 
 将返回的节点身份保存到 storage 的 `/data/node.json`，权限设为 `0600`。在 `config.storage.example.toml` 中填写 `control_url`、`node_url`、`listen_node` 和 `storage_group`，运行 `mokyu storage`。
 
-例如，`listen_node = "0.0.0.0:9003"` 监听容器的 TCP 端口，`node_url = "tcp://storage-1.internal.example:9003"` 是对端实际拨号的地址。每次启动后，storage 向 control 登记这个地址。在线节点使用签发到 `node.json` 的身份进行双向认证，本机状态和 CLI 使用 `listen_control`。
+`listen_node = "0.0.0.0:9003"` 让 storage 在容器的 TCP 9003 端口监听。每次启动时，storage 都会向 control 宣告自己的 `node_url`，例如 `tcp://storage-1.internal.example:9003`。其他节点使用该地址连接这个节点。
+
+连接时，双方使用各自的 `node.json` 验证对方的身份。本机状态查询和 CLI 使用 `listen_mgmt`。
 
 `instance.region` 可省略，适用于所有角色，与 S3 桶地区独立。`storage_group` 必填，表示部署者确认的独立故障域；不同地区使用相同组名仍算同一组。`storage_purpose` 默认为 `primary`，也可配置 `backup`。已入群成员改变用途或存储分组需要先完成迁移，不能仅靠修改配置改变已有布局。
 

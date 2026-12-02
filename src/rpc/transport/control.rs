@@ -105,7 +105,7 @@ pub(crate) async fn serve(app: Arc<App>) -> Result<()> {
         .announce_node_endpoint(&state, &app.secrets.credential_key, &endpoint)
         .await?;
     super::tcp::prefer_bbr(&listener);
-    let (pool, mut calls) = super::pool::Pool::new(&app.budget);
+    let (pool, mut calls) = super::pool::Pool::new(&app.budget, &app.config.instance.hosts, true);
     app.node_transport
         .set(pool.clone())
         .map_err(|_| anyhow::anyhow!("node transport already active"))?;
@@ -128,11 +128,17 @@ pub(crate) async fn serve(app: Arc<App>) -> Result<()> {
         None,
     );
     tokio::pin!(monitor);
+    let hosts = app.config.instance.hosts.watch();
+    tokio::pin!(hosts);
+    let publisher = app.directory.run(&app);
+    tokio::pin!(publisher);
     let limits = Arc::new(Semaphore::new(app.budget.request_connections));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             result = &mut monitor => return result,
+            _ = &mut hosts => unreachable!(),
+            _ = &mut publisher => unreachable!(),
             _ = maintenance.tick() => pool.maintain(),
             Some(call) = calls.control.recv() => { tasks.spawn(serve_call(app.clone(), local.clone(), call)); }
             Some(call) = calls.data.recv() => { tasks.spawn(serve_call(app.clone(), local.clone(), call)); }
@@ -233,6 +239,15 @@ async fn serve_call(app: Arc<App>, local: Arc<IdentityFile>, mut call: super::po
             })
             .await;
     }
+    if call.lane == Lane::Control && method == wire::NodeMethod::NodeIdentityFollow {
+        if let Err(error) = follow(&app, &call.peer.claims, &mut call.stream).await {
+            let _ = message::status(&mut call.stream, &error).await;
+        }
+        return;
+    }
+    if method == wire::NodeMethod::NodeIdentityForward {
+        return super::relay::forward(app, local, call).await;
+    }
     if call.lane == Lane::Control && (1..=9).contains(&((method as u16) >> 8)) {
         return crate::rpc::server::native(app, &call.peer.claims, method, call.stream).await;
     }
@@ -255,13 +270,107 @@ async fn serve_call(app: Arc<App>, local: Arc<IdentityFile>, mut call: super::po
     }
 }
 
-async fn read_method(stream: &mut Stream) -> Result<wire::NodeMethod, Status> {
+pub(super) async fn read_method(stream: &mut Stream) -> Result<wire::NodeMethod, Status> {
     let number = stream.read_u16().await.map_err(message::io)?;
     wire::NodeMethod::try_from(i32::from(number))
         .map_err(|_| Status::unimplemented("unknown node method"))
 }
 
-async fn handle_identity(
+async fn follow(
+    app: &App,
+    peer: &crate::cluster::certificate::Claims,
+    stream: &mut Stream,
+) -> Result<(), Status> {
+    let cursor = directory_cursor(stream).await?;
+    follow_updates(
+        app.directory.updates.subscribe(),
+        cursor,
+        stream,
+        || async {
+            app.node_sessions
+                .transport_identity(peer, &app.secrets.credential_key)
+                .await
+                .map(|_| ())
+                .map_err(|_| Status::permission_denied("directory subscription revoked"))
+        },
+    )
+    .await
+}
+
+pub(super) async fn directory_cursor(stream: &mut Stream) -> Result<wire::DirectoryCursor, Status> {
+    tokio::time::timeout(Duration::from_secs(10), message::receive(stream, 64))
+        .await
+        .map_err(|_| Status::deadline_exceeded("directory acknowledgement timed out"))??
+        .ok_or_else(|| Status::cancelled("directory subscriber disconnected"))
+}
+
+pub(super) async fn follow_updates<F: Future<Output = Result<(), Status>>>(
+    mut updates: tokio::sync::watch::Receiver<Option<Arc<directory::Announcement>>>,
+    mut cursor: wire::DirectoryCursor,
+    stream: &mut Stream,
+    authorize: impl Fn() -> F,
+) -> Result<(), Status> {
+    let mut previous = None;
+    loop {
+        let state = updates.borrow_and_update().clone();
+        if let Some(a) = state
+            && (a.directory.revision > cursor.revision
+                || (a.directory.revision == cursor.revision
+                    && a.directory.expires_at > cursor.expires_at))
+            && a.directory.expires_at > chrono::Utc::now().timestamp()
+        {
+            authorize().await?;
+            send_directory(stream, &a, previous.as_deref()).await?;
+            cursor = directory_cursor(stream).await?;
+            if cursor.revision != a.directory.revision
+                || cursor.expires_at != a.directory.expires_at
+            {
+                return Err(Status::failed_precondition(
+                    "directory acknowledgement differs from the published revision",
+                ));
+            }
+            previous = Some(a);
+        }
+        tokio::select! {
+            changed = updates.changed() => changed.map_err(|_| Status::unavailable("directory publisher stopped"))?,
+            incoming = message::receive::<_,wire::DirectoryCursor>(stream,64) => {
+                if incoming?.is_some() { return Err(Status::invalid_argument("unsolicited directory acknowledgement")); }
+                return Ok(());
+            }
+        }
+    }
+}
+
+pub(super) async fn send_directory(
+    stream: &mut Stream,
+    announcement: &directory::Announcement,
+    previous: Option<&directory::Announcement>,
+) -> Result<(), Status> {
+    let (bytes, delta) = directory::update_bytes(announcement, previous)
+        .map_err(|_| Status::internal("cannot encode node directory"))?;
+    if bytes.len() > directory::MAX_BYTES {
+        return Err(Status::resource_exhausted("node directory is too large"));
+    }
+    let pages = bytes.chunks(directory::PAGE_BYTES);
+    let total = pages.len();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for (index, payload) in pages.enumerate() {
+            let frame = wire::DirectoryFrame {
+                payload: payload.to_vec(),
+                page: index as u32,
+                more: index + 1 < total,
+                delta,
+            };
+            message::send_message(stream, &frame, directory::PAGE_BYTES + 32).await?;
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .map_err(|_| Status::deadline_exceeded("directory reader is slow"))?
+    .map_err(|_| Status::unavailable("could not send node directory"))
+}
+
+pub(super) async fn handle_identity(
     app: &App,
     local: &IdentityFile,
     certificate: crate::cluster::certificate::Certificate,
@@ -295,6 +404,36 @@ async fn handle_identity(
         .transport_identity(&certificate.claims, &app.secrets.credential_key)
         .await
         .map_err(|_| Status::permission_denied("node identity is inactive"))?;
+    if method == wire::NodeMethod::NodeIdentityDirectory {
+        let _: wire::DirectoryCursor = input(stream, 64).await?;
+        let current = directory::current(app)
+            .await
+            .map_err(|_| Status::unavailable("node directory is unavailable"))?;
+        send_directory(stream, &current, None).await?;
+        return message::finish(stream)
+            .await
+            .map_err(|_| Status::unavailable("node disconnected"));
+    }
+    if method == wire::NodeMethod::NodeIdentitySeed {
+        let _: wire::DirectoryCursor = input(stream, 64).await?;
+        if node.role != "relay" {
+            return Err(Status::permission_denied("relay identity required"));
+        }
+        let seed = directory::current(app)
+            .await
+            .and_then(|a| a.into_seed(&app.secrets.credential_key))
+            .map_err(|_| Status::unavailable("control seed is unavailable"))?;
+        let signed = wire::SignedSeed {
+            announcement: serde_json::to_vec(&seed)
+                .map_err(|_| Status::internal("cannot encode control seed"))?,
+        };
+        message::send_message(stream, &signed, 128 * 1024 + 16)
+            .await
+            .map_err(|_| Status::unavailable("seed reader closed"))?;
+        return message::finish(stream)
+            .await
+            .map_err(|_| Status::unavailable("seed reader disconnected"));
+    }
     if method != wire::NodeMethod::NodeIdentityRegister {
         return Err(Status::unimplemented("unsupported node identity call"));
     }
@@ -312,6 +451,7 @@ async fn handle_identity(
             .announce_node_endpoint(&node, &app.secrets.credential_key, &endpoint)
             .await
             .map_err(|_| Status::permission_denied("node registration refused"))?;
+        app.directory.changed.notify_one();
     } else if node.role != "worker" {
         return Err(Status::invalid_argument(
             "this role requires a node endpoint",
@@ -330,17 +470,15 @@ async fn handle_identity(
 }
 
 pub(crate) async fn dial(
+    hosts: &crate::cluster::hosts::Hosts,
     local: &IdentityFile,
     endpoint: &Endpoint,
     lane: Lane,
 ) -> Result<(Connection, tokio::sync::mpsc::Receiver<Stream>)> {
     let (host, port) = directory::address(&endpoint.url)?;
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(5),
-        TcpStream::connect((host.as_str(), port)),
-    )
-    .await
-    .context("node connection timed out")??;
+    let (tcp, _) = tokio::time::timeout(Duration::from_secs(5), hosts.dial(&host, port))
+        .await
+        .context("node connection timed out")??;
     let link = noise::connect(tcp, local, &endpoint.certificate, lane).await?;
     Ok(Connection::start(link, true, 16))
 }

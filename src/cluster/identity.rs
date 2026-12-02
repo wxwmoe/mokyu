@@ -58,7 +58,7 @@ impl NodeState {
                 && self.credential_generation > 0
                 && matches!(
                     self.role.as_str(),
-                    "control" | "data" | "worker" | "node" | "storage"
+                    "control" | "data" | "worker" | "node" | "storage" | "relay"
                 ),
             "invalid node identity"
         );
@@ -157,6 +157,7 @@ impl IdentityFile {
                 &file.certificate.claims.public_key,
             )
             .await?;
+        app.directory.changed.notify_one();
         Ok(file)
     }
 

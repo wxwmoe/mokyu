@@ -28,7 +28,7 @@ async fn node_work_batches_recover_results_and_preserve_read_pins() -> Result<()
     let context = controls
         .context(NodeConfig::parse(&config, "worker")?, "worker")
         .await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let mut states = context.subscribe();
     let current = context.clone();
     let driver = tokio::spawn(async move {
@@ -53,9 +53,8 @@ async fn node_work_batches_recover_results_and_preserve_read_pins() -> Result<()
     fixture("work-seed").await?;
     let mut worker = tokio::spawn(Worker::new(context.clone())?.run());
     fixture("work-wait-commit").await?;
-    controls.choose(&[1]);
+    controls.choose(&[1]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("stop-first").await?;
     node_state(&mut states, |state| {
         state.phase == Phase::Ready && state.peer == Some(controls.members[1].url.clone())

@@ -27,6 +27,18 @@ impl NodeMethod {
                 | Self::StorageControlSample
         )
     }
+
+    pub(super) fn admits_relay(self) -> bool {
+        matches!(
+            self,
+            Self::NodeSessionsNodeSession
+                | Self::NodeControlResolvePeer
+                | Self::NodeControlProbe
+                | Self::NodeControlSyncNode
+                | Self::NodeControlReportNode
+                | Self::NodeControlCloseNode
+        )
+    }
 }
 
 #[cfg(test)]
@@ -37,17 +49,29 @@ mod tests {
     fn wire_numbers_cover_all_endpoints_and_stream_shapes() {
         let mut counts = [0u16; 14];
         let mut storage_admitted = 0;
+        let mut relay_admitted = 0;
         for number in 1..=u16::MAX {
             if let Ok(method) = NodeMethod::try_from(i32::from(number)) {
                 assert!(method.streaming().is_some());
                 counts[usize::from(number >> 8)] += 1;
                 storage_admitted += u16::from(method.admits_storage());
+                relay_admitted += u16::from(method.admits_relay());
             }
         }
-        assert_eq!(counts, [0, 8, 1, 7, 7, 14, 1, 11, 2, 10, 12, 3, 3, 4]);
+        assert_eq!(counts, [0, 8, 1, 7, 7, 14, 1, 11, 2, 10, 12, 3, 8, 4]);
         assert_eq!(storage_admitted, 8);
+        assert_eq!(relay_admitted, 6);
         for (path, number, shape) in [
             ("/mokyu.node.v1.NodeControl/Probe", 0x0101, (false, false)),
+            (
+                "/mokyu.node.v1.NodeIdentity/Directory",
+                0x0c04,
+                (false, true),
+            ),
+            ("/mokyu.node.v1.NodeIdentity/Follow", 0x0c05, (true, true)),
+            ("/mokyu.node.v1.NodeIdentity/Seed", 0x0c06, (false, false)),
+            ("/mokyu.node.v1.NodeIdentity/Tunnel", 0x0c07, (true, true)),
+            ("/mokyu.node.v1.NodeIdentity/Forward", 0x0c08, (true, true)),
             (
                 "/mokyu.node.v1.NodeSessions/NodeSession",
                 0x0201,

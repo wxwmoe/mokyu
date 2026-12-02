@@ -2,6 +2,12 @@ use super::{Rows, Scalar, Statement};
 use crate::model::node::HandoffRow;
 use uuid::Uuid;
 
+pub(in super::super) fn directory_changed() -> Statement<'static> {
+    sqlx::query(
+        "UPDATE mokyu_meta SET node_directory_revision=node_directory_revision+1 WHERE id=1",
+    )
+}
+
 pub(in super::super) fn role(id: Uuid) -> Rows<'static, (String, bool)> {
     sqlx::query_as("SELECT role,enabled FROM nodes WHERE id=?").bind(id)
 }

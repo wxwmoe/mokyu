@@ -226,14 +226,14 @@ runtime settings 由所有角色共享。保存成功后响应会标记需要重
 | `cluster status` | 返回模式和修订、已登记远端数、就绪 data/worker 数、共享任务归属及存储状态 |
 | `cluster mode single/single_control/cluster` | 在维护模式且工作已排空时切换数据库部署模式，随后必须重启；准备步骤见[模式切换](cluster-deployment.md#模式切换和恢复) |
 | `cluster nodes` | 列出节点 id、名称、角色、启用状态和最近 heartbeat |
-| `cluster handoff UUID` | 查看 data、worker 或 node 的下线状态、修订和剩余工作 |
+| `cluster handoff UUID` | 查看节点的下线状态、修订和剩余工作。地区中继还会等待正在转发的连接结束 |
 | `cluster handoff UUID prepare/cancel/resume --revision N` | 用查询所得修订准备下线、取消准备或恢复服务；只有状态为 `offline_ready` 才可安全下线 |
-| `cluster create NAME data/worker/node/storage` | 在群集模式预创建节点；仅本次返回完整 `node.json`，同名节点拒绝重复创建 |
+| `cluster create NAME data/worker/node/storage/relay` | 在群集模式预创建节点；仅本次返回完整 `node.json`，同名节点拒绝重复创建 |
 | `cluster rekey UUID --generation N` | 要求在线节点通过 RPC 轮换长期身份密钥；N 为当前凭据代次 |
 | `cluster rotate NAME --confirm` | 保留节点 UUID，递增凭据代次并返回新 `node.json`；旧凭据与会话立即失效，原任务租约被撤销 |
 | `cluster release NAME --confirm` | 安全释放节点身份并重新调度共享任务，唯一副本和受保护读取须先排空 |
 
-单容器和单主控主容器的 CLI 使用部署密钥认证。多 control 部署在 PostgreSQL 登记各 control，并在各自的数据目录保存身份。data、worker、node 和 storage 由管理员用 `cluster create` 签发身份。远端节点的本机 CLI 提供 `status`，群集管理命令在控制面执行。[节点身份与恢复](cluster-deployment.md#节点身份与恢复)
+单容器和单主控主容器的 CLI 使用部署密钥认证。多主控部署在 PostgreSQL 登记各主控，并在各自的数据目录保存身份。地区中继（`relay`）、data、worker、node 和 storage 由管理员用 `cluster create` 签发身份。远端节点的本机 CLI 提供 `status`，群集管理命令在控制面执行。[节点身份与恢复](cluster-deployment.md#节点身份与恢复)
 
 把签发的 JSON 保存为目标节点的 `instance.data_path/node.json`，权限设为仅运行用户可读写。文件格式为 `format: 2`，包含部署信任根、本节点的静态私钥、签名身份证明和凭据。部署、节点 UUID、角色和代次在 `certificate.claims` 中。文件上限为 4 KiB。计划内使用 `cluster rekey`，节点自行持久化新材料并接续中断的轮换。远端节点身份丢失或泄露时，用 `cluster rotate` 重发并单独交付新文件。
 
@@ -329,6 +329,7 @@ docker exec mokyu mokyu cli task resume TASK_UUID
 | --- | --- |
 | `mokyu tool keygen` | 生成部署密钥；只输出一次，必须保存到配置文件 |
 | `mokyu tool openapi` | 离线导出管理 OpenAPI，不读取配置或数据库 |
+| `mokyu tool rediscover` | 停止节点后，使用配置的发现地址重新取得签名目录。保留节点身份和已接受的目录修订 |
 | `mokyu cli maintenance enable` | 通过管理 API 进入维护状态；恢复数据库时先停止写入，再用该命令确认维护状态 |
 
 全部在线管理能力在 Web 有对应入口，见[管理指南](management.md)；部署密钥生成、配置文件安装、数据库备份恢复及停止状态的救援仍在部署环境执行。

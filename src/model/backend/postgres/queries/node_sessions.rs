@@ -248,7 +248,7 @@ pub(in super::super) fn node_settings() -> Rows<'static, (String, Value, i64)> {
 
 pub(in super::super) fn control_directory() -> Rows<'static, (i64, Option<String>)> {
     sqlx::query_as(
-        "SELECT m.node_directory_revision,n.node_endpoint FROM mokyu_meta m LEFT JOIN nodes n ON n.role='control' AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation WHERE m.singleton ORDER BY n.id LIMIT 33",
+        "SELECT m.node_directory_revision,n.node_endpoint FROM mokyu_meta m LEFT JOIN nodes n ON n.role IN ('control','relay') AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing') AND NOT EXISTS(SELECT 1 FROM node_handoffs h WHERE h.node_id=n.id AND (h.state='offline_ready' OR (n.role='relay' AND h.state<>'serving'))) WHERE m.singleton ORDER BY n.id LIMIT 1025",
     )
 }
 
@@ -256,7 +256,7 @@ pub(in super::super) async fn registered_endpoint(
     backend: &super::super::Backend,
     id: Uuid,
 ) -> anyhow::Result<Option<crate::cluster::directory::Endpoint>> {
-    let json:Option<String>=sqlx::query_scalar("SELECT n.node_endpoint FROM nodes n WHERE n.id=$1 AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND n.key_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing')").bind(id).fetch_optional(&backend.pool).await?;
+    let json:Option<String>=sqlx::query_scalar("SELECT n.node_endpoint FROM nodes n WHERE n.id=$1 AND n.enabled=TRUE AND n.node_endpoint IS NOT NULL AND n.endpoint_generation=n.credential_generation AND n.key_generation=n.credential_generation AND NOT EXISTS(SELECT 1 FROM node_key_rotations r WHERE r.node_id=n.id AND r.phase='fencing') AND NOT EXISTS(SELECT 1 FROM node_handoffs h WHERE h.node_id=n.id AND (h.state='offline_ready' OR (n.role='relay' AND h.state<>'serving')))").bind(id).fetch_optional(&backend.pool).await?;
     Ok(json.as_deref().map(serde_json::from_str).transpose()?)
 }
 

@@ -40,30 +40,42 @@ impl NodeContext {
         self.observations.start(&self);
         let mut mode = self.mode.subscribe();
         let mut connection = Uuid::new_v4();
+        let mut acknowledged = None;
         let mut epoch = 0;
         let mut failures = 0u32;
+        let mut handoff = None;
         loop {
             if *mode.borrow() == Mode::Stopped {
                 return Ok(());
             }
             // Fence old cached authorization before activation can retire its target generation.
-            self.current
-                .send_modify(|state| state.phase = Phase::Recovering);
-            if let Some(reads) = self.foreground.lock().unwrap().upgrade() {
-                reads.notify_public(true, &[]);
-            }
-            let result = tokio::select! {
-                result = self.client.open(self.boot, connection, epoch) => result,
-                _ = stopped(&mut mode) => return Ok(()),
+            let result = if let Some(session) = handoff.take() {
+                Ok(session)
+            } else {
+                self.current
+                    .send_modify(|state| state.phase = Phase::Recovering);
+                if let Some(reads) = self.foreground.lock().unwrap().upgrade() {
+                    reads.notify_public(true, &[]);
+                }
+                tokio::select! {
+                    result = self.client.reopen_session(self.boot, connection, epoch, acknowledged) => result,
+                    _ = stopped(&mut mode) => return Ok(()),
+                }
             };
             let result = match result {
                 Ok(mut session) => {
                     epoch = session.welcome.epoch;
+                    acknowledged = Some(session.connection_id);
                     // Retain a connection ID until Welcome resolves an uncertain takeover.
                     connection = Uuid::new_v4();
+                    let route = session.link.clone();
                     let result = tokio::select! {
-                        result = self.connected(&mut session, &mut failures) => result,
+                        biased;
                         _ = stopped(&mut mode) => return Ok(()),
+                        next = self.client.follow_session(route,self.boot,connection,epoch) => {
+                            next.map(|replacement| {handoff = Some(replacement);})
+                        }
+                        result = self.connected(&mut session, &mut failures) => result,
                     };
                     result
                 }
@@ -245,7 +257,9 @@ impl NodeContext {
                         .during(async { Ok(self.client.contains(peer).await) })
                         .await?
                     {
-                        return Err(Status::unavailable("session origin left control DNS"));
+                        return Err(Status::unavailable(
+                            "session ingress left the control directory",
+                        ));
                     }
                 }
             }

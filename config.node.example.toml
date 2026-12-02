@@ -1,15 +1,20 @@
-# For `mokyu data`, `mokyu worker` or `mokyu node` (data + worker).
+# For `mokyu data`, `mokyu worker`, `mokyu node` (data + worker), or `mokyu relay`.
 # Provision this role with `mokyu cli cluster create NAME ROLE` on control,
 # then save the returned identity as /data/node.json with mode 0600.
 # Node names come from the provisioned identity.
 [instance]
 control_url = "https://control.example.com"
-#region = "dc-1" # Region of the instance performing storage I/O.
-# Required for data and node. Standalone workers only open outgoing connections.
+#region = "dc-1" # Region used for nearby node selection and storage I/O.
+# Required for data, node and relay. Workers can omit both node_url and listen_node for outbound-only connections.
 #node_url = "tcp://data-1.internal.example:9003"
-#listen_node = "0.0.0.0:9003"
-listen_web = "0.0.0.0:9001"
+#node_hosts = "/config/hosts"
+
+# Listeners
 listen_s3 = "0.0.0.0:9000"
+listen_web = "0.0.0.0:9001"
+#listen_mgmt = "127.0.0.1:9002"
+#listen_node = "0.0.0.0:9003"
+
 data_path = "/data"
 #data_limit = "100GiB" # Total disk allocation below data_path.
 min_free_space = "1GiB"

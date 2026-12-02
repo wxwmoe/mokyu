@@ -52,7 +52,7 @@ async fn node_checks_verify_bodies_and_report_owned_sources() -> Result<()> {
     let context = controls
         .context(Controls::data_config(&config)?, "data")
         .await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
@@ -139,9 +139,8 @@ async fn node_checks_verify_bodies_and_report_owned_sources() -> Result<()> {
     .await?;
     fixture("checks-queued").await?;
     // Reconnect before retrying the committed report; its task identities remain stable.
-    controls.choose(&[1]);
+    controls.choose(&[1]).await;
 
-    context.client.addresses.lock().await.refresh_at = Instant::now();
     fixture("stop-first").await?;
     node_state(&mut states, |state| {
         state.phase == Phase::Ready

@@ -53,11 +53,11 @@ fn instance(text: &str) -> Result<config::Instance> {
         value.control_url.is_none()
             && value.deployment_key.is_none()
             && value.name.is_none()
-            && value.listen_control == config::Instance::default().listen_control
+            && value.listen_mgmt == config::Instance::default().listen_mgmt
             && value.listen_web == config::Instance::default().listen_web,
         "testing accepts local S3 and resource settings only"
     );
-    value.listen_control = "127.0.0.1:9002".into();
+    value.listen_mgmt = "127.0.0.1:9002".into();
     value.testing = true;
     Ok(value)
 }

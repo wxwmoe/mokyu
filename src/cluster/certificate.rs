@@ -111,7 +111,7 @@ impl Certificate {
                 && claims.credential_generation > 0
                 && matches!(
                     claims.role.as_str(),
-                    "control" | "node" | "worker" | "data" | "storage"
+                    "control" | "node" | "worker" | "data" | "storage" | "relay"
                 )
                 && decode::<32>(&claims.public_key)?.as_slice() == public_key,
             "node identity does not match its transport key"

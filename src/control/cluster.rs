@@ -56,9 +56,23 @@ async fn read_admin(actor: &Identity, app: &App) -> Result<(), HttpError> {
 pub(crate) async fn overview(app: &App) -> Result<ClusterOverview> {
     let desired = crate::model::node::desired(app).await?;
     let cluster = &app.node_inventory;
+    let nodes = cluster.node_counts(&desired).await?;
+    let mut ready_controls = 0;
+    let mut ready_relays = 0;
+    for row in &nodes {
+        if row.contact == "online" && row.work == "normal" {
+            match row.role.as_str() {
+                "control" => ready_controls += row.count.parse::<i64>()?,
+                "relay" => ready_relays += row.count.parse::<i64>()?,
+                _ => {}
+            }
+        }
+    }
     Ok(ClusterOverview {
         deployment: cluster.status().await?,
-        nodes: cluster.node_counts(&desired).await?,
+        ready_controls,
+        ready_relays,
+        nodes,
         settings: cluster.setting_counts(&desired).await?,
         observed_at: chrono::Utc::now(),
     })
@@ -136,8 +150,10 @@ pub(crate) async fn node_status(
     let more_tasks = tasks.len() > 20;
     tasks.truncate(20);
     let handoff = if node.enabled
-        && (matches!(node.role.as_str(), "data" | "worker" | "node" | "storage")
-            || node.role == "control" && app.deployment_mode() == "cluster")
+        && (matches!(
+            node.role.as_str(),
+            "data" | "worker" | "node" | "storage" | "relay"
+        ) || node.role == "control" && app.deployment_mode() == "cluster")
     {
         Some(
             app.node_sessions
@@ -177,6 +193,7 @@ pub(super) async fn handoff(
     let view = app.node_sessions.handoff(principal, id, input).await?;
     if changed {
         use crate::model::notification::Signal;
+        app.directory.changed.notify_one();
         app.notifications.hint(&Signal::State);
         app.notifications.hint(&Signal::OwnerReady(id));
     }
@@ -264,6 +281,7 @@ pub(crate) async fn release(
         return Err(anyhow::anyhow!("release requires confirm=true").into());
     }
     app.node_sessions.release(&name).await?;
+    app.directory.changed.notify_one();
     Ok(Json(serde_json::json!({"released": name})))
 }
 
@@ -295,7 +313,7 @@ pub(crate) async fn recover(
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateNodeInput {
     name: String,
-    #[schema(example = "data", pattern = "^(data|worker|node|storage)$")]
+    #[schema(example = "data", pattern = "^(data|worker|node|storage|relay)$")]
     role: String,
 }
 

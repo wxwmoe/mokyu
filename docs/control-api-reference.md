@@ -413,15 +413,15 @@ runtime settings 首次从空数据库启动时由当前配置生成，之后由
 | `GET /api/v1/cluster/status` | 读取 deployment mode、enabled 节点数和 local storage 数 |
 | `POST /api/v1/cluster/mode` | 在维护模式、工作已排空且独占运行权时切换 single/cluster，递增 mode revision；当前进程保持受限，必须重启 |
 | `GET /api/v1/cluster/nodes` | 列出节点名称、角色、启用状态和最近 heartbeat |
-| `POST /api/v1/cluster/nodes` | `{name,role}` 预创建 data/worker/node/storage；同名节点拒绝，返回一次性完整 `node.json` |
+| `POST /api/v1/cluster/nodes` | `{name,role}` 预创建 data/worker/node/storage/relay；同名节点拒绝，返回一次性完整 `node.json` |
 | `POST /api/v1/cluster/nodes/{id}/key-rotation` | 提交当前 generation，请求节点在线轮换长期密钥 |
-| `POST /api/v1/cluster/nodes/{name}/credentials` | `{confirm:true}` 轮换 data/worker/node/storage 凭据；保留 UUID、递增代次、撤销旧会话与任务租约，返回新 `node.json` |
+| `POST /api/v1/cluster/nodes/{name}/credentials` | `{confirm:true}` 轮换 data/worker/node/storage/relay 凭据；保留 UUID、递增代次、撤销旧会话与任务租约，返回新 `node.json` |
 | `POST /api/v1/cluster/nodes/{name}/release` | 释放节点、撤销凭据并重新排队其任务 |
 | `POST /api/v1/cluster/recover` | 使用 deployment key 确认恢复模式并释放待恢复节点；仅 control 可调用 |
 
-单主控群集与多控制节点群集均提供部署和节点只读查询。`remote_nodes` 排除主控和已释放身份，`ready_data`、`ready_workers` 统计就绪的远端能力，单主控的 `remote_work` 记录是否已交出共享任务。单主控的模式切换、节点登记、轮换及释放使用本机 CLI。`GET /api/v1/cluster/nodes/{id}/status` 的 `handoff` 显示 data、worker、node 的临时下线状态、当前修订及阻塞计数。对同一节点 `POST /api/v1/cluster/nodes/{id}/handoff`，提交 `{"action":"prepare","revision":0}`（修订取自当次查询）；`cancel` 取消准备，`resume` 恢复服务。修订过期返回冲突，应重新查询。离线节点需要重新连接并核对后才能完成交接。
+单主控群集与多控制节点群集均提供部署和节点只读查询。`remote_nodes` 排除主控和已释放身份，`ready_controls` 和 `ready_relays` 分别统计可用主控与地区中继，`ready_data` 和 `ready_workers` 统计就绪的远端数据与工作能力，单主控的 `remote_work` 记录是否已交出共享任务。单主控的模式切换、节点登记、轮换及释放使用本机 CLI。`GET /api/v1/cluster/nodes/{id}/status` 的 `handoff` 显示节点的临时下线状态、当前修订及阻塞计数。地区中继准备下线时会等待正在转发的连接结束。对同一节点 `POST /api/v1/cluster/nodes/{id}/handoff`，提交 `{"action":"prepare","revision":0}`（修订取自当次查询）；`cancel` 取消准备，`resume` 恢复服务。修订过期返回冲突，应重新查询。离线节点需要重新连接并核对后才能完成交接。
 
-节点丢失 `node.json` 时先释放旧节点，再重启对应角色完成本机注册。节点凭据不会出现在 URL、列表或普通 API 响应中。
+远端节点丢失 `node.json` 时，在主控用 `mokyu cli cluster rotate NAME --confirm` 重发身份文件，保存到该节点的数据目录，再以原角色启动。节点凭据不会出现在 URL、列表或普通 API 响应中。
 
 创建和轮换要求群集模式、管理员权限及最近验证密码；system Token 遵守相同管理权限。一次性交付的节点身份文件包含格式、部署信任根、签发证书、本节点的静态私钥和凭据，应作为秘密文件保存。名称为 1～128 字节，不含首尾空白、控制字符或 `/`。control 身份通过本机恢复流程管理。节点直连使用独立认证，见[节点 RPC](node-rpc.md)。
 

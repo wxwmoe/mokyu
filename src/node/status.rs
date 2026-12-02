@@ -36,13 +36,13 @@ impl NodeContext {
         } else {
             "starting"
         };
-        json!({
+        let mut view = json!({
             "version": env!("CARGO_PKG_VERSION"), "role": self.client.identity.role,
             "region": self.config.instance.region,
             "deployment_mode": state.deployment_mode, "deployment_mode_revision": state.mode_revision, "ready": self.ready(), "phase": state.phase,
             "maintenance": state.maintenance, "draining": state.draining,
             "handoff_revision": state.handoff_revision,
-            "handoff_reconciled": self.client.identity.role == "worker" || self.handoff_checked.load(std::sync::atomic::Ordering::Acquire) == state.handoff_revision,
+            "handoff_reconciled": matches!(self.client.identity.role.as_str(),"worker" | "relay") || self.handoff_checked.load(std::sync::atomic::Ordering::Acquire) == state.handoff_revision,
             "node_id": self.client.identity.node_id, "boot_id": self.boot,
             "runtime": runtime, "resources": self.budget.get(),
             "image_processing": self.budget.get().map(|b| crate::processing::image::job::capacity(b.pack_memory_units)),
@@ -63,7 +63,14 @@ impl NodeContext {
             "configuration": state.snapshot.as_ref().map(|snapshot| snapshot.settings.view()),
             "control": {"url": self.config.instance.control_url, "peer": state.peer,
                 "id": state.control_id, "epoch": state.epoch, "last_error": state.last_error}
-        })
+        });
+        if self.client.identity.role == "relay" {
+            view["relay_tunnels"] = json!(
+                self.relay_tunnels
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+        }
+        view
     }
 }
 

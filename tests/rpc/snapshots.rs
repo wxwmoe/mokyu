@@ -29,7 +29,7 @@ async fn node_read_snapshots_survive_mutations_and_gc() -> Result<()> {
     let context = controls
         .context(Controls::data_config(&config)?, "data")
         .await?;
-    controls.choose(&[0]);
+    controls.choose(&[0]).await;
     let mut states = context.subscribe();
     let driver = tokio::spawn(context.clone().run());
     let initial = node_state(&mut states, |state| state.phase == Phase::Ready).await?;
@@ -94,9 +94,8 @@ async fn node_read_snapshots_survive_mutations_and_gc() -> Result<()> {
         let old_object = old.reply.object.clone();
         fixture(&format!("snapshots-{case}-mutate")).await?;
         if case == "repack" {
-            controls.choose(&[0, 1]);
+            controls.choose(&[0, 1]).await;
 
-            context.client.addresses.lock().await.refresh_at = Instant::now();
             fixture("stop-first").await?;
             node_state(&mut states, |state| {
                 state.phase == Phase::Ready && state.epoch > initial.epoch

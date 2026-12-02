@@ -53,6 +53,11 @@ pub(super) async fn handle(
     let Some(row) = row else {
         return Ok(wire::KeyRotationReply::default());
     };
+    if method == wire::NodeMethod::NodeIdentityConfirm
+        && matches!(row.phase.as_str(), "fencing" | "committed")
+    {
+        app.directory.changed.notify_one();
+    }
     #[cfg(feature = "fault-injection")]
     if method == wire::NodeMethod::NodeIdentityConfirm {
         if row.phase == "fencing" {
@@ -104,6 +109,7 @@ fn parse(value: &str) -> Result<Uuid, Status> {
 }
 
 async fn advance(
+    hosts: &crate::cluster::hosts::Hosts,
     path: &Path,
     file: &mut IdentityFile,
     endpoint: &Endpoint,
@@ -168,17 +174,23 @@ async fn advance(
             Some(serde_json::from_slice(&prepared.certificate_json)?);
         write_identity(path, file).await?;
     }
-    prove(path, file, endpoint).await
+    prove(hosts, path, file, endpoint).await
 }
 
-async fn prove(path: &Path, file: &mut IdentityFile, endpoint: &Endpoint) -> Result<bool> {
+async fn prove(
+    hosts: &crate::cluster::hosts::Hosts,
+    path: &Path,
+    file: &mut IdentityFile,
+    endpoint: &Endpoint,
+) -> Result<bool> {
     let operation = file
         .pending
         .as_ref()
         .context("missing pending rotation")?
         .operation;
     let candidate = file.candidate()?;
-    let (new_connection, _incoming) = control::dial(&candidate, endpoint, Lane::Control).await?;
+    let (new_connection, _incoming) =
+        control::dial(hosts, &candidate, endpoint, Lane::Control).await?;
     let proof: wire::KeyRotationReply = control::unary(
         &new_connection,
         wire::NodeMethod::NodeIdentityConfirm,
@@ -223,22 +235,25 @@ async fn observe(
             (_, Some(directory)) => directory.controls(file, refresh).await?,
             _ => anyhow::bail!("no control directory"),
         };
-        for endpoint in controls {
+        for endpoint in controls
+            .into_iter()
+            .filter(|e| e.certificate.claims.role == "control")
+        {
             let result = async {
                 if file
                     .pending
                     .as_ref()
                     .is_some_and(|pending| pending.certificate.is_some())
                 {
-                    return prove(&path, file, &endpoint).await;
+                    return prove(&instance.hosts, &path, file, &endpoint).await;
                 }
                 let conn = match pool {
-                    Some(pool) => {
-                        let conn = pool.connection(file, &endpoint, Lane::Control).await?;
-                        pool.connection(file, &endpoint, Lane::Data).await?;
-                        conn
+                    Some(pool) => pool.connection(file, &endpoint, Lane::Control).await?,
+                    None => {
+                        control::dial(&instance.hosts, file, &endpoint, Lane::Control)
+                            .await?
+                            .0
                     }
-                    None => control::dial(file, &endpoint, Lane::Control).await?.0,
                 };
                 if file.pending.is_none() && !registered.as_ref().is_some_and(|c| c.same(&conn)) {
                     let reply: wire::NodeRegistrationReply = control::unary(
@@ -254,8 +269,9 @@ async fn observe(
                         reply.control_id == endpoint.certificate.claims.node_id.to_string(),
                         "unexpected control identity"
                     );
-                    if pool.is_some() {
+                    if let Some(pool) = pool {
                         *registered = Some(conn.clone());
+                        pool.warm_data(file, &endpoint);
                     }
                 }
                 if let Some(pool) = pool {
@@ -270,7 +286,7 @@ async fn observe(
                     ensure!(response == probe, "node probe mismatch");
                     pool.probe(&endpoint.certificate, start.elapsed());
                 }
-                advance(&path, file, &endpoint, &conn).await
+                advance(&instance.hosts, &path, file, &endpoint, &conn).await
             }
             .await;
             match result {

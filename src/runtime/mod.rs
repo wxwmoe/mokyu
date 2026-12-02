@@ -58,6 +58,42 @@ fn run_once() -> Result<()> {
             ToolCommand::Openapi => {
                 println!("{}", serde_json::to_string_pretty(&control::schema())?)
             }
+            ToolCommand::Rediscover => {
+                let path = args
+                    .config
+                    .as_deref()
+                    .unwrap_or_else(|| std::path::Path::new("/config/config.toml"));
+                let config: config::node::NodeConfig =
+                    toml::from_str(&std::fs::read_to_string(path)?).map_err(|_| {
+                        anyhow::anyhow!("rediscovery requires a node configuration")
+                    })?;
+                let _lock = lock_directory(&config.instance.data_path)?;
+                let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+                let revision = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        let file = cluster::identity::read_identity(
+                            &config.instance.data_path.join("node.json"),
+                        )
+                        .await?
+                        .ok_or_else(|| anyhow::anyhow!("node.json is missing"))?;
+                        let (config, _) =
+                            config::node::NodeConfig::load(path, &file.certificate.claims.role)?;
+                        let instance = config.instance;
+                        cluster::directory::Discovery::new(
+                            instance
+                                .control_url
+                                .as_deref()
+                                .expect("validated node configuration"),
+                            &instance.data_path,
+                            instance.hosts,
+                        )?
+                        .rediscover(&file)
+                        .await
+                    })?;
+                println!("Control directory revision {revision}");
+            }
         }
         return Ok(());
     }
@@ -70,8 +106,11 @@ fn run_once() -> Result<()> {
             .build()?
             .block_on(crate::dump::run(command));
     }
+    let explicit = args.config.as_deref();
+    let path = explicit.unwrap_or_else(|| std::path::Path::new("/config/config.toml"));
     let role = match args.command.as_ref() {
         Some(Command::Control { .. }) => Role::Control,
+        Some(Command::Relay) => Role::Relay,
         Some(Command::Worker { .. }) => Role::Worker,
         Some(Command::Data { .. }) => Role::Data,
         Some(Command::Node { .. }) => Role::Node,
@@ -79,8 +118,6 @@ fn run_once() -> Result<()> {
         _ => Role::Single,
     };
     let testing = matches!(args.command, Some(Command::Testing));
-    let explicit = args.config.as_deref();
-    let path = explicit.unwrap_or_else(|| std::path::Path::new("/config/config.toml"));
     set_process_title(if testing { "testing" } else { role.title() });
     let start_maintenance = args.maintenance || role.maintenance(args.command.as_ref());
     if let Some(Command::Cli { command }) = args.command {
@@ -93,7 +130,10 @@ fn run_once() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("TLS provider initialization failed"))?;
-    if matches!(role, Role::Data | Role::Worker | Role::Node | Role::Storage) {
+    if matches!(
+        role,
+        Role::Data | Role::Worker | Role::Node | Role::Storage | Role::Relay
+    ) {
         anyhow::ensure!(
             !start_maintenance,
             "set deployment maintenance on control before starting nodes"

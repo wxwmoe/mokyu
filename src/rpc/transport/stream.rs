@@ -27,19 +27,26 @@ pub(crate) struct Stream {
     io: Compat<yamux::Stream>,
     usage: Arc<Usage>,
     pub(crate) cursor: Option<Arc<super::records::Cursor>>,
-    _permits: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    _permits: Permits,
 }
 
+pub(super) type Permits = (OwnedSemaphorePermit, OwnedSemaphorePermit);
+
 impl Usage {
-    pub(super) fn wrap(self: &Arc<Self>, stream: yamux::Stream) -> Option<Stream> {
-        let local = self.local.clone().try_acquire_owned().ok()?;
-        let global = self.global.clone().try_acquire_owned().ok()?;
-        Some(Stream {
+    pub(super) fn reserve(&self) -> Option<Permits> {
+        Some((
+            self.local.clone().try_acquire_owned().ok()?,
+            self.global.clone().try_acquire_owned().ok()?,
+        ))
+    }
+
+    pub(super) fn wrap(self: &Arc<Self>, stream: yamux::Stream, permits: Permits) -> Stream {
+        Stream {
             cursor: self.records.as_ref().map(|r| r.register(stream.id().val())),
             io: stream.compat(),
             usage: self.clone(),
-            _permits: (local, global),
-        })
+            _permits: permits,
+        }
     }
 
     pub(super) fn in_flight(&self) -> usize {

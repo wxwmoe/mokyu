@@ -17,7 +17,6 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    net::TcpStream,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     time::{Instant, timeout},
 };
@@ -61,6 +60,8 @@ struct Socket {
 }
 
 struct Group {
+    routes: Option<Arc<[std::net::IpAddr]>>,
+    retry_route: Instant,
     slots: Vec<Option<Socket>>,
     target: usize,
     since: Instant,
@@ -79,6 +80,8 @@ struct Group {
 impl Group {
     fn new(lane: Lane) -> Self {
         Self {
+            routes: None,
+            retry_route: Instant::now(),
             slots: (0..lane.ceiling()).map(|_| None).collect(),
             target: 1,
             since: Instant::now(),
@@ -177,18 +180,29 @@ impl Group {
         self.bytes = bytes;
         self.busy = 0;
         self.since = now;
-        for slot in self.slots.iter_mut().skip(self.target) {
+        let routes = self.routes.as_deref();
+        let mut preferred = self.sockets().filter(|c| preferred_path(c, routes)).count();
+        let mut survivors = self.sockets().count();
+        for slot in self.slots.iter_mut().rev() {
             if let Some(conn) = slot.as_ref().and_then(|s| s.handle.as_ref())
                 && conn.in_flight() == 0
+                && conn.queued() == 0
+                && ((!preferred_path(conn, routes) && preferred > 0)
+                    || (survivors > self.target && (preferred == 0 || survivors == preferred)))
             {
+                preferred -= usize::from(preferred_path(conn, routes));
                 conn.close();
                 *slot = None;
+                survivors -= 1;
             }
         }
     }
 }
 
 pub(crate) struct Pool {
+    hosts: crate::cluster::hosts::Hosts,
+    controls: std::sync::RwLock<Option<(i64, HashMap<Uuid, Endpoint>)>>,
+    pub(super) revision: tokio::sync::watch::Sender<i64>,
     groups: Mutex<HashMap<PeerKey, Group>>,
     physical: [Arc<Semaphore>; 2],
     logical: [Arc<Semaphore>; 2],
@@ -196,6 +210,13 @@ pub(crate) struct Pool {
     changed: Notify,
     dialing: Mutex<HashSet<PeerKey>>,
     handshakes: Arc<Semaphore>,
+}
+
+fn preferred_path(conn: &Connection, routes: Option<&[std::net::IpAddr]>) -> bool {
+    match routes {
+        Some(ips) => conn.remote_ip.is_some_and(|ip| ips.contains(&ip)),
+        None => !conn.mapped,
+    }
 }
 
 struct Dial<'a> {
@@ -235,25 +256,70 @@ impl Drop for Reservation {
 }
 
 impl Pool {
-    pub(crate) fn new(budget: &Budget) -> (Arc<Self>, Incoming) {
+    pub(crate) fn uses_preferred_address(&self, connection: &Connection, url: &str) -> bool {
+        if !connection.mapped && !self.hosts.has_entries() {
+            return true;
+        }
+        directory::address(url).is_ok_and(|(host, _)| {
+            preferred_path(connection, self.hosts.addresses(&host).as_deref())
+        })
+    }
+
+    pub(super) fn control_streams(&self) -> Arc<Semaphore> {
+        self.logical[Lane::Control.index()].clone()
+    }
+    pub(crate) fn new(
+        budget: &Budget,
+        hosts: &crate::cluster::hosts::Hosts,
+        serves_control: bool,
+    ) -> (Arc<Self>, Incoming) {
         let capacity = (budget.memory_bytes / (STREAMS as u64 * 256 * 1024 * 8)).max(2) as usize;
-        let per_lane = capacity.min((budget.request_connections / 2).max(1));
-        Self::bounded(per_lane, (budget.data_slots * 4).clamp(4, 128))
+        let data_connections = capacity.min((budget.request_connections / 2).max(1));
+        let data_streams = (budget.data_slots * 4).clamp(4, 128);
+        let (control_connections, control_streams) = if serves_control {
+            // Sessions, directory subscriptions and relay tunnels each hold a stream while idle.
+            // Allow one 256 KiB receive window per 4 MiB of memory on the control lane.
+            let windows = (budget.memory_bytes / (4 * 1024 * 1024)).max(2) as usize;
+            (
+                budget.request_connections.min(windows / 2),
+                budget.request_connections.saturating_mul(2).min(windows),
+            )
+        } else {
+            (data_connections, data_streams)
+        };
+        Self::with_hosts(
+            [control_connections, data_connections],
+            [control_streams, data_streams],
+            hosts.clone(),
+        )
     }
 
     pub(crate) fn bounded(connections: usize, streams: usize) -> (Arc<Self>, Incoming) {
-        let (control_tx, control) = mpsc::channel(streams);
-        let (data_tx, data) = mpsc::channel(streams);
-        let permits = |count| std::array::from_fn(|_| Arc::new(Semaphore::new(count)));
+        Self::with_hosts([connections; 2], [streams; 2], Default::default())
+    }
+
+    fn with_hosts(
+        connections: [usize; 2],
+        streams: [usize; 2],
+        hosts: crate::cluster::hosts::Hosts,
+    ) -> (Arc<Self>, Incoming) {
+        let (control_tx, control) = mpsc::channel(streams[Lane::Control.index()]);
+        let (data_tx, data) = mpsc::channel(streams[Lane::Data.index()]);
+        let permits = |count| Arc::new(Semaphore::new(count));
         (
             Arc::new(Self {
+                hosts,
+                controls: Default::default(),
+                revision: Default::default(),
                 groups: Default::default(),
-                physical: permits(connections),
-                logical: permits(streams),
+                physical: connections.map(permits),
+                logical: streams.map(permits),
                 queues: [control_tx, data_tx],
                 changed: Notify::new(),
                 dialing: Default::default(),
-                handshakes: Arc::new(Semaphore::new(connections.clamp(2, 64))),
+                handshakes: Arc::new(Semaphore::new(
+                    connections[0].max(connections[1]).clamp(2, 64),
+                )),
             }),
             Incoming { control, data },
         )
@@ -283,14 +349,27 @@ impl Pool {
         let threshold = if lane == Lane::Control { 4 } else { 2 };
         let saturated = group.sockets().all(|s| s.in_flight() >= threshold);
         group.sample(lane, pressure && saturated, control_p95);
+        if pressure
+            && lane == Lane::Control
+            && group.target < lane.ceiling()
+            && group.sockets().count() >= group.target
+            && group.sockets().all(|c| c.in_flight() >= STREAMS - 1)
+        {
+            group.target = (group.target * 2).min(lane.ceiling());
+        }
         let count = group.slots.iter().filter(|s| s.is_some()).count();
         (
             group
                 .slots
                 .iter()
-                .take(group.target)
                 .filter_map(|s| s.as_ref()?.handle.as_ref())
-                .min_by_key(|c| c.in_flight())
+                .min_by_key(|c| {
+                    (
+                        !preferred_path(c, group.routes.as_deref()),
+                        c.mapped,
+                        c.in_flight(),
+                    )
+                })
                 .cloned(),
             group.target,
             count < group.target,
@@ -358,18 +437,20 @@ impl Pool {
     ) -> Result<Option<Connection>> {
         timeout(
             Duration::from_secs(5),
-            self.exchange(link, local, initiated, target),
+            self.attach_at(link, local, initiated, target, None, None),
         )
         .await
         .context("node pool admission timed out")?
     }
 
-    async fn exchange(
+    async fn attach_at(
         self: &Arc<Self>,
         mut link: Link,
         local: &IdentityFile,
         initiated: bool,
         target: usize,
+        address: Option<&str>,
+        revision: Option<i64>,
     ) -> Result<Option<Connection>> {
         let peer = link.peer.clone();
         let lane = link.lane;
@@ -424,6 +505,18 @@ impl Pool {
             reserved.capacity.take(),
         );
         {
+            let controls = self.controls.read().unwrap();
+            ensure!(
+                revision.is_none_or(|r| controls.as_ref().map_or(0, |c| c.0) == r),
+                "node directory changed during connection setup"
+            );
+            // A relay registers and reports its drain over this upstream connection.
+            // The full control has already checked its identity against the database.
+            let upstream = !initiated && mine.role == "control" && peer.claims.role == "relay";
+            ensure!(
+                upstream || Self::control_allowed(controls.as_ref(), &peer, address),
+                "peer endpoint changed during admission"
+            );
             let mut groups = self.groups.lock().unwrap();
             let group = groups
                 .get_mut(&reserved.key)
@@ -460,14 +553,82 @@ impl Pool {
         endpoint: &Endpoint,
         lane: Lane,
     ) -> Result<Connection> {
+        self.connection_at(file, endpoint, lane, None).await
+    }
+
+    pub(crate) fn warm_data(self: &Arc<Self>, file: &IdentityFile, endpoint: &Endpoint) {
+        if file.certificate.claims.role == "relay"
+            || self
+                .established(&endpoint.certificate, Lane::Data)
+                .is_some()
+        {
+            return;
+        }
+        let (pool, file, endpoint) = (self.clone(), file.clone(), endpoint.clone());
+        tokio::spawn(async move {
+            let _ = pool.connection(&file, &endpoint, Lane::Data).await;
+        });
+    }
+
+    pub(super) async fn connection_at(
+        self: &Arc<Self>,
+        file: &IdentityFile,
+        endpoint: &Endpoint,
+        lane: Lane,
+        revision: Option<i64>,
+    ) -> Result<Connection> {
+        ensure!(
+            Self::control_allowed(
+                self.controls.read().unwrap().as_ref(),
+                &endpoint.certificate,
+                Some(&endpoint.url)
+            ),
+            "control endpoint is withdrawn"
+        );
         let changed = self.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        let (current, target, expand) = self.select(&endpoint.certificate, lane, true);
+        let key = Self::key(&endpoint.certificate, lane);
+        let (mut current, mut target, mut expand) = self.select(&endpoint.certificate, lane, true);
+        let mut improve = false;
+        if self.hosts.has_entries() || current.as_ref().is_some_and(|c| c.mapped) {
+            let (host, port) = directory::address(&endpoint.url)?;
+            let addresses = self.hosts.addresses(&host);
+            if let Some(group) = self.groups.lock().unwrap().get_mut(&key) {
+                if group.routes != addresses {
+                    group.routes = addresses.clone();
+                    group.retry_route = Instant::now();
+                }
+                current = group
+                    .sockets()
+                    .min_by_key(|c| {
+                        (
+                            !preferred_path(c, addresses.as_deref()),
+                            c.mapped,
+                            c.in_flight(),
+                        )
+                    })
+                    .cloned();
+                improve = current
+                    .as_ref()
+                    .is_some_and(|c| !preferred_path(c, addresses.as_deref()))
+                    && Instant::now() >= group.retry_route
+                    && addresses.as_ref().is_none_or(|ips| {
+                        ips.iter()
+                            .any(|ip| self.hosts.available((*ip, port).into()))
+                    });
+                if improve {
+                    group.retry_route = Instant::now() + Duration::from_secs(5);
+                    target = (group.slots.iter().flatten().count() + 1)
+                        .next_power_of_two()
+                        .min(lane.ceiling());
+                    expand = true;
+                }
+            }
+        }
         if !expand && let Some(conn) = &current {
             return Ok(conn.clone());
         }
-        let key = Self::key(&endpoint.certificate, lane);
         if !self.dialing.lock().unwrap().insert(key) {
             if let Some(conn) = current {
                 return Ok(conn);
@@ -490,6 +651,7 @@ impl Pool {
                 .context("node dial admission timed out")?;
         }
         let _dial = Dial { pool: self, key };
+        let mut mapped_handshake_failed = false;
         let connect = async {
             let _handshake = self
                 .handshakes
@@ -497,12 +659,24 @@ impl Pool {
                 .try_acquire_owned()
                 .context("node handshake budget is full")?;
             let (host, port) = directory::address(&endpoint.url)?;
-            let tcp = TcpStream::connect((host.as_str(), port)).await?;
-            let link = noise::connect_pool(tcp, file, &endpoint.certificate, lane).await?;
-            self.attach(link, file, true, target).await
+            let (tcp, mapped) = self.hosts.dial(&host, port).await?;
+            if improve
+                && !mapped
+                && self.hosts.addresses(&host).is_some()
+                && current.as_ref().is_some_and(|c| !c.mapped)
+            {
+                return Ok(current.clone());
+            }
+            let mut link = noise::connect_pool(tcp, file, &endpoint.certificate, lane)
+                .await
+                .inspect_err(|_| mapped_handshake_failed = mapped)?;
+            link.mapped = mapped;
+            self.attach_at(link, file, true, target, Some(&endpoint.url), revision)
+                .await
         };
         match timeout(Duration::from_secs(6), connect).await {
             Ok(Ok(Some(new))) => Ok(new),
+            Ok(Err(error)) if mapped_handshake_failed => Err(error),
             result => {
                 if let Some(conn) = self
                     .select(&endpoint.certificate, lane, false)
@@ -520,6 +694,58 @@ impl Pool {
                     .context("node pool admission unavailable")
             }
         }
+    }
+
+    fn control_allowed(
+        controls: Option<&(i64, HashMap<Uuid, Endpoint>)>,
+        peer: &Certificate,
+        address: Option<&str>,
+    ) -> bool {
+        if peer.claims.role != "control" && peer.claims.role != "relay" {
+            return true;
+        }
+        controls.is_none_or(|(_, set)| {
+            set.get(&peer.claims.node_id).is_some_and(|active| {
+                active.certificate == *peer && address.is_none_or(|a| a == active.url)
+            })
+        })
+    }
+
+    pub(crate) fn publish_controls(&self, revision: i64, endpoints: &[Endpoint]) {
+        let mut known = self.controls.write().unwrap();
+        if known
+            .as_ref()
+            .is_some_and(|(current, _)| *current >= revision)
+        {
+            return;
+        }
+        let next: HashMap<_, _> = endpoints
+            .iter()
+            .map(|e| (e.certificate.claims.node_id, e.clone()))
+            .collect();
+        if let Some((_, old)) = known.as_ref() {
+            let mut groups = self.groups.lock().unwrap();
+            for (id, prior) in old {
+                let new = next.get(id);
+                if new.is_some_and(|e| e.certificate == prior.certificate && e.url == prior.url) {
+                    continue;
+                }
+                for lane in [Lane::Control, Lane::Data] {
+                    if let Some(group) = groups.remove(&Self::key(&prior.certificate, lane)) {
+                        for conn in group.sockets() {
+                            if new.is_some_and(|e| e.certificate == prior.certificate) {
+                                conn.drain();
+                            } else {
+                                conn.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *known = Some((revision, next));
+        self.revision.send_replace(revision);
+        self.changed.notify_waiters();
     }
 
     pub(crate) fn probe(&self, peer: &Certificate, elapsed: Duration) {
@@ -596,11 +822,19 @@ impl Pool {
     }
 
     pub(crate) fn retire(&self, peer: &Certificate) {
+        self.retire_endpoint(peer, false);
+    }
+
+    pub(super) fn retire_endpoint(&self, peer: &Certificate, drain: bool) {
         let mut groups = self.groups.lock().unwrap();
         for lane in [Lane::Control, Lane::Data] {
             if let Some(group) = groups.remove(&Self::key(peer, lane)) {
                 for conn in group.sockets() {
-                    conn.close();
+                    if drain {
+                        conn.drain();
+                    } else {
+                        conn.close();
+                    }
                 }
             }
         }

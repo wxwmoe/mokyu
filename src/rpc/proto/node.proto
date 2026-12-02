@@ -83,6 +83,11 @@ enum NodeMethod {
   NODE_METHOD_NODE_IDENTITY_REGISTER = 3073;
   NODE_METHOD_NODE_IDENTITY_ROTATION = 3074;
   NODE_METHOD_NODE_IDENTITY_CONFIRM = 3075;
+  NODE_METHOD_NODE_IDENTITY_DIRECTORY = 3076;
+  NODE_METHOD_NODE_IDENTITY_FOLLOW = 3077;
+  NODE_METHOD_NODE_IDENTITY_SEED = 3078;
+  NODE_METHOD_NODE_IDENTITY_TUNNEL = 3079;
+  NODE_METHOD_NODE_IDENTITY_FORWARD = 3080;
   NODE_METHOD_NODE_TRANSPORT_ECHO = 3329;
   NODE_METHOD_NODE_TRANSPORT_RESERVE_RELAY = 3330;
   NODE_METHOD_NODE_TRANSPORT_TRANSFER_RELAY = 3331;
@@ -901,6 +906,7 @@ message Hello {
   uint64 previous_epoch = 4;
   optional string region = 5;
   optional string node_url = 6;
+  uint32 probe_interval_ms = 7;
 }
 
 message Pulse {
@@ -961,6 +967,7 @@ message Welcome {
   optional string region = 6;
   bytes probe_ticket = 7;
   int64 control_time_us = 8;
+  uint32 probe_interval_ms = 9;
 }
 
 message PulseReply {
@@ -1249,6 +1256,22 @@ service NodeIdentity {
   rpc Register(NodeRegistration) returns (NodeRegistrationReply);
   rpc Rotation(KeyRotation) returns (KeyRotationReply);
   rpc Confirm(KeyProof) returns (KeyRotationReply);
+  rpc Directory(DirectoryCursor) returns (stream DirectoryFrame);
+  rpc Follow(stream DirectoryCursor) returns (stream DirectoryFrame);
+  rpc Seed(DirectoryCursor) returns (SignedSeed);
+  rpc Tunnel(stream RelayRoute) returns (stream RelayRoute);
+  rpc Forward(stream RelayRoute) returns (stream RelayRoute);
+}
+
+message SignedSeed { bytes announcement = 1; }
+message RelayRoute { string node_id = 1; uint32 probe_interval_ms = 2; }
+
+message DirectoryCursor { int64 revision = 1; int64 expires_at = 2; }
+message DirectoryFrame {
+  bytes payload = 1;
+  uint32 page = 2;
+  bool more = 3;
+  bool delta = 4;
 }
 
 message NodeRegistration {

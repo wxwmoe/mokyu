@@ -7,6 +7,7 @@ pub(crate) mod participant;
 pub(crate) mod peers;
 pub(crate) mod pool;
 pub(crate) mod records;
+pub(crate) mod relay;
 pub(crate) mod rotation;
 mod stream;
 mod tcp;

@@ -129,7 +129,7 @@ impl NodeFilter {
         for (value, allowed) in [
             (
                 &self.role,
-                &["control", "data", "worker", "node", "storage"][..],
+                &["control", "relay", "data", "worker", "node", "storage"][..],
             ),
             (
                 &self.contact,
@@ -218,6 +218,8 @@ pub(crate) struct SettingCount {
 pub(crate) struct ClusterOverview {
     #[serde(flatten)]
     pub deployment: super::cluster::ClusterStatus,
+    pub ready_controls: i64,
+    pub ready_relays: i64,
     pub nodes: Vec<NodeCount>,
     pub settings: Vec<SettingCount>,
     pub observed_at: DateTime<Utc>,
@@ -353,10 +355,6 @@ pub(crate) fn applicable(role: &str, section: &str, mut value: Value) -> Value {
                 fields.remove(field);
             }
         }
-        if section == "instance" && role == "worker" {
-            fields.remove("node_url");
-            fields.remove("listen_node");
-        }
         if section == "io" && role != "control" {
             fields.remove("sqlite_synchronous");
         }
@@ -381,7 +379,7 @@ pub(crate) fn applicable(role: &str, section: &str, mut value: Value) -> Value {
 pub(crate) async fn desired(app: &crate::app::App) -> Result<Value> {
     let sections = app.runtime_settings.inspect().await?;
     let mut roles = serde_json::Map::new();
-    for role in ["control", "data", "worker", "node", "storage"] {
+    for role in ["control", "relay", "data", "worker", "node", "storage"] {
         let mut values = serde_json::Map::new();
         for (section, value, revision, _) in &sections {
             values.insert(

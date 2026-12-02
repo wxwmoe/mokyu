@@ -35,7 +35,7 @@ pub(super) async fn manage(
         enabled
             && matches!(
                 role.as_str(),
-                "control" | "data" | "worker" | "node" | "storage"
+                "control" | "relay" | "data" | "worker" | "node" | "storage"
             ),
         Error::NodeInactive
     );
@@ -82,7 +82,10 @@ pub(super) async fn manage(
             } else {
                 q::insert(node, operation, next).execute(&mut *tx).await?;
             }
-            if !matches!(role.as_str(), "control" | "storage") {
+            if role == "relay" && current == "serving" {
+                q::directory_changed().execute(&mut *tx).await?;
+            }
+            if !matches!(role.as_str(), "control" | "relay" | "storage") {
                 if next == "preparing" {
                     q::tails(node).execute(&mut *tx).await?;
                 } else if current == "preparing" {
@@ -184,6 +187,12 @@ pub(super) async fn observed(tx: &mut Tx<'_>, node: Uuid, report: &NodeReport) -
                 return Ok(());
             }
         }
+        "preparing" if role == "relay" => {
+            if report.status["relay_tunnels"].as_u64() != Some(0) {
+                return Ok(());
+            }
+            "offline_ready"
+        }
         "preparing" if role == "storage" => {
             if report.status["storage_admission_closed"] != true
                 || report.status["storage_streams"].as_u64() != Some(0)
@@ -208,6 +217,9 @@ pub(super) async fn observed(tx: &mut Tx<'_>, node: Uuid, report: &NodeReport) -
         }
         _ => return Ok(()),
     };
+    if role == "relay" && next == "serving" {
+        q::directory_changed().execute(&mut **tx).await?;
+    }
     q::advance(node, revision, next).execute(&mut **tx).await?;
     Ok(())
 }

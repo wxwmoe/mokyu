@@ -7,7 +7,7 @@ use std::{
 };
 
 pub(crate) fn address(instance: &Instance) -> Result<SocketAddr> {
-    let configured: SocketAddr = instance.listen_control.parse()?;
+    let configured: SocketAddr = instance.listen_mgmt.parse()?;
     let ip = match configured.ip() {
         IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
         IpAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),

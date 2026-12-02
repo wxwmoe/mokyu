@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 mod adaptive;
 mod routing;
+mod session_route;
 use routing::{Reason, Request};
 
 const DEADLINE: Duration = Duration::from_secs(15);
@@ -62,6 +63,7 @@ impl UnaryPath {
 }
 
 struct Peer {
+    tunnel: AsyncMutex<Option<super::transport::relay::Tunnel>>,
     address: Uuid,
     affinity: u64,
     samples: Mutex<[adaptive::Samples; 2]>,
@@ -91,7 +93,24 @@ impl Peer {
 
 struct Addresses {
     peers: Vec<Arc<Peer>>,
-    refresh_at: Instant,
+    revision: i64,
+}
+
+struct SessionRoute {
+    address: String,
+    ingress: Uuid,
+    executor: Uuid,
+    reason: Reason,
+    latency: std::sync::Weak<Mutex<Path>>,
+    probes: Arc<Mutex<SessionProbes>>,
+}
+
+#[derive(Default, serde::Serialize)]
+struct SessionProbes {
+    ingress_rtt_us: Option<u64>,
+    executor_rtt_us: Option<u64>,
+    ingress_misses: u32,
+    executor_misses: u32,
 }
 
 pub(crate) struct Client {
@@ -99,30 +118,34 @@ pub(crate) struct Client {
     pub(crate) node_pool: std::sync::OnceLock<Arc<super::transport::pool::Pool>>,
     region: Option<String>,
     node_url: Option<String>,
-    active_session: Mutex<Option<(String, Uuid, Reason, std::sync::Weak<Mutex<Path>>)>>,
+    active_session: Mutex<Option<SessionRoute>>,
     pub(crate) file: IdentityFile,
     pub(crate) discovery: Arc<Discovery>,
     addresses: AsyncMutex<Addresses>,
     cursor: AtomicU64,
     method_cursors: [AtomicU64; 2],
     preferences: [Mutex<adaptive::Preference>; 2],
-    last_calls: Mutex<[Option<(Uuid, Reason)>; 2]>,
+    last_calls: Mutex<[Option<(Uuid, Uuid, Reason)>; 2]>,
     requests: Semaphore,
     metrics: Arc<super::metrics::Metrics>,
 }
 
 impl Client {
-    pub(crate) fn new(url: &str, path: &std::path::Path, file: IdentityFile) -> Result<Self> {
+    pub(crate) fn new(
+        url: &str,
+        path: &std::path::Path,
+        file: IdentityFile,
+        hosts: crate::cluster::hosts::Hosts,
+    ) -> Result<Self> {
         let identity = file.state()?;
         ensure!(
             matches!(
                 identity.role.as_str(),
-                "data" | "worker" | "node" | "storage"
+                "data" | "worker" | "node" | "storage" | "relay"
             ),
             "control_url requires an API node identity"
         );
-        let discovery = Arc::new(Discovery::new(url, path)?);
-        let now = Instant::now();
+        let discovery = Arc::new(Discovery::new(url, path, hosts)?);
         Ok(Self {
             identity,
             node_pool: Default::default(),
@@ -133,7 +156,7 @@ impl Client {
             discovery,
             addresses: AsyncMutex::new(Addresses {
                 peers: Vec::new(),
-                refresh_at: now,
+                revision: 0,
             }),
             method_cursors: Default::default(),
             preferences: Default::default(),
@@ -188,80 +211,52 @@ impl Client {
     async fn peers(&self) -> Result<Vec<Arc<Peer>>, Status> {
         let mut current = self.addresses.lock().await;
         let now = Instant::now();
-        if now >= current.refresh_at {
-            if !self.discovery.valid() && !current.peers.is_empty() {
-                let pool = self.pool()?;
-                let active: Vec<_> = current
-                    .peers
-                    .iter()
-                    .filter(|p| {
-                        pool.established(&p.endpoint.certificate, Lane::Control)
-                            .is_some()
-                    })
-                    .cloned()
-                    .collect();
-                if !active.is_empty() {
-                    current.peers = active;
-                    current.refresh_at = now + Duration::from_secs(2);
-                    let (discovery, file) = (self.discovery.clone(), self.file.clone());
-                    tokio::spawn(async move {
-                        let _ = discovery.controls(&file, false).await;
-                    });
-                    return Ok(current.peers.clone());
-                }
+        let revision = *self.discovery.revision.borrow();
+        if current.peers.is_empty() || current.revision != revision || !self.discovery.valid() {
+            let (revision, controls) = self
+                .discovery
+                .versioned_controls(&self.file, false)
+                .await
+                .map_err(|_| {
+                Status::unavailable("a current control announcement is required")
+            })?;
+            if let Some(pool) = self.node_pool.get() {
+                pool.publish_controls(revision, &controls);
             }
-            match self.discovery.controls(&self.file, false).await {
-                Ok(controls) => {
-                    let mut next = Vec::with_capacity(controls.len());
-                    for endpoint in controls {
-                        if let Some(peer) = current.peers.iter().find(|p| {
-                            p.endpoint.url == endpoint.url
-                                && p.endpoint.certificate == endpoint.certificate
-                                && p.endpoint.region == endpoint.region
-                        }) {
-                            next.push(peer.clone());
-                            continue;
-                        }
-                        next.push(Arc::new(Peer {
-                            address: endpoint.certificate.claims.node_id,
-                            affinity: routing::affinity(
-                                self.identity.node_id,
-                                endpoint.certificate.claims.node_id,
-                            ),
-                            samples: Default::default(),
-                            unary_attempts: Default::default(),
-                            endpoint,
-                            route: Default::default(),
-                            statistics: Default::default(),
-                            health: Mutex::new(Health {
-                                failures: 0,
-                                retry_at: now,
-                            }),
-                        }));
-                    }
-                    next.sort_by_key(|p| p.address);
-                    if let Some(pool) = self.node_pool.get() {
-                        for old in &current.peers {
-                            if !next.iter().any(|p| {
-                                p.endpoint.url == old.endpoint.url
-                                    && p.endpoint.certificate == old.endpoint.certificate
-                            }) {
-                                pool.retire(&old.endpoint.certificate);
-                            }
-                        }
-                    }
-                    current.peers = next;
-                    current.refresh_at = now + Duration::from_secs(1);
+            let mut next = Vec::with_capacity(controls.len());
+            for endpoint in controls {
+                if self.identity.role == "relay" && endpoint.certificate.claims.role != "control" {
+                    continue;
                 }
-                Err(_) => {
-                    let pool = self.pool()?;
-                    current.peers.retain(|p| {
-                        pool.established(&p.endpoint.certificate, Lane::Control)
-                            .is_some()
-                    });
-                    current.refresh_at = now + Duration::from_secs(1);
+                if let Some(peer) = current.peers.iter().find(|p| {
+                    p.endpoint.url == endpoint.url
+                        && p.endpoint.certificate == endpoint.certificate
+                        && p.endpoint.region == endpoint.region
+                }) {
+                    next.push(peer.clone());
+                    continue;
                 }
+                next.push(Arc::new(Peer {
+                    tunnel: Default::default(),
+                    address: endpoint.certificate.claims.node_id,
+                    affinity: routing::affinity(
+                        self.identity.node_id,
+                        endpoint.certificate.claims.node_id,
+                    ),
+                    samples: Default::default(),
+                    unary_attempts: Default::default(),
+                    endpoint,
+                    route: Default::default(),
+                    statistics: Default::default(),
+                    health: Mutex::new(Health {
+                        failures: 0,
+                        retry_at: now,
+                    }),
+                }));
             }
+            next.sort_by_key(|p| p.address);
+            current.peers = next;
+            current.revision = revision;
         }
         if current.peers.is_empty() {
             return Err(Status::unavailable("no authenticated control is available"));
@@ -271,35 +266,98 @@ impl Client {
 
     async fn connection(&self, peer: &Peer) -> Result<Connection, Status> {
         let pool = self.pool()?;
-        if let Some(active) = pool.established(&peer.endpoint.certificate, Lane::Control) {
-            if self.discovery.valid() {
-                return pool
-                    .connection(&self.file, &peer.endpoint, Lane::Control)
-                    .await
-                    .map_err(|_| Status::unavailable("control connection failed"));
-            }
-            return Ok(active);
-        }
-        let controls = self
-            .discovery
-            .controls(&self.file, false)
-            .await
-            .map_err(|_| Status::unavailable("a current control announcement is required"))?;
-        if !controls
-            .iter()
-            .any(|e| e.certificate == peer.endpoint.certificate && e.url == peer.endpoint.url)
-        {
+        if !self.discovery.permits(&peer.endpoint) {
             return Err(Status::unavailable("control announcement changed"));
         }
+        if peer.endpoint.certificate.claims.role == "relay" {
+            let mut tunnel = peer.tunnel.lock().await;
+            let active = tunnel.as_ref().filter(|t| {
+                !t.connection.is_closed()
+                    && !t.ingress.is_closed()
+                    && self.discovery.permits(&t.executor)
+            });
+            if let Some(active) = active
+                && pool.uses_preferred_address(&active.ingress, &peer.endpoint.url)
+            {
+                return Ok(active.connection.clone());
+            }
+            let outer = pool
+                .connection(&self.file, &peer.endpoint, Lane::Control)
+                .await
+                .map_err(|_| Status::unavailable("relay is unreachable"))?;
+            if let Some(active) = active
+                && active.ingress.same(&outer)
+            {
+                return Ok(active.connection.clone());
+            }
+            let interval = if self.region.is_some() && self.region == peer.endpoint.region {
+                500
+            } else {
+                1000
+            };
+            let next =
+                super::transport::relay::connect(&self.file, &self.discovery, &outer, interval)
+                    .await?;
+            if !self.discovery.permits(&peer.endpoint) || !self.discovery.permits(&next.executor) {
+                next.connection.close();
+                return Err(Status::unavailable("relay route was withdrawn"));
+            }
+            let conn = next.connection.clone();
+            *tunnel = Some(next);
+            return Ok(conn);
+        }
+        let cold = pool
+            .established(&peer.endpoint.certificate, Lane::Control)
+            .is_none();
         let conn = pool
             .connection(&self.file, &peer.endpoint, Lane::Control)
             .await
             .map_err(|_| Status::unavailable("control connection failed"))?;
-        let (pool, file, endpoint) = (pool.clone(), self.file.clone(), peer.endpoint.clone());
-        tokio::spawn(async move {
-            let _ = pool.connection(&file, &endpoint, Lane::Data).await;
-        });
+        if cold {
+            if !self.discovery.permits(&peer.endpoint) {
+                return Err(Status::unavailable(
+                    "control announcement changed while connecting",
+                ));
+            }
+            pool.warm_data(&self.file, &peer.endpoint);
+        }
         Ok(conn)
+    }
+
+    pub(crate) async fn upstream(
+        &self,
+        excluded: &HashSet<Uuid>,
+    ) -> Result<(Endpoint, Connection), Status> {
+        if self.identity.role != "relay" {
+            return Err(Status::permission_denied("relay identity required"));
+        }
+        tokio::time::timeout(ATTEMPT, async {
+            let mut tried = excluded.clone();
+            for _ in 0..3 {
+                let (peer, _) = self.select(&tried, Request::Session, false).await?;
+                let attempt = if self
+                    .peers()
+                    .await?
+                    .iter()
+                    .any(|p| p.address != peer.address && !tried.contains(&p.address))
+                {
+                    ATTEMPT / 2
+                } else {
+                    ATTEMPT
+                };
+                if let Ok(Ok(connection)) =
+                    tokio::time::timeout(attempt, self.connection(&peer)).await
+                {
+                    peer.succeeded();
+                    return Ok((peer.endpoint.clone(), connection));
+                }
+                peer.failed();
+                tried.insert(peer.address);
+            }
+            Err(Status::unavailable("no executing control is reachable"))
+        })
+        .await
+        .map_err(|_| Status::unavailable("relay upstream connection timed out"))?
     }
 
     async fn select(
@@ -913,6 +971,7 @@ impl Client {
                     if let Some(id) = trace {
                         tracing::trace!(target: "mokyu::rpc::timing", %id, ?method, control = %peer.address, attempts, bytes, "sending unary");
                     }
+                    self.observe_unary(&peer, &conn);
                     let index = adaptive::index(method);
                     let sample = if attempts == 1 && !matches!(reason, Reason::Balanced | Reason::OnlyControl) {
                         index.map(|index| (index, Instant::now()))
@@ -920,13 +979,12 @@ impl Client {
                         None
                     };
                     let reply: O = control::call(&conn, method, &input, Some(u8::from(wide))).await?;
-                    if let Some((index, start)) = sample {
+                    if let Some((index, start)) = sample && peer.route.lock().unwrap().control == conn.executor {
                         peer.samples.lock().unwrap()[index].record(Instant::now(), start.elapsed());
                     }
-                    if let Some(index) = index {
-                        self.last_calls.lock().unwrap()[index] = Some((peer.address, reason));
+                    if let (Some(index),Some(executor)) = (index,conn.executor) {
+                        self.last_calls.lock().unwrap()[index] = Some((peer.address, executor, reason));
                     }
-                    self.observe_unary(&peer, &conn);
                     if let Some(id) = trace {
                         tracing::trace!(target: "mokyu::rpc::timing", %id, ?method, control = %peer.address, bytes = reply.encoded_len(), elapsed_us = started.elapsed().as_micros() as u64, "received unary");
                     }
@@ -974,8 +1032,11 @@ impl Client {
 
     fn observe_unary(&self, peer: &Arc<Peer>, conn: &Connection) {
         let mut route = peer.route.lock().unwrap();
+        if route.control.is_some() && route.control != conn.executor {
+            *peer.samples.lock().unwrap() = Default::default();
+        }
         route.observe(
-            Some(peer.address),
+            conn.executor,
             Policy::initial(self.region.as_deref(), peer.endpoint.region.as_deref()),
         );
         let now = Instant::now();
@@ -1032,81 +1093,10 @@ impl Client {
                 excluded.insert(peer.address);
                 let mut measured = self.metrics.attempt(&peer.statistics, attempt > 0);
                 let started = Instant::now();
-                let result = tokio::time::timeout_at(deadline.min(started + ATTEMPT), async {
-                    let conn = self.connection(&peer).await?;
-                    let (sender, mut incoming) = channel::open(
-                        &conn,
-                        wire::NodeMethod::NodeSessionsNodeSession,
-                        SESSION_LIMIT,
-                        SESSION_LIMIT,
-                    )
-                    .await?;
-                    sender
-                        .send(wire::SessionRequest {
-                            message: Some(wire::session_request::Message::Hello(wire::Hello {
-                                protocol: PROTOCOL,
-                                boot_id: boot.to_string(),
-                                connection_id: connection.to_string(),
-                                previous_epoch,
-                                region: self.region.clone(),
-                                node_url: self.node_url.clone(),
-                            })),
-                        })
-                        .await
-                        .map_err(|_| Status::unavailable("session hello could not be sent"))?;
-                    let Some(wire::SessionReply {
-                        message: Some(wire::session_reply::Message::Welcome(welcome)),
-                    }) = incoming.message().await?
-                    else {
-                        return Err(Status::data_loss("control did not send Welcome"));
-                    };
-                    let run = welcome
-                        .run
-                        .as_ref()
-                        .ok_or_else(|| Status::data_loss("control omitted node run"))?;
-                    if super::uuid(&run.boot_id)? != boot || welcome.epoch == 0 {
-                        return Err(Status::data_loss("control returned a different node run"));
-                    }
-                    super::uuid(&run.fence)?;
-                    let id = super::uuid(&welcome.control_id)?;
-                    if id != peer.address {
-                        return Err(Status::unauthenticated(
-                            "welcome has a different control identity",
-                        ));
-                    }
-                    let latency = Arc::new(Mutex::new(Path::new(
-                        Policy::initial(self.region.as_deref(), welcome.region.as_deref()),
-                        Instant::now(),
-                    )));
-                    *self.active_session.lock().unwrap() = Some((
-                        peer.endpoint.url.clone(),
-                        id,
-                        reason,
-                        Arc::downgrade(&latency),
-                    ));
-                    let valid_until = lease_deadline(started, welcome.valid_for_ms)?;
-                    Ok(Session {
-                        peer: peer.address,
-                        address: peer.endpoint.url.clone(),
-                        sender,
-                        incoming,
-                        welcome,
-                        valid_until,
-                        last_received: Instant::now(),
-                        last_sent: Instant::now(),
-                        last_probe: Instant::now(),
-                        latency,
-                        nonce: 0,
-                        receipts: Vec::new(),
-                        receipt_due: None,
-                        work_available: false,
-                        settings: Vec::new(),
-                        metrics: self.metrics.clone(),
-                        on_notice: None,
-                        applied: Default::default(),
-                        state_changed: false,
-                    })
-                })
+                let result = tokio::time::timeout_at(
+                    deadline.min(started + ATTEMPT),
+                    self.session_at(&peer, reason, boot, connection, previous_epoch, started),
+                )
                 .await
                 .unwrap_or_else(|_| Err(Status::deadline_exceeded("session connection timed out")));
                 measured.finish(&result);
@@ -1136,18 +1126,136 @@ impl Client {
         .unwrap_or_else(|_| Err(Status::deadline_exceeded("session deadline exceeded")))
     }
 
+    async fn session_at(
+        &self,
+        peer: &Arc<Peer>,
+        reason: Reason,
+        boot: Uuid,
+        connection: Uuid,
+        previous_epoch: u64,
+        started: Instant,
+    ) -> Result<Session, Status> {
+        let conn = self.connection(peer).await?;
+        let requested_interval = if self.region.is_some() && self.region == peer.endpoint.region {
+            500
+        } else {
+            1000
+        };
+        let (sender, mut incoming) = channel::open(
+            &conn,
+            wire::NodeMethod::NodeSessionsNodeSession,
+            SESSION_LIMIT,
+            SESSION_LIMIT,
+        )
+        .await?;
+        sender
+            .send(wire::SessionRequest {
+                message: Some(wire::session_request::Message::Hello(wire::Hello {
+                    protocol: PROTOCOL,
+                    boot_id: boot.to_string(),
+                    connection_id: connection.to_string(),
+                    previous_epoch,
+                    probe_interval_ms: requested_interval,
+                    region: self.region.clone(),
+                    node_url: self.node_url.clone(),
+                })),
+            })
+            .await
+            .map_err(|_| Status::unavailable("session hello could not be sent"))?;
+        let Some(wire::SessionReply {
+            message: Some(wire::session_reply::Message::Welcome(welcome)),
+        }) = incoming.message().await?
+        else {
+            return Err(Status::data_loss("control did not send Welcome"));
+        };
+        let run = welcome
+            .run
+            .as_ref()
+            .ok_or_else(|| Status::data_loss("control omitted node run"))?;
+        if super::uuid(&run.boot_id)? != boot || welcome.epoch == 0 {
+            return Err(Status::data_loss("control returned a different node run"));
+        }
+        super::uuid(&run.fence)?;
+        let id = super::uuid(&welcome.control_id)?;
+        if conn.executor != Some(id) {
+            return Err(Status::unauthenticated(
+                "welcome has a different control identity",
+            ));
+        }
+        if !(requested_interval..=5000).contains(&welcome.probe_interval_ms) {
+            return Err(Status::data_loss("invalid control probe interval"));
+        }
+        let (executor, ingress) = if id == peer.address {
+            (peer.endpoint.clone(), None)
+        } else {
+            peer.tunnel
+                .lock()
+                .await
+                .as_ref()
+                .filter(|t| t.connection.same(&conn))
+                .map(|t| (t.executor.clone(), Some((t.ingress.clone(), t.interval))))
+                .ok_or_else(|| Status::unavailable("relay route changed during session setup"))?
+        };
+        let latency = Arc::new(Mutex::new(Path::new(
+            Policy::initial(self.region.as_deref(), welcome.region.as_deref()),
+            Instant::now(),
+        )));
+        let probes = Arc::new(Mutex::new(SessionProbes::default()));
+        *self.active_session.lock().unwrap() = Some(SessionRoute {
+            address: peer.endpoint.url.clone(),
+            ingress: peer.address,
+            executor: id,
+            reason,
+            latency: Arc::downgrade(&latency),
+            probes: probes.clone(),
+        });
+        let valid_until = lease_deadline(started, welcome.valid_for_ms)?;
+        Ok(Session {
+            connection_id: connection,
+            peer: peer.address,
+            link: SessionLink {
+                peer: peer.clone(),
+                executor,
+                ingress,
+                connection: conn,
+                interval: Duration::from_millis(u64::from(welcome.probe_interval_ms)),
+                last_reply: Arc::new(Mutex::new(Instant::now())),
+                probes,
+            },
+            address: peer.endpoint.url.clone(),
+            sender,
+            incoming,
+            welcome,
+            valid_until,
+            last_received: Instant::now(),
+            last_sent: Instant::now(),
+            last_probe: Instant::now(),
+            latency,
+            nonce: 0,
+            receipts: Vec::new(),
+            receipt_due: None,
+            work_available: false,
+            settings: Vec::new(),
+            metrics: self.metrics.clone(),
+            on_notice: None,
+            applied: Default::default(),
+            state_changed: false,
+        })
+    }
+
     pub(crate) fn statistics(&self) -> serde_json::Value {
         let mut value = self.metrics.snapshot();
         if let Some(pool) = self.node_pool.get() {
             value["transport"] = serde_json::json!(pool.statistics());
         }
-        value["session_path"] = self.active_session.lock().unwrap().as_ref().and_then(|(address,control,reason,path)| {
-            let state = path.upgrade()?;
-            Some(serde_json::json!({"address":address,"control_id":control,"reason":reason,"latency":state.lock().unwrap().snapshot()}))
+        value["directory_revision"] = serde_json::json!(*self.discovery.revision.borrow());
+        value["session_path"] = self.active_session.lock().unwrap().as_ref().and_then(|route| {
+            let state = route.latency.upgrade()?;
+            Some(serde_json::json!({"address":route.address,"ingress_id":route.ingress,"control_id":route.executor,"reason":route.reason,"latency":state.lock().unwrap().snapshot(),"probes":*route.probes.lock().unwrap()}))
         }).unwrap_or_default();
         let last = self.last_calls.lock().unwrap();
-        let describe = |route: Option<(Uuid, Reason)>| {
-            route.map(|(id, reason)| serde_json::json!({"control_id":id,"reason":reason}))
+        let describe = |route: Option<(Uuid, Uuid, Reason)>| {
+            route.map(|(ingress, id, reason)| serde_json::json!({"ingress_id":ingress,"control_id":id,"reason":reason}))
         };
         value["last_calls"] =
             serde_json::json!({"open_read":describe(last[0]),"publish_write":describe(last[1])});
@@ -1176,7 +1284,20 @@ impl Client {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct SessionLink {
+    peer: Arc<Peer>,
+    executor: Endpoint,
+    ingress: Option<(Connection, Duration)>,
+    connection: Connection,
+    interval: Duration,
+    last_reply: Arc<Mutex<Instant>>,
+    probes: Arc<Mutex<SessionProbes>>,
+}
+
 pub(crate) struct Session {
+    pub(crate) connection_id: Uuid,
+    pub(crate) link: SessionLink,
     pub(crate) peer: Uuid,
     pub(crate) address: String,
     sender: mpsc::Sender<wire::SessionRequest>,
@@ -1343,6 +1464,7 @@ impl Session {
                 self.last_received = Instant::now();
                 match message.and_then(|r| r.message) {
                     Some(wire::session_reply::Message::Pong(pong)) if pong.nonce == nonce => {
+                        *self.link.last_reply.lock().unwrap() = Instant::now();
                         self.latency
                             .lock()
                             .unwrap()
@@ -1500,6 +1622,7 @@ impl Session {
             return Err(Status::data_loss("invalid resource acknowledgement"));
         }
         self.last_received = Instant::now();
+        *self.link.last_reply.lock().unwrap() = self.last_received;
         Ok(reply)
     }
 }

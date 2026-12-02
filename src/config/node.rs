@@ -14,7 +14,11 @@ pub(crate) struct NodeConfig {
 impl NodeConfig {
     pub(crate) fn load(path: &Path, role: &str) -> Result<(Self, Budget)> {
         let text = std::fs::read_to_string(path).context("cannot read configuration")?;
-        let config = Self::parse(&text, role)?;
+        let mut config = Self::parse(&text, role)?;
+        config.instance.hosts = crate::cluster::hosts::Hosts::load(
+            path.parent().unwrap_or(Path::new(".")),
+            config.instance.node_hosts.as_deref(),
+        )?;
         let budget = config.budget(role, &RuntimeSettings::default())?;
         Ok((config, budget))
     }
@@ -37,9 +41,9 @@ impl NodeConfig {
         ensure!(
             matches!(
                 role,
-                "data" | "worker" | "node" | "storage" | "storage-recovery"
+                "data" | "worker" | "node" | "storage" | "storage-recovery" | "relay"
             ),
-            "node configuration requires data, worker, node or storage role"
+            "expected a database-free node configuration"
         );
         let mut config: Self = toml::from_str(text).map_err(|_| {
             anyhow::anyhow!("invalid node configuration, unknown field or wrong type")
@@ -66,8 +70,8 @@ impl NodeConfig {
             .keys()
             .map(|field| format!("instance.{field}"))
             .collect();
-        if !config.configured_fields.contains("instance.listen_control") {
-            config.instance.listen_control = "127.0.0.1:9002".into();
+        if !config.configured_fields.contains("instance.listen_mgmt") {
+            config.instance.listen_mgmt = "127.0.0.1:9002".into();
         }
         super::storage::validate(&config.instance, role)?;
         super::limits::validate_runtime(&config.instance, &RuntimeSettings::default())?;
@@ -147,21 +151,16 @@ mod tests {
     #[test]
     fn node_configuration_has_no_database_or_root_key() {
         let valid = "[instance]\ncontrol_url='https://control.example'\n";
-        for role in ["data", "worker", "node"] {
+        for role in ["data", "worker", "node", "relay"] {
             let valid = format!("{valid}{}", endpoints(role));
             let config = NodeConfig::parse(&valid, role).unwrap();
-            assert_eq!(config.instance.listen_control, "127.0.0.1:9002");
-            assert!(!config.configured_fields.contains("instance.listen_control"));
+            assert_eq!(config.instance.listen_mgmt, "127.0.0.1:9002");
+            assert!(!config.configured_fields.contains("instance.listen_mgmt"));
             for address in ["0.0.0.0:9002", "[::1]:19002"] {
                 let explicit =
-                    NodeConfig::parse(&format!("{valid}listen_control='{address}'\n"), role)
-                        .unwrap();
-                assert_eq!(explicit.instance.listen_control, address);
-                assert!(
-                    explicit
-                        .configured_fields
-                        .contains("instance.listen_control")
-                );
+                    NodeConfig::parse(&format!("{valid}listen_mgmt='{address}'\n"), role).unwrap();
+                assert_eq!(explicit.instance.listen_mgmt, address);
+                assert!(explicit.configured_fields.contains("instance.listen_mgmt"));
             }
             assert!(config.configured_fields.contains("instance.control_url"));
             assert!(!config.configured_fields.contains("instance.cpu_jobs"));
@@ -181,7 +180,7 @@ mod tests {
             }
         }
         assert!(NodeConfig::parse(valid, "control").is_err());
-        assert_eq!(Instance::default().listen_control, "0.0.0.0:9002");
+        assert_eq!(Instance::default().listen_mgmt, "0.0.0.0:9002");
         assert!(NodeConfig::parse("[instance]", "data").is_err());
         assert!(
             NodeConfig::parse("[instance]\ncontrol_url='http://control.example'", "worker").is_ok()

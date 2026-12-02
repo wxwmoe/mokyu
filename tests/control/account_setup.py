@@ -21,7 +21,7 @@ database = 'setup_' + suffix
 root = source.parent / ('setup-' + suffix)
 root.mkdir(mode=0o700)
 config['database']['name'] = database
-config['instance'].update(listen_s3='127.0.0.1:19200', listen_web='127.0.0.1:19201', listen_control='127.0.0.1:19202', data_path=str(root / 'data'), name='setup-' + suffix)
+config['instance'].update(listen_s3='127.0.0.1:19200', listen_web='127.0.0.1:19201', listen_mgmt='127.0.0.1:19202', data_path=str(root / 'data'), name='setup-' + suffix)
 url = 'http://127.0.0.1:19202'
 origin = 'http://localhost:9002'
 config_path = source.parent / ('setup-' + suffix + '.toml')

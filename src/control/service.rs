@@ -209,7 +209,7 @@ pub(crate) fn instance_config(config: &crate::config::Instance) -> Result<Value>
                 | "control_url"
                 | "node_url"
                 | "listen_node"
-                | "listen_control"
+                | "listen_mgmt"
                 | "listen_web"
                 | "listen_s3"
                 | "data_path"

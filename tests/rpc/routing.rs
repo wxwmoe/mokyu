@@ -97,9 +97,8 @@ async fn node_rpc_regional_selection() -> Result<()> {
         }
         assert_eq!(seen.len(), 4);
     }
-    controls.choose(&[0]);
-    client.discovery.controls(&client.file, true).await?;
-    client.addresses.lock().await.refresh_at = Instant::now();
+    controls.choose(&[0]).await;
+
     for kind in [Request::Session, request] {
         let (peer, reason) = client.select(&none, kind, true).await?;
         assert_eq!(reason, Reason::OnlyControl);
