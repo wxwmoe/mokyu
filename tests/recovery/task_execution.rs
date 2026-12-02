@@ -30,8 +30,10 @@ async fn postgres_terminal_tasks_release_execution_leases() -> Result<()> {
         for expired in [false, true] {
             let task = Uuid::now_v7();
             let token = Uuid::new_v4();
-            sqlx::query("INSERT INTO tasks(id,task_type,state,lease_node_id,lease_token,lease_expires_at) VALUES($1,'pack',$2,$3,$4,now()+$5*interval '1 second')")
+            let target = (state == "running").then_some(node);
+            sqlx::query("INSERT INTO tasks(id,task_type,state,lease_node_id,lease_token,lease_expires_at,execution_scope,target_node_id) VALUES($1,'pack',$2,$3,$4,now()+$5*interval '1 second',$6,$7)")
                 .bind(task).bind(state).bind(node).bind(token).bind(if expired { -60i32 } else { 60i32 })
+                .bind(if target.is_some() { "node" } else { "cluster" }).bind(target)
                 .execute(&mut *tx).await?;
             if expired {
                 assert!(
@@ -40,9 +42,12 @@ async fn postgres_terminal_tasks_release_execution_leases() -> Result<()> {
                         .await?
                         .contains(&task)
                 );
-                super::queries::requeue_stale_tasks(&[task])
-                    .execute(&mut *tx)
-                    .await?;
+                assert_eq!(
+                    super::queries::requeue_stale_tasks(&[task])
+                        .fetch_one(&mut *tx)
+                        .await?,
+                    target
+                );
             } else {
                 assert_eq!(
                     super::queries::requeue_owned_task(task, Uuid::new_v4())
@@ -65,6 +70,34 @@ async fn postgres_terminal_tasks_release_execution_leases() -> Result<()> {
             assert!(released);
         }
     }
+    let source = Uuid::now_v7();
+    let task = Uuid::now_v7();
+    let original_token = Uuid::new_v4();
+    sqlx::query("INSERT INTO tasks(id,task_type,state,detail,execution_scope,target_node_id,lease_node_id,lease_token,lease_expires_at) VALUES($1,'upload','running',$2,'node',$3,$3,$4,now()+interval '1 minute')")
+        .bind(task).bind(json!({"operation":"cache","source_id":source}))
+        .bind(node).bind(original_token).execute(&mut *tx).await?;
+    let allowed = ["upload".to_owned()];
+    let token = Uuid::new_v4();
+    let claim = || {
+        super::queries::claim_task_for(
+            2,
+            &[],
+            Some(node),
+            token,
+            false,
+            &allowed,
+            Some(false),
+            None,
+            Some(source),
+        )
+    };
+    assert!(claim().fetch_optional(&mut *tx).await?.is_none());
+    sqlx::query("UPDATE tasks SET lease_expires_at=now()-interval '1 second' WHERE id=$1")
+        .bind(task)
+        .execute(&mut *tx)
+        .await?;
+    assert_eq!(claim().fetch_optional(&mut *tx).await?, Some(task));
+    assert!(claim().fetch_optional(&mut *tx).await?.is_none());
     tx.rollback().await?;
     Ok(())
 }

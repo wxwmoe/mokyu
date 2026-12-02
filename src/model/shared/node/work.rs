@@ -670,9 +670,9 @@ impl NodeWork for Backend {
     ) -> Result<crate::model::node_read::Reply> {
         super::work_migration::read(self, node, key, input).await
     }
-    async fn recover_work(&self) -> Result<u64> {
+    async fn recover_work(&self) -> Result<work::RecoveredTargets> {
         let mut tx = registry::begin(self).await?;
-        let count = q::requeue(&mut tx).await?;
+        let targets = q::requeue(&mut tx).await?;
         q::prune().execute(&mut *tx).await?;
         super::node_writes::expire(&mut tx).await?;
         super::queries::node_receipts::prune()
@@ -680,7 +680,7 @@ impl NodeWork for Backend {
             .await?;
         super::queries::read_grants::expire(&mut tx).await?;
         tx.commit().await?;
-        Ok(count)
+        Ok(targets)
     }
 
     async fn exchange_work(

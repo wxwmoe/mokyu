@@ -148,7 +148,7 @@ impl ClusterStore for Backend {
         transactions::claim_task(self, input, Some((node, role, key))).await
     }
     async fn recover_tasks(&self) -> Result<u64> {
-        transactions::recover_stale(&self.pool).await
+        Ok(transactions::recover_stale(&self.pool).await?.0)
     }
     async fn renew_task(&self, id: Uuid, token: Uuid) -> Result<bool> {
         renew_task_lease(&self.pool, id, token).await
@@ -534,14 +534,14 @@ impl crate::model::cluster::NodeWork for Backend {
     ) -> Result<crate::model::node_read::Reply> {
         transactions::work::migration::read(self, node, key, input).await
     }
-    async fn recover_work(&self) -> Result<u64> {
+    async fn recover_work(&self) -> Result<crate::model::node_work::RecoveredTargets> {
         if self.control_epoch.is_some() {
             let mut tx = self.pool.begin().await?;
             self.fence_control(&mut tx).await?;
             expire_stream_leases().execute(&mut *tx).await?;
             tx.commit().await?;
         }
-        transactions::recover_stale(&self.pool).await
+        Ok(transactions::recover_stale(&self.pool).await?.1)
     }
     async fn exchange_work(
         &self,

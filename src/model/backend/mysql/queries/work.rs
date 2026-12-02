@@ -54,27 +54,29 @@ pub(in super::super) fn expire_node(node: Uuid) -> Statement<'static> {
 
 pub(in super::super) async fn requeue(
     tx: &mut super::node_registry::Tx<'_>,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<crate::model::node_work::RecoveredTargets> {
+    use futures_util::TryStreamExt;
     // A plain read of running tasks avoids locking their state index during completion.
-    let due: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tasks t
+    let targets: crate::model::node_work::RecoveredTargets = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT DISTINCT t.source_node FROM tasks t
          STRAIGHT_JOIN node_work w FORCE INDEX(node_work_task) ON w.task_id=t.id AND w.token=t.execution_token
-         WHERE t.state='running' AND w.result_hash IS NULL AND w.expires_at<=UTC_TIMESTAMP(6))",
+         WHERE t.state='running' AND w.result_hash IS NULL AND w.expires_at<=UTC_TIMESTAMP(6)",
     )
-    .fetch_one(&mut **tx)
+    .fetch(&mut **tx)
+    .try_collect()
     .await?;
-    if !due {
-        return Ok(0);
+    if targets.is_empty() {
+        return Ok(targets);
     }
-    Ok(sqlx::query(
+    sqlx::query(
         "UPDATE node_work w FORCE INDEX(node_work_task)
          STRAIGHT_JOIN tasks t FORCE INDEX(PRIMARY) ON t.id=w.task_id AND t.execution_token=w.token
          SET t.state='queued',t.execution_token=NULL,t.updated_at=UTC_TIMESTAMP(6)
          WHERE w.task_id IS NOT NULL AND w.result_hash IS NULL AND w.expires_at<=UTC_TIMESTAMP(6) AND t.state='running'",
     )
     .execute(&mut **tx)
-    .await?
-    .rows_affected())
+    .await?;
+    Ok(targets)
 }
 
 pub(in super::super) fn prune() -> Statement<'static> {

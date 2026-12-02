@@ -184,7 +184,7 @@ pub(crate) trait NodeWork: Send + Sync {
         key: &Key,
         input: super::node_work::ReadMigration,
     ) -> Result<super::node_read::Reply>;
-    async fn recover_work(&self) -> Result<u64>;
+    async fn recover_work(&self) -> Result<super::node_work::RecoveredTargets>;
     async fn exchange_work(
         &self,
         node: &NodeState,

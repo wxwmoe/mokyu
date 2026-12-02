@@ -431,6 +431,11 @@ async fn mysql_work_recovery_skips_live_tasks() -> Result<()> {
     let mut tasks = Vec::new();
     for (expires, replaced) in [(60, false), (-1, false), (-1, true)] {
         let task = backend.enqueue("upload", None, json!({})).await?;
+        sqlx::query("UPDATE tasks SET source_node=? WHERE id=?")
+            .bind(node)
+            .bind(task)
+            .execute(db)
+            .await?;
         let token = Uuid::new_v4();
         queries::claim_task(task, token).execute(db).await?;
         sqlx::query("INSERT INTO node_work(node_id,operation_id,boot_id,fence,request_hash,task_id,token,expires_at) VALUES(?,?,?,?,?,?,?,TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)))")
@@ -447,7 +452,7 @@ async fn mysql_work_recovery_skips_live_tasks() -> Result<()> {
     let mut sweep = db.begin().await?;
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), queries::work::requeue(&mut sweep)).await??,
-        1
+        [Some(node)].into_iter().collect()
     );
     sweep.commit().await?;
     writer.commit().await?;

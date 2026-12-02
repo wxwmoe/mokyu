@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+// A missing target refers to ordinary shared work.
+pub(crate) type RecoveredTargets = BTreeSet<Option<Uuid>>;
+
 pub(crate) const MAX_ITEMS: usize = 64;
 pub(crate) const SCAN_ITEMS: usize = 32;
 pub(crate) type Member = crate::content::pack::frame::Entry;

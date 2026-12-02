@@ -170,21 +170,23 @@ pub(in super::super) async fn publish_in(
     Ok(true)
 }
 
-pub(in super::super) async fn recover_stale(pool: &PgPool) -> Result<u64> {
+pub(in super::super) async fn recover_stale(
+    pool: &PgPool,
+) -> Result<(u64, crate::model::node_work::RecoveredTargets)> {
     let mut tx = pool.begin().await?;
     let stale: Vec<uuid::Uuid> = queries::lock_stale_tasks().fetch_all(&mut *tx).await?;
     if stale.is_empty() {
         tx.commit().await?;
-        return Ok(0);
+        return Ok((0, Default::default()));
     }
     queries::abandon_task_streams(&stale)
         .execute(&mut *tx)
         .await?;
     let result = queries::requeue_stale_tasks(&stale)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(result.rows_affected())
+    Ok((result.len() as u64, result.into_iter().collect()))
 }
 
 pub(in super::super) async fn claim_task(
