@@ -115,6 +115,10 @@ impl Transfer<'_, '_> {
             .reader
             .read(self.bucket, self.item, start, end, self.window)
             .await?;
+        self.observe(start, &data);
+        Ok(data)
+    }
+    pub(super) fn observe(&self, start: u64, data: &[u8]) {
         if let Some(check) = self.integrity.borrow_mut().as_mut()
             && let Some(offset) = check.next.checked_sub(start)
             && offset < data.len() as u64
@@ -122,7 +126,6 @@ impl Transfer<'_, '_> {
             check.digest.update(&data[offset as usize..]);
             check.next = start + data.len() as u64;
         }
-        Ok(data)
     }
     pub(super) async fn finish_digest(&self) -> Result<()> {
         let Some(mut check) = self.integrity.take() else {
@@ -249,26 +252,28 @@ impl Transfer<'_, '_> {
     ) -> Result<(Written, String)> {
         let length = end - from;
         if length <= self.schedule.buffer {
-            let body = self.buffer(from, end).await?;
-            let hash = STANDARD.encode(Sha256::digest(&body));
+            let body = if query.is_empty() && self.reader.whole_raw(self.bucket, self.item)? {
+                use futures_util::TryStreamExt;
+                let mut source = self
+                    .reader
+                    .raw_stream(self.bucket, self.item, self.window, None);
+                let mut data = BytesMut::with_capacity(usize::try_from(length)?);
+                while let Some(bytes) = source.try_next().await? {
+                    self.observe(data.len() as u64, &bytes);
+                    data.extend_from_slice(&bytes);
+                }
+                data.freeze()
+            } else {
+                self.buffer(from, end).await?
+            };
             if query.is_empty() {
                 self.finish_digest().await?;
             }
-            if checksum {
-                headers.insert("x-amz-checksum-sha256", hash.parse()?);
-            }
-            let reply = c
-                .bytes(Method::PUT, Some(key), query, headers, body)
+            let hash = STANDARD.encode(Sha256::digest(&body));
+            let written = self
+                .send_bytes(c, key, query, headers, body, &hash, checksum)
                 .await?;
-            let headers = c.empty(reply).await?;
-            ensure!(
-                headers
-                    .get("x-amz-checksum-sha256")
-                    .is_none_or(|v| v.as_bytes() == hash.as_bytes()),
-                "S3 upload checksum mismatch"
-            );
-            self.progress.advance(length, true);
-            return Ok((Written::headers(&headers, None)?, hash));
+            return Ok((written, hash));
         }
         let hash = if from == 0 && end == self.size() {
             verify::full(
@@ -331,6 +336,33 @@ impl Transfer<'_, '_> {
             Written::headers(&c.empty(reply).await?, None)
         };
         Ok((tokio::try_join!(producer, send)?.1, hash))
+    }
+    pub(super) async fn send_bytes(
+        &self,
+        c: &Client,
+        key: &str,
+        query: &[(&str, &str)],
+        mut headers: axum::http::HeaderMap,
+        body: Bytes,
+        hash: &str,
+        checksum: bool,
+    ) -> Result<Written> {
+        if checksum {
+            headers.insert("x-amz-checksum-sha256", hash.parse()?);
+        }
+        let length = body.len() as u64;
+        let reply = c
+            .bytes(Method::PUT, Some(key), query, headers, body)
+            .await?;
+        let headers = c.empty(reply).await?;
+        ensure!(
+            headers
+                .get("x-amz-checksum-sha256")
+                .is_none_or(|v| v.as_bytes() == hash.as_bytes()),
+            "S3 upload checksum mismatch"
+        );
+        self.progress.advance(length, true);
+        Written::headers(&headers, None)
     }
     pub async fn remote(
         &self,

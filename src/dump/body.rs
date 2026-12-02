@@ -13,13 +13,15 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Bytes, BytesMut};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt, stream::LocalBoxStream};
 use md5::{Digest, Md5};
 use object_store::{GetOptions, ObjectStoreExt, path::Path};
 use rusqlite::{Connection, params};
 use std::{collections::BTreeMap, ops::Range};
 use uuid::Uuid;
 const RAW_WINDOW: u64 = 1024 * 1024;
+
+pub(super) type RawStream<'a> = LocalBoxStream<'a, Result<Bytes>>;
 
 pub(super) struct Reader<'a> {
     pub db: &'a Connection,
@@ -233,6 +235,69 @@ impl Reader<'_> {
         }
         ensure!(!result.is_empty(), "object is missing a range at {start}");
         Ok(result)
+    }
+    pub fn whole_raw(&self, bucket: Uuid, item: &Item) -> Result<bool> {
+        if item.size <= RAW_WINDOW as i64 {
+            return Ok(false);
+        }
+        Ok(self.db.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM spans s JOIN materials m ON m.ref=s.material
+             WHERE s.bucket=? AND s.seq=? AND (s.source_offset<>0 OR s.length<>m.size
+             OR json_extract(CAST(m.value AS TEXT),'$.kind') IS NOT 'raw'))",
+            params![bucket, item.seq],
+            |r| r.get(0),
+        )?)
+    }
+
+    // Bytes can enter a private output before the carrier digest is complete.
+    // The final bytes of each carrier are released only after it verifies.
+    pub fn raw_stream<'a>(
+        &'a self,
+        bucket: Uuid,
+        item: &'a Item,
+        window: u64,
+        prefix: Option<(std::fs::File, u64)>,
+    ) -> RawStream<'a> {
+        use std::os::unix::fs::FileExt;
+        async_stream::try_stream! {
+            let mut at = 0;
+            let total = u64::try_from(item.size)?;
+            while at < total {
+                for extent in self.extents(bucket, item.seq, at, total, window)? {
+                    let path = import::path(&extent.material, true, self.layout)?;
+                    let source = match extent.material {
+                        Material::Raw { source } => Some(source),
+                        _ => None,
+                    }.context("expected a complete raw carrier")?;
+                    source.validate()?;
+                    let size = u64::try_from(source.size)?;
+                    if extent.offset != at || extent.from != 0 || extent.length != size {
+                        Err(anyhow::anyhow!("expected a complete raw carrier"))?;
+                    }
+                    let mut offset = 0;
+                    let mut digest = Md5::new();
+                    while offset < size {
+                        let n = (size - offset).min(window);
+                        let bytes = if let Some((file, confirmed)) = &prefix && at < *confirmed {
+                            let length = usize::try_from(n.min(*confirmed - at))?;
+                            let mut data = vec![0; length];
+                            file.read_exact_at(&mut data, at)?;
+                            Bytes::from(data)
+                        } else {
+                            self.range(&path, offset..offset+n, size).await?
+                        };
+                        digest.update(&bytes);
+                        offset += bytes.len() as u64;
+                        at += bytes.len() as u64;
+                        if offset == size && Some(digest.clone().finalize().as_slice()) != source.digest.as_deref() {
+                            Err(anyhow::Error::from(codec::IntegrityError::Hash)
+                                .context(format!("raw source digest mismatch at {path}")))?;
+                        }
+                        yield bytes;
+                    }
+                }
+            }
+        }.boxed_local()
     }
     pub async fn read(
         &self,

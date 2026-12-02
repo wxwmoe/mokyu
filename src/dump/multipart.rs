@@ -10,9 +10,11 @@ use anyhow::{Context, Result, ensure};
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt};
 use rusqlite::{OptionalExtension, params};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use tokio::io::AsyncReadExt;
 
 pub(super) fn part_width(size: u64, configured: u64) -> Result<u64> {
     ensure!(
@@ -197,12 +199,36 @@ impl Transfer<'_, '_> {
             (id, width, algo, BTreeMap::new())
         };
         let count = u16::try_from(self.size().div_ceil(width))?;
-        let work = stream::iter(1..=count).map(|number| {
+        let whole_raw = self.reader.whole_raw(self.bucket, self.item)?;
+        let mut input = (whole_raw && width <= self.schedule.buffer).then(|| {
+            let source = self
+                .reader
+                .raw_stream(self.bucket, self.item, self.window, None);
+            tokio_util::io::StreamReader::new(source.map_err(std::io::Error::other))
+        });
+        let prepared = async_stream::try_stream! {
+            for number in 1..=count {
+                let slot = self.schedule.slots.acquire().await?;
+                let start = u64::from(number - 1) * width;
+                let end = self.size().min(start + width);
+                let body = if let Some(source) = &mut input {
+                    let length = usize::try_from(end - start)?;
+                    let mut data = vec![0; length];
+                    source.read_exact(&mut data).await?;
+                    self.observe(start, &data);
+                    let hash = STANDARD.encode(Sha256::digest(&data));
+                    Some((Bytes::from(data), hash))
+                } else {
+                    None
+                };
+                yield (number, start, end, body, slot);
+            }
+        };
+        let work = prepared.map_err(|e: anyhow::Error| e).map_ok(|(number, start, end, body, slot)| {
             let old = remote.get(&number);
             let id = &id;
             async move {
-                let start = u64::from(number - 1) * width;
-                let end = self.size().min(start + width);
+                let _slot = slot;
                 let length = end - start;
                 if let Some((p, remote_hash)) = old
                     && p.size == length
@@ -215,22 +241,31 @@ impl Transfer<'_, '_> {
                     && etag == p.etag
                     && remote_hash.as_ref().is_none_or(|v| v == &hash)
                     && STANDARD.decode(&hash).is_ok_and(|v| v.len() == 32)
+                    && match &body {
+                        Some((_, digest)) => digest == &hash,
+                        // A previously staged part may predate its carrier's final check.
+                        None if whole_raw => super::verify::calculate(self.reader, self.bucket, self.item,
+                            start, end, "sha256", self.window).await? == hash,
+                        None => true,
+                    }
                 {
                     self.progress.advance(length, false);
                     return Ok::<_, anyhow::Error>((p.clone(), hash, length));
                 }
-                let _slot = self.schedule.slots.acquire().await?;
                 let n = number.to_string();
-                let (receipt, hash) = self.send_range(
-                    c, key, &[("partNumber", &n), ("uploadId", id)],
-                    axum::http::HeaderMap::new(), start, end, algo
-                ).await?;
+                let query = [("partNumber", n.as_str()), ("uploadId", id.as_str())];
+                let headers = axum::http::HeaderMap::new();
+                let (receipt, hash) = if let Some((data, hash)) = body {
+                    (self.send_bytes(c, key, &query, headers, data, &hash, algo).await?, hash)
+                } else {
+                    self.send_range(c, key, &query, headers, start, end, algo).await?
+                };
                 let part = UploadedPart { number, size: length, etag: receipt.etag };
                 db.execute("INSERT OR REPLACE INTO dump_parts VALUES(?,?,?,?,?)",
                     params![task, number, i64::try_from(length)?, part.etag, hash])?;
                 Ok((part, hash, 0))
             }
-        }).buffered(self.schedule.count);
+        }).try_buffered(self.schedule.count);
         futures_util::pin_mut!(work);
         let mut parts = Vec::with_capacity(count.into());
         let mut checksums = Vec::with_capacity(count.into());

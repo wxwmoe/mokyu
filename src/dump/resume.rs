@@ -1,5 +1,6 @@
 use super::output::{Outcome, Policy, Transfer, anchored, directory};
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use rusqlite::{OptionalExtension, params};
 use std::{
     fs::{self, OpenOptions},
@@ -134,8 +135,44 @@ impl Transfer<'_, '_> {
         };
         let reused = at;
         self.progress.advance(at, false);
-        while at < self.size() {
-            let data = self.read(at, self.size()).await?;
+        let mut raw = if self.reader.whole_raw(self.bucket, self.item)? {
+            let prefix = if reused > 0 {
+                Some((file.try_clone()?, reused))
+            } else {
+                None
+            };
+            Some(
+                self.reader
+                    .raw_stream(self.bucket, self.item, self.window, prefix),
+            )
+        } else {
+            None
+        };
+        let mut pos = if raw.is_some() { 0 } else { at };
+        while pos < self.size() {
+            let data = if let Some(raw) = &mut raw {
+                match raw.next().await.context("short raw stream")? {
+                    Ok(data) => {
+                        self.observe(pos, &data);
+                        data
+                    }
+                    Err(error) => {
+                        // An unverified prefix may contain the bad bytes.
+                        if error.is::<crate::content::codec::IntegrityError>() {
+                            db.execute("DELETE FROM dump_files WHERE task=?", [task])?;
+                            fs::remove_file(&part)?;
+                            dir.sync_all()?;
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                self.read(pos, self.size()).await?
+            };
+            pos += data.len() as u64;
+            if pos <= reused {
+                continue;
+            }
             file.write_all(&data)?;
             h.update(&data);
             at += data.len() as u64;
