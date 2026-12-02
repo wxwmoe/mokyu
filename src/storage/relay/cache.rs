@@ -49,7 +49,7 @@ impl Context {
 }
 tokio::task_local! { pub(crate) static SOURCE: Context; }
 
-// A read is only a hint. The receiver must still pin a complete cache entry.
+// A read is only a hint. The receiver must pin all bytes needed by the signed request.
 #[derive(Default)]
 pub(crate) struct Readers(Mutex<HashMap<Uuid, Vec<(Uuid, Instant)>>>);
 

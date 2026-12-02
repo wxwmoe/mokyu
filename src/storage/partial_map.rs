@@ -83,6 +83,26 @@ impl Map {
     pub(super) fn size(&self) -> u64 {
         self.size
     }
+    pub(super) fn verified_range(&self, range: Range<u64>) -> bool {
+        let page = self.page_size as u64;
+        !range.is_empty()
+            && range.end <= self.size
+            && self.verified.covers(range.start / page..range.end.div_ceil(page))
+    }
+    pub(super) fn unverified_spans(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let page = self.page_size as u64;
+        let mut at = range.start;
+        let mut spans = Vec::new();
+        while at < range.end {
+            let (verified, next) = self.verified.next(at / page, range.end.div_ceil(page));
+            let end = next.saturating_mul(page).min(range.end);
+            if !verified {
+                spans.push(at..end);
+            }
+            at = end;
+        }
+        spans
+    }
     pub(super) fn high_water(&self) -> u64 {
         self.written.0.last().map_or(0, |r| r.end)
     }
@@ -124,6 +144,36 @@ impl Map {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upload_slices_require_verified_pages_through_the_last_byte() {
+        for page_size in [Size::KiB256, Size::MiB1] {
+            let page = page_size as u64;
+            let size = 4 * page + 17;
+            let mut map = Map {
+                id: Uuid::nil(),
+                address: Uuid::nil(),
+                revision: 1,
+                size,
+                page_size,
+                digest: [0; 16],
+                written: Runs(vec![0..size]),
+                verified: Runs(vec![1..3, 4..5]),
+            };
+            assert!(map.verified_range(page..3 * page));
+            assert!(map.verified_range(4 * page..size));
+            assert!(!map.verified_range(0..page));
+            assert!(!map.verified_range(page..3 * page + 1));
+            assert!(!map.verified_range(4 * page..size + 1));
+            assert!(!map.verified_range(page..page));
+            assert_eq!(
+                map.unverified_spans(100..size),
+                [100..page, 3 * page..4 * page],
+            );
+            assert!(map.unverified_spans(page..2 * page + 11).is_empty());
+            map.verified.mark(3..4);
+            assert!(map.verified_range(page..size));
+        }
+    }
     #[test]
     fn partial_intervals_preserve_holes_until_neighbors_meet() {
         let mut r = Runs::default();

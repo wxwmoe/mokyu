@@ -81,8 +81,20 @@ impl NodeContext {
         self.body.lock().unwrap().as_ref().map(|b| b.files.clone())
     }
 
-    pub(crate) async fn cached_upload(&self, source: &Source) -> Option<RawFile> {
-        self.relay_files()?.raw(&source.raw).await
+    pub(crate) async fn cached_upload(&self, source: &Source, length: u64) -> Option<RawFile> {
+        let cache = self.relay_files()?;
+        if let Some(file) = cache.raw(&source.raw).await {
+            return Some(file);
+        }
+        if length >= source.raw.size as u64 {
+            return None;
+        }
+        let end = source.start.checked_add(length)?;
+        cache
+            .partial_with(&source.raw, source.policy)
+            .await?
+            .verified_range(source.start..end)
+            .await
     }
 
     pub(crate) async fn reject_cached_upload(&self, id: Uuid) {

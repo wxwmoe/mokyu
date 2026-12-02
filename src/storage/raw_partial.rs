@@ -21,6 +21,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+#[path = "../../tests/storage/partial_upload.rs"]
+mod tests;
+
 pub(crate) trait Shelf: Send + Sync {
     fn files(&self) -> Files<'_>;
     fn epoch(&self) -> u64;
@@ -80,6 +84,21 @@ impl Partial {
     fn path(&self) -> PathBuf {
         CacheFile::PartialRaw.path(self.shelf.files().root, self.source.location_id)
     }
+
+    pub(crate) async fn verified_range(&self, range: Range<u64>) -> Option<super::raw::RawFile> {
+        let (map, pin) = self.state().await.ok()??;
+        if !map.verified_range(range) {
+            return None;
+        }
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.path())
+            .await
+            .ok()?;
+        Some(super::raw::RawFile::Cached { file, _pin: pin })
+    }
+
     async fn state(&self) -> Result<Option<(Map, CachePin)>> {
         if self.shelf.epoch() != self.epoch {
             return Ok(None);
@@ -194,19 +213,22 @@ impl Partial {
         {
             return Ok(());
         }
-        let old = files
-            .fifo
-            .lock()
-            .await
-            .entries
-            .get(&id)
-            .map_or(0, |e| e.size);
+        let old = match files.fifo.lock().await.entries.get(&id) {
+            Some(_) if pinned.is_none() => return Ok(()),
+            Some(entry) => entry.size,
+            None => 0,
+        };
         let mut map = if pinned.is_some() {
             Map::load(&path.with_extension("map")).await?
         } else {
             Map::new(&self.source)?
         };
         ensure!(map.same(&self.source), "partial raw source changed");
+        // A pinned upload can be reading these pages while other ranges fill.
+        let spans = map.unverified_spans(start..end);
+        if spans.is_empty() {
+            return Ok(());
+        }
         map.written.mark(start..end);
         let page_size = self.source.page_size as u64;
         if verified {
@@ -243,8 +265,11 @@ impl Partial {
             .write(true)
             .open(&path)
             .await?;
-        file.seek(std::io::SeekFrom::Start(start)).await?;
-        file.write_all(data).await?;
+        for span in spans {
+            file.seek(std::io::SeekFrom::Start(span.start)).await?;
+            file.write_all(&data[(span.start - start) as usize..(span.end - start) as usize])
+                .await?;
+        }
         if !verified && let Some(proof) = proof {
             for page in start / page_size..end.div_ceil(page_size) {
                 let at = page * page_size;
@@ -523,14 +548,19 @@ impl Partial {
                 send
             });
             let mut checked_promotion=false;
+            let mut missing_until = pos;
             while pos<range.end {
-                let window_end=pos.saturating_add(16*raw_segments::SEGMENT).min(range.end);
+                // Reuse a known gap until it ends. Under the fill locks we still check the latest map.
+                let in_gap = pos < missing_until;
+                let window_end = if in_gap { missing_until } else {
+                    pos.saturating_add(16*raw_segments::SEGMENT).min(range.end)
+                };
                 if self.shelf.epoch()!=self.epoch {
                     let mut direct=fetch(pos.max(requested.start)..requested.end,if strict{proof.clone()}else{None});
                     while let Some(bytes)=direct.next().await {yield (bytes?,true);}
                     break;
                 }
-                let state=self.state().await?;
+                let state = if in_gap { None } else { self.state().await? };
                 if !checked_promotion && let Some((map,_))=&state && map.written.covers(0..map.size()) {
                     self.schedule_promotion();
                     checked_promotion=true;
@@ -538,7 +568,7 @@ impl Partial {
                 let (mut hit,mut until)=state.as_ref().map_or((false,window_end),|(map,_)|map.written.next(pos,window_end));
                 let mut pinned=state.map(|(_,pin)|pin);
                 let mut path=self.path();
-                if pinned.is_none() && let Some((pin,CacheFile::Raw))=self.shelf.files().pin(id).await {
+                if !in_gap && pinned.is_none() && let Some((pin,CacheFile::Raw))=self.shelf.files().pin(id).await {
                     let full=CacheFile::Raw.path(self.shelf.files().root,id);
                     hit=true;until=window_end;pinned=Some(pin);path=full;
                 }
@@ -570,6 +600,11 @@ impl Partial {
                     hit=false;
                 }
                 if !hit {
+                    if write_behind {
+                        missing_until = until;
+                        // A stalled reader must not hold fill locks past its next peer request.
+                        until = until.min(pos.saturating_add(crate::content::codec::MAX as u64));
+                    }
                     let mut locks=Vec::new();
                     let first=pos/page;
                     for n in first..until.div_ceil(page) {
@@ -583,10 +618,16 @@ impl Partial {
                     if locks.is_empty(){continue;}
                     if let Some((updated,_))=self.state().await? {
                         let (filled,end)=updated.written.next(pos,until);
-                        if filled && (!strict || end>=(pos+page).min(size)){continue;}
+                        if (filled && (!strict || end>=(pos+page).min(size))) || (in_gap && end < until) {
+                            missing_until = pos;
+                            continue;
+                        }
                         if !strict {until=end;}
                     }
-                    if let Some((_,CacheFile::Raw))=self.shelf.files().pin(id).await {continue;}
+                    if let Some((_,CacheFile::Raw))=self.shelf.files().pin(id).await {
+                        missing_until = pos;
+                        continue;
+                    }
                     let mut input=fetch(pos..until,if strict{proof.clone()}else{None});
                     while let Some(bytes)=input.next().await {
                         let data=bytes?;let end=pos+data.len() as u64;

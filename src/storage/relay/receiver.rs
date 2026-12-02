@@ -102,7 +102,7 @@ impl Receiver {
             Err(response) => return response,
         };
         let file = match &ticket.cache {
-            Some(source) => self.node.cached_upload(source).await,
+            Some(source) => self.node.cached_upload(source, ticket.operation.bytes).await,
             None => None,
         };
         let cached = file.is_some();
