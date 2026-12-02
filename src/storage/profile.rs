@@ -3,6 +3,28 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+/// The portion of a storage policy needed to retain verified bytes on another node.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct ReadCache {
+    pub enabled: bool,
+    pub capacity: Option<u64>,
+    pub entries: Option<usize>,
+}
+
+impl ReadCache {
+    pub(crate) fn from_profile(profile: &StorageProfile) -> Result<Self> {
+        Ok(Self {
+            enabled: profile.cache_enabled,
+            capacity: profile
+                .cache_soft_limit
+                .as_deref()
+                .map(crate::config::cache_bytes)
+                .transpose()?,
+            entries: profile.cache_entries.map(usize::try_from).transpose()?,
+        })
+    }
+}
+
 /// Typed, revisioned policy shared by every node that serves a storage.
 #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]

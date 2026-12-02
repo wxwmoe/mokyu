@@ -105,8 +105,10 @@ pub(in super::super) fn node_read_packs(ids: &[Id]) -> Rows<'_, crate::content::
     sqlx::query_as("SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=1 AND tl.physical_id=p.id) AS tier_material,p.* FROM packs p WHERE id=ANY($1) AND state='ready' AND quarantined_at IS NULL ORDER BY id FOR SHARE").bind(ids)
 }
 
-pub(in super::super) fn node_read_pending(ids: &[Id]) -> Rows<'_, (Id, Option<Uuid>)> {
-    sqlx::query_as("SELECT chunk_id,COALESCE(node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)) FROM pending_uploads WHERE chunk_id=ANY($1) AND staging_storage_id IS NULL AND source_pack_id IS NULL ORDER BY chunk_id FOR SHARE").bind(ids)
+pub(in super::super) fn node_read_pending(
+    ids: &[Id],
+) -> Rows<'_, (Id, Option<Uuid>, Option<String>)> {
+    sqlx::query_as("SELECT chunk_id,COALESCE(node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)),staging_object_key FROM pending_uploads WHERE chunk_id=ANY($1) AND source_pack_id IS NULL AND (staging_storage_id IS NULL OR staging_object_key IS NOT NULL) ORDER BY chunk_id FOR SHARE").bind(ids)
 }
 
 pub(in super::super) fn node_read_fragments(ids: &[Id]) -> Rows<'_, NodeReadFragment> {

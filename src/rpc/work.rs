@@ -9,6 +9,12 @@ pub(super) fn exchange(input: wire::WorkRequest) -> Result<work::Exchange, Statu
         return Err(invalid());
     }
     let value = work::Exchange {
+        cached_upload: input
+            .cached_upload
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|_| invalid())?,
         transfer_memory_mib: input.transfer_memory_mib,
         protected: vec![],
         run: read::run(input.run)?,
@@ -62,6 +68,7 @@ pub(super) fn exchange(input: wire::WorkRequest) -> Result<work::Exchange, Statu
 pub(super) fn reply(value: work::Reply) -> Result<wire::WorkReply, Status> {
     let reply = wire::WorkReply {
         check_again: value.check_again,
+        revisit_cache: value.revisit_cache,
         operation_id: value.operation.to_string(),
         plan_json: value
             .plan
@@ -92,6 +99,7 @@ mod tests {
     #[test]
     fn large_results_require_a_bounded_pack_or_external_transfer() {
         let request = |outcomes| wire::WorkRequest {
+            cached_upload: None,
             transfer_memory_mib: None,
             run: Some(wire::Run {
                 boot_id: Uuid::new_v4().to_string(),

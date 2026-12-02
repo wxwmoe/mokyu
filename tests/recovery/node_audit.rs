@@ -68,6 +68,7 @@ pub(super) async fn check(
         sources.push(raw);
     }
     let request = |operation, completion, max_items| work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,

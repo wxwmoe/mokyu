@@ -31,10 +31,16 @@ pub(crate) struct Serving {
     file: IdentityFile,
     root: PathBuf,
     slots: Arc<Semaphore>,
+    pub(crate) readers: Option<Arc<crate::storage::relay::cache::Readers>>,
 }
 impl Serving {
     pub fn new(file: IdentityFile, root: PathBuf, slots: Arc<Semaphore>) -> Self {
-        Self { file, root, slots }
+        Self {
+            file,
+            root,
+            slots,
+            readers: None,
+        }
     }
     pub async fn serve(
         &self,
@@ -100,7 +106,13 @@ impl Serving {
             }
             message::finish(&mut call.stream)
                 .await
-                .map_err(|_| Status::unavailable("pending reader disconnected"))
+                .map_err(|_| Status::unavailable("pending reader disconnected"))?;
+            if let Some(readers) = &self.readers
+                && let File::Raw { id, .. } = permit.grant.file
+            {
+                readers.saw(id, permit.grant.reader);
+            }
+            Ok(())
         };
         let result = tokio::time::timeout(Duration::from_secs(45), outcome)
             .await

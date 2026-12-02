@@ -156,6 +156,14 @@ pub(crate) trait NodeWork: Send + Sync {
         super::node_read::Reply,
         Option<super::replication::external::RawRead>,
     )>;
+    async fn checkpoint_upload(
+        &self,
+        node: &NodeState,
+        key: &Key,
+        run: super::session::Run,
+        operation: Uuid,
+        progress: &super::node_work::UploadProgress,
+    ) -> Result<bool>;
     async fn checkpoint_transfer(
         &self,
         node: &NodeState,

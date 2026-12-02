@@ -491,6 +491,26 @@ impl Streaming {
         .await
     }
 
+    fn immutable_id(key: &Path, length: u64, digest: &[u8; 16]) -> Result<uuid::Uuid> {
+        let mut identity = blake3::Hasher::new_derive_key("Mokyu immutable S3 PUT v1");
+        identity.update(key.as_ref().as_bytes());
+        identity.update(&length.to_be_bytes());
+        identity.update(digest);
+        Ok(uuid::Uuid::from_slice(
+            &identity.finalize().as_bytes()[..16],
+        )?)
+    }
+
+    pub(crate) async fn confirms_put(
+        &self,
+        key: &Path,
+        length: u64,
+        digest: &[u8; 16],
+    ) -> Result<bool> {
+        self.confirm_sealed(key, Self::immutable_id(key, length, digest)?, length)
+            .await
+    }
+
     pub(crate) async fn put<'a>(
         &self,
         key: &Path,
@@ -501,11 +521,7 @@ impl Streaming {
         let mut options = SignedUrlOptions::default();
         let mut proof = Proof::None;
         if self.route.is_some() {
-            let mut identity = blake3::Hasher::new_derive_key("Mokyu immutable S3 PUT v1");
-            identity.update(key.as_ref().as_bytes());
-            identity.update(&length.to_be_bytes());
-            identity.update(digest);
-            let owner = uuid::Uuid::from_slice(&identity.finalize().as_bytes()[..16])?;
+            let owner = Self::immutable_id(key, length, digest)?;
             options = options
                 .with_signed_header(sealed::OWNER.parse()?, owner.to_string().parse()?)
                 .with_signed_header(reqwest::header::IF_NONE_MATCH, "*".parse()?);
@@ -569,6 +585,7 @@ impl Streaming {
             let part = part_number(url.query());
             let attempt_start = tokio::time::Instant::now();
             let (body, feed, mut activity) = upload_body::<Md5>(input(), length, digest);
+            let watched = super::relay::transport::Attempt::default();
             let send = async {
                 let mut request = client
                     .put(url)
@@ -583,7 +600,6 @@ impl Streaming {
                         .header(reqwest::header::IF_NONE_MATCH, "*");
                 }
                 let request = request.body(reqwest::Body::wrap_stream(body)).build()?;
-                let watched = super::relay::transport::Attempt::default();
                 let request = super::relay::transport::send(
                     client,
                     self.route.as_ref(),
@@ -625,6 +641,7 @@ impl Streaming {
                     }
                 }
             };
+            let complete = complete || watched.cached();
             tracing::debug!(
                 target: "mokyu::s3::upload",
                 transport = "stream", method = "PUT", part,
@@ -730,13 +747,15 @@ impl Streaming {
 pub(super) fn parts_listing(bytes: &[u8], key: &str, upload: &str, after: u16) -> Result<Parts> {
     let mut xml = s3s::xml::Deserializer::new(bytes);
     let mut items = Vec::new();
+    let mut rows = 0;
     let mut sha256 = std::collections::BTreeMap::new();
     let (mut remote_key, mut remote_upload, mut truncated, mut next) = (None, None, None, None);
     xml.named_element_any(&["ListPartsResult", "ListPartsResponse"], |xml| {
         xml.for_each_element(|xml, name| {
             match name {
                 b"Part" => {
-                    if items.len() >= 1000 {
+                    rows += 1;
+                    if rows > 1000 {
                         return Err(s3s::xml::DeError::UnexpectedTagName);
                     }
                     let (mut number, mut size, mut etag, mut hash) = (None, None, None, None);
@@ -771,14 +790,19 @@ pub(super) fn parts_listing(bytes: &[u8], key: &str, upload: &str, after: u16) -
                     })?;
                     let missing = || s3s::xml::DeError::UnexpectedTagName;
                     let number = number.ok_or_else(missing)?;
-                    if let Some(hash) = hash {
-                        sha256.insert(number, hash);
-                    }
-                    items.push(UploadedPart {
+                    let part = UploadedPart {
                         number,
                         size: size.ok_or_else(missing)?,
                         etag: etag.ok_or_else(missing)?,
-                    });
+                    };
+                    // Some backends list an overwritten part twice after a lost receipt.
+                    if items.last() == Some(&part) && sha256.get(&number) == hash.as_ref() {
+                        return Ok(());
+                    }
+                    if let Some(hash) = hash {
+                        sha256.insert(number, hash);
+                    }
+                    items.push(part);
                 }
                 b"Owner" | b"Initiator" => {
                     xml.for_each_element(|xml, _| {
@@ -984,6 +1008,29 @@ pub(super) fn complete_response(success: bool, bytes: &[u8]) -> Result<bool> {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+    #[test]
+    fn repeated_parts_must_have_identical_receipts() {
+        let part = "<Part><PartNumber>1</PartNumber><Size>7</Size><ETag>opaque</ETag><ChecksumSHA256>hash</ChecksumSHA256></Part>";
+        let listing = |other: &str| {
+            let xml = format!(
+                "<ListPartsResult><Key>k</Key><UploadId>u</UploadId><IsTruncated>false</IsTruncated>{part}{other}</ListPartsResult>"
+            );
+            parts_listing(xml.as_bytes(), "k", "u", 0)
+        };
+        let page = listing(part).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.sha256[&1], "hash");
+        for other in [
+            part.replace("opaque", "different"),
+            part.replace("<Size>7", "<Size>8"),
+            part.replace("hash", "different"),
+            part.replace("<ChecksumSHA256>hash</ChecksumSHA256>", ""),
+            part.repeat(1000),
+        ] {
+            assert!(listing(&other).is_err());
+        }
+    }
+
     #[test]
     fn validates_part_identity_order_and_resume_markers() {
         let body = b"<ListPartsResult><Key>scope/file</Key><UploadId>id</UploadId><IsTruncated>true</IsTruncated><NextPartNumberMarker>2</NextPartNumberMarker><Part><PartNumber>2</PartNumber><ETag>&quot;abc&quot;</ETag><Size>13</Size></Part></ListPartsResult>";

@@ -190,6 +190,7 @@ fn late_read_policy_keeps_its_reply_without_replacing_current_policy() {
     let cache = Cache::default();
     let policy = |revision| {
         let value = read::Policy {
+            file_cache: Default::default(),
             storage_id: storage,
             revision,
             cors_cache_enabled: true,

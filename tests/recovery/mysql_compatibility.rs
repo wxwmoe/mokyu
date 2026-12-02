@@ -270,6 +270,7 @@ async fn mysql_owner_continues_after_local_task_cleanup() -> Result<()> {
         )
         .await?;
     let request = |operation| node_work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run: session.run,

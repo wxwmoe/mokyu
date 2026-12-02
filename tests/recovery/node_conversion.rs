@@ -85,6 +85,7 @@ async fn check_case(
         .await?;
     queries::conversion_link(source, task).execute(pool).await?;
     let exchange = |operation, completion| work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,

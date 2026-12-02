@@ -24,6 +24,7 @@ use std::{
 use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
 
+mod relay;
 mod uploads;
 
 pub(super) struct Cache {
@@ -42,6 +43,8 @@ pub(super) struct Cache {
     pending: Arc<Mutex<HashSet<Uuid>>>,
     raw_misses: crate::runtime::locks::Locks<Uuid>,
     partial_fills: crate::runtime::locks::Locks<(Uuid, u64)>,
+    offers: relay::Offers,
+    upload_work: Arc<tokio::sync::Notify>,
     hits: AtomicU64,
     lookups: AtomicU64,
     state: tokio::sync::watch::Receiver<super::State>,
@@ -60,6 +63,11 @@ impl crate::storage::raw_partial::Shelf for Cache {
     }
     fn promotion(&self, id: Uuid) -> Option<CacheWork> {
         self.work(id, 1)
+    }
+    fn completed(&self, source: &crate::model::raw::RawSource) {
+        if self.offers.add(source) {
+            self.upload_work.notify_one();
+        }
     }
 }
 
@@ -127,6 +135,8 @@ impl Cache {
             pending: Arc::new(Mutex::new(HashSet::new())),
             raw_misses: Default::default(),
             partial_fills: Default::default(),
+            offers: Default::default(),
+            upload_work: node.upload_work.clone(),
             hits: 0.into(),
             lookups: 0.into(),
             state: node.subscribe(),
@@ -318,26 +328,21 @@ impl Cache {
     }
 
     fn policy(&self, profile: &StorageProfile) -> Result<CachePolicy> {
-        Ok(CachePolicy {
-            enabled: profile.cache_enabled,
+        Ok(self.cache_policy(crate::storage::profile::ReadCache::from_profile(profile)?))
+    }
+
+    fn cache_policy(&self, settings: crate::storage::profile::ReadCache) -> CachePolicy {
+        CachePolicy {
+            enabled: settings.enabled,
             cold: crate::storage::resource_gate::PRIORITY
                 .try_with(|priority| *priority)
                 .unwrap_or(crate::storage::resource_gate::FOREGROUND)
                 != crate::storage::resource_gate::FOREGROUND,
-            capacity: profile
-                .cache_soft_limit
-                .as_deref()
-                .map(crate::config::cache_bytes)
-                .transpose()?
-                .or(self.disk.limits[1]),
-            max_entries: profile
-                .cache_entries
-                .map(|count| count as usize)
-                .unwrap_or(self.entries)
-                .min(self.entries),
+            capacity: settings.capacity.or(self.disk.limits[1]),
+            max_entries: settings.entries.unwrap_or(self.entries).min(self.entries),
             upload_cache: false,
             upload_capacity: None,
-        })
+        }
     }
 
     pub(super) async fn initialize(&self) -> Result<()> {
@@ -431,14 +436,9 @@ impl Cache {
         Ok(())
     }
 
-    pub(super) async fn read(
-        &self,
-        id: Uuid,
-        profile: &StorageProfile,
-        max: usize,
-    ) -> Option<(Vec<u8>, bool, CachePin)> {
+    pub(super) async fn read(&self, id: Uuid, max: usize) -> Option<(Vec<u8>, bool, CachePin)> {
         self.lookups.fetch_add(1, Ordering::Relaxed);
-        if !profile.cache_enabled || self.initialize().await.is_err() {
+        if self.initialize().await.is_err() {
             return None;
         }
         let (pin, file) = self.files().pin(id).await?;
@@ -459,7 +459,12 @@ impl Cache {
         self.hits.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(in crate::node) fn forget_upload_offer(&self, location: Uuid) {
+        self.offers.remove(location);
+    }
+
     pub(super) async fn reject(&self, id: Uuid) {
+        self.offers.remove(id);
         self.files().reject(id).await;
     }
 
@@ -468,7 +473,19 @@ impl Cache {
         source: &crate::model::raw::RawSource,
         profile: &StorageProfile,
     ) -> Option<crate::storage::raw_partial::Partial> {
-        let policy = self.policy(profile).ok()?;
+        self.partial_with(
+            source,
+            crate::storage::profile::ReadCache::from_profile(profile).ok()?,
+        )
+        .await
+    }
+
+    pub(super) async fn partial_with(
+        self: &Arc<Self>,
+        source: &crate::model::raw::RawSource,
+        settings: crate::storage::profile::ReadCache,
+    ) -> Option<crate::storage::raw_partial::Partial> {
+        let policy = self.cache_policy(settings);
         if !policy.enabled {
             return None;
         }
@@ -529,19 +546,25 @@ impl Cache {
         profile: &StorageProfile,
     ) -> Result<Option<Write>> {
         let policy = self.policy(profile)?;
-        let size = source.size as u64;
+        self.begin_raw_with(source.location_id, source.size as u64, policy)
+            .await
+    }
+
+    async fn begin_raw_with(
+        &self,
+        id: Uuid,
+        size: u64,
+        policy: CachePolicy,
+    ) -> Result<Option<Write>> {
         if !policy.enabled || policy.capacity.is_some_and(|limit| size > limit) {
             return Ok(None);
         }
         self.initialize().await?;
-        let Some(work) = self.work(source.location_id, 1) else {
+        let Some(work) = self.work(id, 1) else {
             return Ok(None);
         };
         let epoch = self.epoch.load(Ordering::Acquire);
-        let mut write = self
-            .files()
-            .begin_raw(source.location_id, size, policy, work)
-            .await?;
+        let mut write = self.files().begin_raw(id, size, policy, work).await?;
         if let Some(write) = &mut write {
             write.epoch = epoch;
         }
@@ -557,6 +580,7 @@ impl Cache {
         run.check().ok()?;
         let cache = self.clone();
         let (id, size) = (source.location_id, source.size as u64);
+        let candidate = source.pending_upload.then(|| source.clone());
         let epoch = write.epoch;
         let (ready, published) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
@@ -582,8 +606,15 @@ impl Cache {
                     .await
             }
             .await;
-            if let Err(error) = result {
-                tracing::debug!(%error, "node processed raw cache publication skipped");
+            match result {
+                Ok(_) => {
+                    if let Some(source) = candidate {
+                        crate::storage::raw_partial::Shelf::completed(&*cache, &source);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "node processed raw cache publication skipped")
+                }
             }
         });
         Some(ready)
@@ -681,6 +712,27 @@ impl Cache {
         profile: &StorageProfile,
     ) -> Option<tokio::sync::oneshot::Sender<()>> {
         let policy = self.policy(profile).ok()?;
+        self.fill_with_policy(id, data, compressed, policy)
+    }
+
+    pub(super) fn fill_peer(
+        self: &Arc<Self>,
+        id: Uuid,
+        data: &[u8],
+        settings: crate::storage::profile::ReadCache,
+    ) {
+        if let Some(ready) = self.fill_with_policy(id, data, false, self.cache_policy(settings)) {
+            let _ = ready.send(());
+        }
+    }
+
+    fn fill_with_policy(
+        self: &Arc<Self>,
+        id: Uuid,
+        data: &[u8],
+        compressed: bool,
+        policy: CachePolicy,
+    ) -> Option<tokio::sync::oneshot::Sender<()>> {
         if !policy.enabled
             || data.is_empty()
             || data.len() > codec::MAX

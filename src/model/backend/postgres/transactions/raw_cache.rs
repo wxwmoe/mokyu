@@ -29,6 +29,64 @@ pub(crate) async fn enqueue(
     Ok(())
 }
 
+pub(crate) async fn claim_cached(
+    db: &mut Transaction<'_, Postgres>,
+    offer: &work::CachedUpload,
+    executor: Uuid,
+    token: Uuid,
+    allowed: &[String],
+) -> Result<(Option<(Uuid, Uuid)>, bool)> {
+    let Id::Uuid(source) = offer.source else {
+        return Ok((None, false));
+    };
+    if source != offer.location {
+        return Ok((None, false));
+    }
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT u.node_id FROM raw_sources r JOIN raw_uploads u ON u.source_id=r.id
+        JOIN storages s ON s.id=r.storage_id JOIN storage_profiles p ON p.storage_id=s.id
+        JOIN nodes n ON n.id=$1 AND n.data_region=p.relay_region
+        WHERE r.id=$2 AND r.digest=$3 AND r.pending_upload AND r.medium='local' AND r.state='ready'
+        AND r.quarantine_code IS NULL AND u.node_id<>n.id AND s.enabled AND s.type='s3' AND p.cache_enabled AND n.data_url IS NOT NULL")
+        .bind(executor).bind(source).bind(&offer.digest[..]).fetch_optional(&mut **db).await?;
+    let Some(owner) = owner else {
+        return Ok((None, false));
+    };
+    let Some(task) = queries::claim_task_for(
+        2,
+        &[],
+        Some(owner),
+        token,
+        false,
+        allowed,
+        Some(false),
+        None,
+        Some(source),
+    )
+    .fetch_optional(&mut **db)
+    .await?
+    else {
+        sqlx::query("UPDATE tasks SET detail=jsonb_set(detail,'{cached_until}',to_jsonb(floor(extract(epoch FROM clock_timestamp()))::bigint+15))
+            WHERE lease_token=(SELECT u.token FROM raw_uploads u JOIN raw_sources r ON r.id=u.source_id WHERE u.source_id=$1 AND r.size>33554432) AND task_type='upload'
+            AND state='running' AND detail->>'source_id'=$1::uuid::text").bind(source).execute(&mut **db).await?;
+        return Ok((None, true));
+    };
+    ensure!(
+        sqlx::query(
+            "UPDATE tasks SET lease_node_id=$1 WHERE id=$2 AND lease_token=$3 AND lease_node_id=$4"
+        )
+        .bind(executor)
+        .bind(task)
+        .bind(token)
+        .bind(owner)
+        .execute(&mut **db)
+        .await?
+        .rows_affected()
+            == 1,
+        Error::NodeExpired
+    );
+    Ok((Some((task, owner)), false))
+}
+
 pub(crate) async fn prepare(
     db: &mut Transaction<'_, Postgres>,
     node: Uuid,
@@ -36,15 +94,18 @@ pub(crate) async fn prepare(
     detail: &Value,
     maximum: usize,
     draining: bool,
+    original_node: Option<Uuid>,
 ) -> Result<Option<(work::Plan, Vec<read::BlockKey>)>> {
-    let Some(first) = prepare_source(db, node, task, detail).await? else {
+    let Some(mut first) = prepare_source(db, original_node.unwrap_or(node), task, detail).await?
+    else {
         return Ok(None);
     };
+    first.original_node = original_node;
     const BYTES: u64 = 64 * 1024 * 1024;
     let storage = first.source.storage_id;
     let mut bytes = first.source.size as u64;
     let mut items = vec![first];
-    for _ in 1..maximum {
+    for _ in 1..if original_node.is_some() { 1 } else { maximum } {
         if bytes >= BYTES {
             break;
         }
@@ -201,6 +262,8 @@ async fn prepare_source(
     }
     let hashing = value.deduplicate && value.content_hash.is_none();
     Ok(Some(work::UploadFile {
+        original_node: None,
+        multipart: serde_json::from_value(detail["s3_upload"].clone())?,
         task: task.id,
         source: value.source,
         hashing,
@@ -233,8 +296,25 @@ pub(crate) async fn finish(
             id: item.task,
             token: task.token,
         };
-        let result =
-            finish_source(db, node, execution, &item.source, item.hashing, outcome).await?;
+        if matches!(outcome, work::Outcome::CacheLost) {
+            ensure!(item.original_node.is_some(), Error::NodeOperationConflict);
+            sqlx::query(
+                "UPDATE tasks SET detail=detail-'cached_until' WHERE id=$1 AND lease_token=$2",
+            )
+            .bind(item.task)
+            .bind(task.token)
+            .execute(&mut **db)
+            .await?;
+        }
+        let result = finish_source(
+            db,
+            item.original_node.unwrap_or(node),
+            execution,
+            &item.source,
+            item.hashing,
+            outcome,
+        )
+        .await?;
         if item.task == task.id {
             first = Some(result);
         } else {
@@ -279,6 +359,18 @@ async fn finish_source(
         Error::NodeExpired
     );
     match outcome {
+        work::Outcome::CacheLost => {
+            queries::raw_upload_hash(source.id, current.content_hash.as_deref())
+                .execute(&mut **db)
+                .await?;
+            Ok((false, None))
+        }
+        work::Outcome::HandedOff if crate::storage::resume::needed(source.size as u64) => {
+            queries::raw_upload_hash(source.id, current.content_hash.as_deref())
+                .execute(&mut **db)
+                .await?;
+            Ok((false, None))
+        }
         work::Outcome::Retry => {
             queries::raw_upload_retry(&current, Some("backend_io_failed"))
                 .execute(&mut **db)

@@ -325,6 +325,26 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn file_cache(
+        &self,
+        storage: Option<Uuid>,
+    ) -> Option<crate::storage::profile::ReadCache> {
+        let id = storage
+            .map(|id| id.to_string())
+            .or_else(|| self.reply.policy.as_ref().map(|p| p.id.clone()))?;
+        [wire::MaterialType::ReadPolicy, wire::MaterialType::Storage]
+            .into_iter()
+            .filter_map(|kind| {
+                self.materials
+                    .get(&(kind as i32, id.clone()))?
+                    .policy
+                    .as_ref()
+            })
+            .max_by_key(|p| p.revision)
+            .map(|p| p.file_cache)
+            .filter(|p| p.enabled)
+    }
+
     pub(super) fn recovery_context(&self) -> Self {
         let mut held = self.clone();
         held.grants

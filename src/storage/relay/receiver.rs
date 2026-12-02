@@ -22,6 +22,7 @@ use uuid::Uuid;
 struct Reservation {
     until: i64,
     permit: Option<Transfer>,
+    file: Option<crate::storage::raw::RawFile>,
 }
 
 pub(crate) struct Receiver {
@@ -38,7 +39,7 @@ impl Receiver {
             .get()
             .map_or(2, |b| b.storage_upload_slots)
             .clamp(1, 32);
-        Ok(Arc::new(Self {
+        let receiver = Arc::new(Self {
             node,
             http: reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(5))
@@ -47,7 +48,22 @@ impl Receiver {
                 .build()?,
             admission: Admission::new(slots),
             reservations: Default::default(),
-        }))
+        });
+        let weak = Arc::downgrade(&receiver);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(super::VALID_SECONDS as u64)).await;
+                let Some(receiver) = weak.upgrade() else {
+                    break;
+                };
+                receiver
+                    .reservations
+                    .lock()
+                    .unwrap()
+                    .retain(|_, r| r.until > chrono::Utc::now().timestamp());
+            }
+        });
+        Ok(receiver)
     }
 }
 
@@ -80,11 +96,19 @@ impl Receiver {
         Ok(ticket)
     }
 
-    pub(super) fn reserve(&self, sender: Uuid, token: &str) -> Response {
+    pub(super) async fn reserve(&self, sender: Uuid, token: &str) -> Response {
         let ticket = match self.ticket(sender, token) {
             Ok(t) => t,
             Err(response) => return response,
         };
+        let file = match &ticket.cache {
+            Some(source) => self.node.cached_upload(source).await,
+            None => None,
+        };
+        let cached = file.is_some();
+        if !cached && ticket.operation.cache.as_ref().is_some_and(|c| c.only) {
+            return result(StatusCode::NOT_FOUND, "cache_miss");
+        }
         let mut held = self.reservations.lock().unwrap();
         let now = chrono::Utc::now().timestamp();
         held.retain(|_, r| r.until > now);
@@ -106,9 +130,13 @@ impl Receiver {
             Reservation {
                 until: ticket.expires,
                 permit: Some(permit),
+                file,
             },
         );
-        result(StatusCode::NO_CONTENT, "reserved")
+        result(
+            StatusCode::NO_CONTENT,
+            if cached { "cached" } else { "reserved" },
+        )
     }
 
     pub(super) async fn forward(
@@ -123,12 +151,12 @@ impl Receiver {
             Err(response) => return response,
         };
         let op = ticket.operation;
-        let Some(permit) = self
+        let Some((permit, file)) = self
             .reservations
             .lock()
             .unwrap()
             .get_mut(&op.attempt)
-            .and_then(|r| r.permit.take())
+            .and_then(|r| Some((r.permit.take()?, r.file.take())))
         else {
             return result(StatusCode::CONFLICT, "unreserved");
         };
@@ -136,6 +164,18 @@ impl Receiver {
         if length != expected {
             return result(StatusCode::BAD_REQUEST, "length");
         }
+        let cached = file.is_some();
+        let (body, mut capture) = match (file, ticket.cache) {
+            (Some(file), Some(source)) => match source.body(file, expected).await {
+                Ok(body) => (body, None),
+                Err(_) => {
+                    self.node.reject_cached_upload(source.raw.location_id).await;
+                    return result(StatusCode::CONFLICT, "cache_changed");
+                }
+            },
+            (None, Some(source)) => (body, self.node.capture_upload(source, expected)),
+            _ => (body, None),
+        };
         let Ok(method) = Method::from_bytes(op.method.as_bytes()) else {
             return result(StatusCode::BAD_REQUEST, "method");
         };
@@ -154,6 +194,11 @@ impl Receiver {
             let measured = count.clone();
             let body = body.into_data_stream().map(move |next| {
                 let chunk = next.map_err(std::io::Error::other)?;
+                if let Some(sender) = &capture
+                    && sender.try_send(chunk.clone()).is_err()
+                {
+                    capture = None;
+                }
                 let size = chunk.len() as u64;
                 if measured
                     .fetch_add(size, Ordering::Relaxed)
@@ -191,7 +236,7 @@ impl Receiver {
         };
         let status = reply.status();
         let sent = count.load(Ordering::Relaxed);
-        tracing::debug!(target:"mokyu::s3::upload",route="relay_egress",storage=%op.storage,attempt=%op.attempt,planned_bytes=expected,sent_bytes=sent,elapsed_ms=start.elapsed().as_millis() as u64,status=status.as_u16(),s3_request_id=reply.headers().get("x-amz-request-id").and_then(|s|s.to_str().ok()),"S3 relay attempt");
+        tracing::debug!(target:"mokyu::s3::upload",route="relay_egress",storage=%op.storage,attempt=%op.attempt,planned_bytes=expected,sent_bytes=sent,peer_body_bytes=if cached {0} else {sent},cached,elapsed_ms=start.elapsed().as_millis() as u64,status=status.as_u16(),s3_request_id=reply.headers().get("x-amz-request-id").and_then(|s|s.to_str().ok()),"S3 relay attempt");
         if status.is_success() && sent != expected {
             return result(StatusCode::BAD_GATEWAY, "incomplete");
         }

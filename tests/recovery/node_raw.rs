@@ -552,6 +552,7 @@ async fn postgres_node_raw_replays_deduplicates_and_fences_uploads() -> Result<(
     assert_eq!(state.1, 0);
     use model::node_work as work;
     let request = |run, completion| work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,

@@ -33,6 +33,7 @@ struct Paths {
 }
 
 pub(crate) struct Passage {
+    pub cached: bool,
     pub peer: Uuid,
     pub target: String,
     pub ticket: String,
@@ -113,7 +114,36 @@ impl Route {
                 .filter(|v| v.as_str() != "UNSIGNED-PAYLOAD")
                 .cloned()
         });
+        let cache = if *method == Method::PUT {
+            super::cache::SOURCE
+                .try_with(|source| {
+                    if source.storage != self.storage
+                        || file != source.address.simple().to_string()
+                        || matches!(source.reference, super::cache::Reference::Write(_))
+                            && url.query_pairs().any(|(key, _)| key == "partNumber")
+                    {
+                        return None;
+                    }
+                    let preferred = match self.authority.get() {
+                        Some(Origin::Node(node)) => node
+                            .upgrade()
+                            .and_then(|n| source.reader_hint.map(|id| n.upload_readers.get(id)))
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    Some(super::cache::Request {
+                        reference: source.reference,
+                        preferred,
+                        only: false,
+                    })
+                })
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         Some(Operation {
+            cache,
             storage: self.storage,
             method: method.to_string(),
             url: url.to_string(),
@@ -147,7 +177,7 @@ impl Route {
         }
     }
 
-    pub(crate) async fn next(&self, op: Operation, limit: Duration) -> Result<Option<Passage>> {
+    pub(crate) async fn next(&self, mut op: Operation, limit: Duration) -> Result<Option<Passage>> {
         let now = Instant::now();
         let (use_peer, skip, delay) = {
             let mut p = self.paths.lock().unwrap();
@@ -159,7 +189,7 @@ impl Route {
                 }
                 None => false,
             };
-            let skip = p
+            let skip: Vec<Uuid> = p
                 .peer_retry
                 .filter(|(_, until)| *until > now)
                 .map(|(id, _)| id)
@@ -179,7 +209,11 @@ impl Route {
             );
             tokio::time::sleep(delay).await;
         }
-        if !use_peer {
+        let cached = op.cache.as_mut().is_some_and(|c| {
+            c.only = !use_peer;
+            c.preferred.iter().any(|peer| !skip.contains(peer))
+        });
+        if !use_peer && !cached {
             return Ok(None);
         }
         let authorize = async {
@@ -210,6 +244,7 @@ impl Route {
                         app.storage_profiles.as_ref(),
                         app.node_sessions.as_ref(),
                         app.node_writes.as_ref(),
+                        app.raw.as_ref(),
                         &app.secrets.credential_key,
                         id.deployment_id,
                         id.node_id,
@@ -219,13 +254,18 @@ impl Route {
                 }
             };
             let Some(grant) = grant else { return Ok(None) };
-            let passage = Passage {
+            let mut passage = Passage {
+                cached: false,
                 peer: grant.peer,
                 target: grant.url,
                 ticket: grant.ticket,
             };
             match super::native::reserve(&self.contacts, &passage).await {
-                Ok(true) => Ok(Some(passage)),
+                Ok(Some(cached)) => {
+                    passage.cached = cached;
+                    Ok(Some(passage))
+                }
+                Ok(None) if !use_peer => Ok(None),
                 _ => {
                     self.peer_failed(passage.peer);
                     Ok(None)

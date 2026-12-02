@@ -20,6 +20,7 @@ pub(super) async fn check(
         sources.push(cached(backend, node, key, run, index, 3).await?);
     }
     let request = |completion| work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,
@@ -305,6 +306,7 @@ async fn check_owner(
                 node,
                 key,
                 work::Exchange {
+                    cached_upload: None,
                     transfer_memory_mib: None,
                     protected: vec![],
                     run: *run,

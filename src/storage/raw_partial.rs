@@ -26,6 +26,7 @@ pub(crate) trait Shelf: Send + Sync {
     fn epoch(&self) -> u64;
     fn fills(&self) -> &Locks<(Uuid, u64)>;
     fn promotion(&self, id: Uuid) -> Option<super::cache::CacheWork>;
+    fn completed(&self, _source: &RawSource) {}
 }
 
 impl Shelf for super::Storage {
@@ -65,7 +66,7 @@ impl Partial {
         source: &RawSource,
         policy: CachePolicy,
     ) -> Option<Self> {
-        if !policy.enabled || source.pending_upload || source.size <= 0 {
+        if !policy.enabled || source.size <= 0 {
             return None;
         }
         let epoch = shelf.epoch();
@@ -312,6 +313,10 @@ impl Partial {
         });
     }
 
+    pub(crate) async fn retain_part(&self, at: u64, bytes: &[u8]) -> Result<()> {
+        self.write(at, bytes, false, None).await
+    }
+
     async fn promote(&self) -> Result<()> {
         use md5::{Digest, Md5};
         let id = self.source.location_id;
@@ -360,6 +365,7 @@ impl Partial {
         if old < size {
             files.disk.account_existing(Area::Cache, size - old);
         }
+        self.shelf.completed(&self.source);
         Ok(())
     }
 }
@@ -439,16 +445,88 @@ impl Partial {
         retain: Retain,
         recovery: Arc<super::read_retry::Recovery>,
     ) -> BoxStream<'static, Result<(Bytes, bool)>> {
+        self.stream_with(
+            requested,
+            strict,
+            proof,
+            retain.clone(),
+            false,
+            move |span, proof| {
+                remote.clone().stream(
+                    span,
+                    proof,
+                    width,
+                    acquire.clone(),
+                    retain.clone(),
+                    recovery.clone(),
+                )
+            },
+        )
+    }
+
+    pub(crate) fn pending_stream(
+        self,
+        peer: crate::cluster::pending::io::Remote,
+        requested: Range<u64>,
+        proof: Arc<Proof>,
+        retain: Retain,
+    ) -> BoxStream<'static, Result<(Bytes, bool)>> {
+        let size = self.source.size as u64;
+        self.stream_with(
+            requested,
+            true,
+            Some(proof),
+            retain.clone(),
+            true,
+            move |span, proof| {
+                raw_segments::pending(
+                    peer.clone(),
+                    span,
+                    size,
+                    proof.expect("pending page proofs"),
+                    retain.clone(),
+                )
+            },
+        )
+    }
+
+    fn stream_with(
+        self,
+        requested: Range<u64>,
+        strict: bool,
+        proof: Option<Arc<Proof>>,
+        retain: Retain,
+        write_behind: bool,
+        fetch: impl Fn(Range<u64>, Option<Arc<Proof>>) -> BoxStream<'static, Result<Bytes>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> BoxStream<'static, Result<(Bytes, bool)>> {
         Box::pin(async_stream::try_stream! {
             let page=self.source.page_size as u64;let size=self.source.size as u64;
             let range=if strict {requested.start/page*page..requested.end.div_ceil(page).saturating_mul(page).min(size)}else{requested.clone()};
             let id=self.source.location_id;
             let mut pos=range.start;
+            let writer = write_behind.then(|| {
+                let (send, mut incoming) = tokio::sync::mpsc::channel::<(u64, Bytes)>(4);
+                let part = self.clone();
+                let authority = proof.clone();
+                tokio::spawn(async move {
+                    while let Some((at, data)) = incoming.recv().await {
+                        if let Err(error) = part.write(at, &data, strict, authority.as_deref()).await {
+                            tracing::debug!(%error, "pending read cache fill skipped");
+                            let _ = part.discard_failed_write().await;
+                            break;
+                        }
+                    }
+                });
+                send
+            });
             let mut checked_promotion=false;
             while pos<range.end {
                 let window_end=pos.saturating_add(16*raw_segments::SEGMENT).min(range.end);
                 if self.shelf.epoch()!=self.epoch {
-                    let mut direct=remote.clone().stream(pos.max(requested.start)..requested.end,if strict{proof.clone()}else{None},width,acquire.clone(),retain.clone(),recovery.clone());
+                    let mut direct=fetch(pos.max(requested.start)..requested.end,if strict{proof.clone()}else{None});
                     while let Some(bytes)=direct.next().await {yield (bytes?,true);}
                     break;
                 }
@@ -509,9 +587,12 @@ impl Partial {
                         if !strict {until=end;}
                     }
                     if let Some((_,CacheFile::Raw))=self.shelf.files().pin(id).await {continue;}
-                    let mut input=remote.clone().stream(pos..until,if strict{proof.clone()}else{None},width,acquire.clone(),retain.clone(),recovery.clone());
+                    let mut input=fetch(pos..until,if strict{proof.clone()}else{None});
                     while let Some(bytes)=input.next().await {
                         let data=bytes?;let end=pos+data.len() as u64;
+                        if let Some(writer) = &writer {
+                            let _ = writer.try_send((pos, data.clone()));
+                        } else {
                         let part=self.clone();let copy=data.clone();let current=pos;let authority=proof.clone();
                         let written=tokio::spawn(async move {
                             let result=part.write(current,&copy,strict,authority.as_deref()).await;
@@ -519,6 +600,7 @@ impl Partial {
                             result
                         }).await?;
                         if let Err(error)=written {tracing::debug!(%error,"partial raw cache write skipped");}
+                        }
                         let from=requested.start.saturating_sub(pos) as usize;
                         let to=requested.end.min(end).saturating_sub(pos) as usize;
                         pos=end;

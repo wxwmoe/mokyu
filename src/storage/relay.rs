@@ -1,4 +1,5 @@
 mod admission;
+pub(crate) mod cache;
 mod native;
 pub(crate) mod receiver;
 pub(crate) mod sender;
@@ -69,6 +70,8 @@ pub(crate) struct Operation {
     pub checksum: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verification: Option<Verification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<cache::Request>,
     pub attempt: Uuid,
 }
 
@@ -89,6 +92,7 @@ pub(crate) struct Grant {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Ticket {
+    pub cache: Option<cache::Source>,
     pub deployment: Uuid,
     pub sender: Uuid,
     pub receiver: Uuid,
@@ -314,6 +318,7 @@ pub(crate) async fn issue(
     profiles: &dyn StorageProfileStore,
     sessions: &dyn NodeSessions,
     writes: &dyn crate::model::cluster::NodeWrites,
+    raw: &dyn crate::model::raw::RawStore,
     key: &codec::Key,
     deployment: Uuid,
     sender: Uuid,
@@ -344,9 +349,23 @@ pub(crate) async fn issue(
         &serde_json::to_vec(&(sender, op))?,
     );
     verify(&claim.proof, tag)?;
-    let Some(region) = profiles.load(op.storage).await?.relay_region else {
+    let profile = profiles.load(op.storage).await?;
+    let Some(region) = &profile.relay_region else {
         return Ok(None);
     };
+    let cache = if let Some(request) = op.cache.as_ref().filter(|_| profile.cache_enabled) {
+        let source = match request.reference {
+            cache::Reference::Pending(id) => raw.current(id).await?,
+            cache::Reference::Write(operation) => raw.relay_write(sender, operation).await?,
+        };
+        // An expired source hint cannot authorize cache access. A normal relay may still forward the body.
+        source.and_then(|source| cache::Source::checked(source, &profile, op, &record).ok())
+    } else {
+        None
+    };
+    if cache.is_none() && op.cache.as_ref().is_some_and(|c| c.only) {
+        return Ok(None);
+    }
     if let Some(v) = op.verification {
         let upload = writes
             .remote_upload(v.upload)
@@ -354,7 +373,7 @@ pub(crate) async fn issue(
             .ok_or(Error::NodeAuthentication)?;
         ensure!(v.matches(&upload, record.id), Error::NodeAuthentication);
     }
-    let peers = sessions.relay_peers(&region, sender).await?;
+    let peers = sessions.relay_peers(region, sender).await?;
     let mut eligible: Vec<_> = peers
         .into_iter()
         .filter(|p| !claim.skip.contains(&p.id))
@@ -362,7 +381,16 @@ pub(crate) async fn issue(
     if eligible.is_empty() {
         return Ok(None);
     }
-    let index = (op.attempt.as_u128() % eligible.len() as u128) as usize;
+    let nearby = op.cache.as_ref().and_then(|c| {
+        c.preferred
+            .iter()
+            .take(4)
+            .find_map(|id| eligible.iter().position(|peer| peer.id == *id))
+    });
+    if op.cache.as_ref().is_some_and(|c| c.only) && nearby.is_none() {
+        return Ok(None);
+    }
+    let index = nearby.unwrap_or_else(|| (op.attempt.as_u128() % eligible.len() as u128) as usize);
     let peer = eligible.swap_remove(index);
     let credential = codec::unprotect(
         &peer.credential,
@@ -370,6 +398,7 @@ pub(crate) async fn issue(
         crate::cluster::credential_binding(peer.id).as_bytes(),
     )?;
     let ticket = Ticket {
+        cache,
         deployment,
         sender,
         receiver: peer.id,
@@ -470,6 +499,7 @@ mod tests {
                 bytes: 1024,
                 checksum: Some("sample".into()),
                 verification: None,
+                cache: None,
                 attempt: Uuid::new_v4(),
             },
         )
@@ -586,6 +616,7 @@ mod tests {
             credential: "test-only".into(),
         };
         let mut ticket = Ticket {
+            cache: None,
             operation,
             deployment: node.deployment_id,
             receiver: node.node_id,

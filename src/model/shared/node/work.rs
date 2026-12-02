@@ -566,6 +566,28 @@ impl NodeWork for Backend {
     )> {
         super::work_export::read(self, node, key, input).await
     }
+    async fn checkpoint_upload(
+        &self,
+        node: &NodeState,
+        key: &Key,
+        run: Run,
+        operation: Uuid,
+        progress: &work::UploadProgress,
+    ) -> Result<bool> {
+        let mut tx = super::node_writes::start(self, node, key, run).await?;
+        let (plan, task, _) = active(&mut tx, node, run, operation).await?;
+        progress.validate(&plan)?;
+        ensure!(progress.task == task.id, Error::NodeOperationConflict);
+        let record = queries::task_record(task.id).fetch_one(&mut *tx).await?;
+        let mut detail = record.detail;
+        let handoff = progress.handoff(&plan, &detail);
+        progress.apply(&mut detail)?;
+        queries::node_files::upload_progress(task.id, task.token, detail)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(handoff)
+    }
     async fn checkpoint_transfer(
         &self,
         node: &NodeState,
@@ -715,7 +737,34 @@ impl NodeWork for Backend {
         {
             super::work_raw::schedule(&mut tx, input.max_items).await?;
         }
-        let next = if input.max_items > 0 {
+        let mut revisit_cache = false;
+        let cached = if active
+            && input.max_items > 0
+            && input.class == 2
+            && matches!(node.role.as_str(), "data" | "node")
+            && let Some(offer) = &input.cached_upload
+            && matches!(offer.source, crate::model::Id::Integer(_))
+            && let Some(owner) = queries::node_files::cached_owner(offer, node.node_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        {
+            let row = q::next_task_for(2, owner, false, Some(offer.source))
+                .fetch_optional(&mut *tx)
+                .await?;
+            if row.is_none() {
+                revisit_cache = true;
+                queries::node_files::suggest_cached(offer.source)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            row.map(|row| (owner, row))
+        } else {
+            None
+        };
+        let source_owner = cached.as_ref().map(|(owner, _)| *owner);
+        let next = if let Some((_, row)) = cached {
+            Some(row)
+        } else if input.max_items > 0 {
             q::next_task(
                 input.class,
                 node.node_id,
@@ -766,7 +815,8 @@ impl NodeWork for Backend {
                 }
                 Some("mirroring") => super::work_mirroring::offer(&mut tx, task, key).await?,
                 Some("cache") if detail.get("source_node").is_some() => {
-                    super::node_files::offer(&mut tx, node, task, &detail, key).await?
+                    super::node_files::offer(&mut tx, node, task, &detail, key, source_owner)
+                        .await?
                 }
                 Some("external_test") => {
                     let assignment =
@@ -950,6 +1000,7 @@ impl NodeWork for Backend {
         let mut reply = offer.reply(node, key, &input, &digest)?;
         reply.check_again = check_again;
         reply.wake_shared = wake_shared;
+        reply.revisit_cache = revisit_cache;
         tx.commit().await?;
         Ok(reply)
     }

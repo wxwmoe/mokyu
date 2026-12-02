@@ -1343,6 +1343,7 @@ impl NodeControl for Service {
             app.storage_profiles.as_ref(),
             app.node_sessions.as_ref(),
             app.node_writes.as_ref(),
+            app.raw.as_ref(),
             &app.secrets.credential_key,
             node.deployment_id,
             node.node_id,
@@ -2068,6 +2069,30 @@ impl NodeWork for Service {
         ))
         .await?;
         Ok(Response::new(wire::TransferCheckpointReply {}))
+    }
+    async fn checkpoint_upload(
+        &self,
+        request: Request<wire::TransferCheckpointRequest>,
+    ) -> Result<Response<wire::UploadCheckpointReply>, Status> {
+        let node = data_identity(&request)?;
+        let input = request.into_inner();
+        if prost::Message::encoded_len(&input) > 8192 {
+            return Err(Status::resource_exhausted(
+                "upload checkpoint exceeds message budget",
+            ));
+        }
+        let progress: model::node_work::UploadProgress =
+            serde_json::from_slice(&input.progress_json)
+                .map_err(|_| Status::invalid_argument("invalid upload checkpoint"))?;
+        let handoff = bounded(self.app.node_work.checkpoint_upload(
+            &node,
+            &self.app.secrets.credential_key,
+            super::read::run(input.run)?,
+            super::uuid(&input.operation_id)?,
+            &progress,
+        ))
+        .await?;
+        Ok(Response::new(wire::UploadCheckpointReply { handoff }))
     }
     async fn checkpoint_transfer(
         &self,

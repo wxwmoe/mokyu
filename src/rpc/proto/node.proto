@@ -20,6 +20,7 @@ enum NodeMethod {
   NODE_METHOD_NODE_WORK_BEGIN_MIRROR = 773;
   NODE_METHOD_NODE_WORK_PROGRESS_MIRROR = 774;
   NODE_METHOD_NODE_WORK_READ_TRANSFER = 775;
+  NODE_METHOD_NODE_WORK_CHECKPOINT_UPLOAD = 776;
   NODE_METHOD_NODE_READS_OPEN_READ = 1025;
   NODE_METHOD_NODE_READS_MIRROR_READ = 1026;
   NODE_METHOD_NODE_READS_REPORT_ORIGIN = 1027;
@@ -314,6 +315,7 @@ service NodeSessions {
 service NodeWork {
   rpc Exchange(WorkRequest) returns (WorkReply);
   rpc CheckpointRawPages(RawPagesCheckpoint) returns (TransferCheckpointReply);
+  rpc CheckpointUpload(TransferCheckpointRequest) returns (UploadCheckpointReply);
   rpc CheckpointTransfer(TransferCheckpointRequest) returns (TransferCheckpointReply);
   rpc ReadMigration(ReadMigrationRequest) returns (ReadReply);
   rpc BeginMirror(BeginMirrorRequest) returns (WriteReply);
@@ -343,6 +345,8 @@ message RawPagesCheckpoint {
   optional uint64 group = 4;
   bytes hashes = 5;
 }
+
+message UploadCheckpointReply { bool handoff = 1; }
 
 message TransferCheckpointRequest {
   Run run = 1;
@@ -380,6 +384,7 @@ message WorkRequest {
   uint32 max_items = 5;
   repeated Cached cached = 6;
   optional uint32 transfer_memory_mib = 7;
+  optional bytes cached_upload = 8;
 }
 
 message WorkReply {
@@ -389,6 +394,7 @@ message WorkReply {
   repeated Grant grants = 4;
   optional bytes external_connection_json = 5;
   bool check_again = 6;
+  bool revisit_cache = 7;
 }
 
 service NodeReads {

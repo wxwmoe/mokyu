@@ -142,6 +142,7 @@ fn cleared_work_cannot_be_replayed_as_an_empty_assignment() -> Result<()> {
         credential: String::new(),
     };
     let input = work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run: Run {
@@ -1105,23 +1106,38 @@ pub(crate) async fn exchange(
     let mut plan = None;
     let mut encrypted = None;
     let mut assigned = None;
+    let (mut cached, revisit_cache) = if !maintenance_enabled
+        && !sweep_barrier
+        && !session.draining
+        && matches!(node.role.as_str(), "data" | "node")
+        && let Some(offer) = &input.cached_upload
+    {
+        super::raw_cache::claim_cached(&mut tx, offer, node.node_id, token, &allowed).await?
+    } else {
+        (None, false)
+    };
     for _ in 0..if input.max_items == 0 {
         0
     } else {
         work::MAX_ITEMS
     } {
-        let task = queries::claim_task(
-            input.class as i32,
-            &[],
-            Some(node.node_id),
-            token,
-            session.draining,
-            &allowed,
-            Some(false),
-            None,
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
+        let offered = cached.take();
+        let task = if let Some((id, _)) = offered {
+            Some(id)
+        } else {
+            queries::claim_task(
+                input.class as i32,
+                &[],
+                Some(node.node_id),
+                token,
+                session.draining,
+                &allowed,
+                Some(false),
+                None,
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+        };
         if let Some(task) = task {
             if input.class != 0 {
                 release_task_inputs(&mut tx, task).await?;
@@ -1469,6 +1485,7 @@ pub(crate) async fn exchange(
                         &detail,
                         input.max_items,
                         session.draining,
+                        offered.map(|(_, owner)| owner),
                     )
                     .await?
                 } else if policy == "upload" && detail["operation"] == "deduplicate" {
@@ -1780,6 +1797,7 @@ pub(crate) async fn exchange(
         .await?;
     let mut value = reply(node, key, &input, row)?;
     value.wake_shared = wake_shared;
+    value.revisit_cache = revisit_cache;
     tx.commit().await?;
     #[cfg(feature = "fault-injection")]
     if let Some(boundary) = boundary {
@@ -1904,6 +1922,36 @@ pub(crate) async fn checkpoint_raw_pages(
     }
     db.commit().await?;
     Ok(())
+}
+
+pub(crate) async fn checkpoint_upload(
+    backend: &Backend,
+    node: &NodeState,
+    key: &Key,
+    run: Run,
+    operation: Uuid,
+    progress: &work::UploadProgress,
+) -> Result<bool> {
+    let mut db = backend.pool.begin().await?;
+    backend.fence_control(&mut db).await?;
+    authenticate_rpc_node(&mut db, node, key, false).await?;
+    require_node_run(&mut db, node, run, true).await?;
+    let (plan, task, _) = active_storage_work(&mut db, node, run, operation).await?;
+    progress.validate(&plan)?;
+    let (_, mut detail, _) = q::task(progress.task, task.token, node.node_id)
+        .fetch_optional(&mut *db)
+        .await?
+        .ok_or(Error::NodeExpired)?;
+    let handoff = progress.handoff(&plan, &detail);
+    progress.apply(&mut detail)?;
+    sqlx::query("UPDATE tasks SET detail=$1 WHERE id=$2 AND lease_token=$3")
+        .bind(detail)
+        .bind(progress.task)
+        .bind(task.token)
+        .execute(&mut *db)
+        .await?;
+    db.commit().await?;
+    Ok(handoff)
 }
 
 pub(crate) async fn checkpoint_transfer(

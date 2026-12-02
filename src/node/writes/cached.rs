@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{node_work::Outcome, raw::RawSource};
+use crate::model::node_work::Outcome;
 
 impl Writes {
     pub(super) async fn raw_multipart(
@@ -122,12 +122,15 @@ impl Writes {
     pub(crate) async fn flush_raw(
         &self,
         backend: &super::super::body::Backend,
-        source: &RawSource,
-        hashing: bool,
+        item: &crate::model::node_work::UploadFile,
+        work: Uuid,
+        run: &wire::Run,
         memory: Arc<OwnedSemaphorePermit>,
         io: Arc<OwnedSemaphorePermit>,
         grants: Vec<Arc<Grant>>,
     ) -> Result<Outcome> {
+        let source = &item.source;
+        let from_cache = item.original_node.is_some();
         source.validate()?;
         ensure!(
             source.medium == "local"
@@ -140,37 +143,58 @@ impl Writes {
             .files
             .recover_uploads(&self.reads.node)
             .await?;
-        let path = crate::storage::cache::CacheFile::PendingRaw.path(
-            &self.reads.node.config.instance.data_path,
-            source.location_id,
-        );
-        ensure!(
-            tokio::fs::symlink_metadata(&path).await?.is_file(),
-            "raw upload is not a regular file"
-        );
-        let file = tokio::fs::File::open(&path).await?;
-        ensure!(
-            file.metadata().await?.len() == source.size as u64,
-            codec::IntegrityError::Length
-        );
+        let files = &self.reads.reader.files;
         let digest: &[u8; 16] = source
             .digest
             .as_deref()
-            .context("raw digest missing")?
-            .try_into()
-            .map_err(|_| codec::IntegrityError::RawMetadata)?;
-        if hashing {
+            .and_then(|value| value.try_into().ok())
+            .ok_or(codec::IntegrityError::RawMetadata)?;
+        let kind = if from_cache {
+            crate::storage::cache::CacheFile::Raw
+        } else {
+            crate::storage::cache::CacheFile::PendingRaw
+        };
+        let path = kind.path(
+            &self.reads.node.config.instance.data_path,
+            source.location_id,
+        );
+        let mut file = if from_cache {
+            let Some(file) = files.raw(source).await else {
+                return Ok(Outcome::CacheLost);
+            };
+            file
+        } else {
+            ensure!(
+                tokio::fs::symlink_metadata(&path).await?.is_file(),
+                "raw upload is not a regular file"
+            );
+            let file = tokio::fs::File::open(&path).await?;
+            ensure!(
+                file.metadata().await?.len() == source.size as u64,
+                codec::IntegrityError::Length
+            );
+            crate::storage::raw::RawFile::Local(file)
+        };
+        if item.hashing || (from_cache && !crate::storage::resume::needed(source.size as u64)) {
             let _cpu = self.reads.reader.cpu.clone().try_acquire_owned()?;
-            let mut file = crate::storage::raw::RawFile::Local(file);
-            let hash =
-                crate::storage::raw_upload::hash_file(&mut file, source.size as u64, digest, true)
-                    .await?
-                    .context("raw hash missing")?;
-            return Ok(Outcome::Hashed {
-                hash: hash.to_vec(),
-            });
+            let verified = crate::storage::raw_upload::hash_file(
+                &mut file,
+                source.size as u64,
+                digest,
+                item.hashing,
+            )
+            .await;
+            if from_cache && verified.is_err() {
+                drop(file);
+                files.reject(source.location_id).await;
+                return Ok(Outcome::CacheLost);
+            }
+            if let Some(hash) = verified? {
+                return Ok(Outcome::Hashed {
+                    hash: hash.to_vec(),
+                });
+            }
         }
-        drop(file);
         #[cfg(feature = "fault-injection")]
         crate::faults::point("node-cache-before-upload").await;
         backend.store.ensure_verified().await?;
@@ -180,7 +204,7 @@ impl Writes {
             .as_ref()
             .context("S3 streaming upload missing")?;
         if upload.route.is_some() && crate::storage::resume::needed(source.size as u64) {
-            crate::storage::resume::flush(
+            let completed = crate::storage::resume::flush_with(
                 upload,
                 &path,
                 source.storage_id,
@@ -188,27 +212,52 @@ impl Writes {
                 source.size as u64,
                 digest,
                 None,
+                backend.profile.relay_region.as_ref().map(|_| {
+                    crate::storage::resume::Coordinator {
+                        client: &self.reads.node.client,
+                        run,
+                        work,
+                        task: item.task,
+                        state: item.multipart.clone(),
+                    }
+                }),
             )
-            .await?;
+            .await;
+            if from_cache
+                && completed
+                    .as_ref()
+                    .is_err_and(|error| error.is::<codec::IntegrityError>())
+            {
+                drop(file);
+                files.reject(source.location_id).await;
+                return Ok(Outcome::CacheLost);
+            }
+            if !completed? {
+                return Ok(Outcome::HandedOff);
+            }
         } else {
+            let key = crate::storage::raw::remote_path(source.address());
+            if from_cache
+                && upload
+                    .confirms_put(&key, source.size as u64, digest)
+                    .await
+                    .unwrap_or(false)
+            {
+                return Ok(Outcome::Uploaded);
+            }
             upload
-                .put(
-                    &crate::storage::raw::remote_path(source.address()),
-                    source.size as u64,
-                    digest,
-                    || {
-                        super::native::replay(path.clone(), source.size, hex::encode(digest))
-                            .map_ok(|bytes| {
-                                Bytes::from_owner(Upload {
-                                    bytes,
-                                    _memory: memory.clone(),
-                                    _io: io.clone(),
-                                    _grants: grants.clone(),
-                                })
+                .put(&key, source.size as u64, digest, || {
+                    super::native::replay(path.clone(), source.size, hex::encode(digest))
+                        .map_ok(|bytes| {
+                            Bytes::from_owner(Upload {
+                                bytes,
+                                _memory: memory.clone(),
+                                _io: io.clone(),
+                                _grants: grants.clone(),
                             })
-                            .boxed()
-                    },
-                )
+                        })
+                        .boxed()
+                })
                 .await?;
         }
         #[cfg(feature = "fault-injection")]

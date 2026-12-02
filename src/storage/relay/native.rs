@@ -28,7 +28,7 @@ fn header(response: &axum::response::Response) -> wire::RelayStatus {
     }
 }
 
-pub(super) async fn reserve(contacts: &Contacts, p: &Passage) -> Result<bool> {
+pub(super) async fn reserve(contacts: &Contacts, p: &Passage) -> Result<Option<bool>> {
     let connection = contacts
         .connection(p.peer, &p.target, Lane::Control)
         .await?;
@@ -41,11 +41,16 @@ pub(super) async fn reserve(contacts: &Contacts, p: &Passage) -> Result<bool> {
         },
     )
     .await?;
-    Ok(reply.status == 204
-        && reply
-            .headers
-            .get("x-mokyu-relay")
-            .is_some_and(|v| v == b"reserved"))
+    Ok(
+        match (
+            reply.status,
+            reply.headers.get("x-mokyu-relay").map(Vec::as_slice),
+        ) {
+            (204, Some(b"cached")) => Some(true),
+            (204, Some(b"reserved")) => Some(false),
+            _ => None,
+        },
+    )
 }
 
 fn packet(frame: Frame) -> wire::RelayFrame {
@@ -89,6 +94,7 @@ pub(super) async fn transfer(
         ticket: p.ticket.clone(),
         length,
     }));
+    let body = if p.cached { Body::empty() } else { body };
     let source = futures_util::stream::once(async move { first }).chain(outgoing(body));
     let mut output = channel::exchange(
         &conn,
@@ -137,7 +143,7 @@ impl Receiver {
                             .map_err(|_| {
                                 Status::deadline_exceeded("relay reservation timed out")
                             })??;
-                    let reply = self.reserve(sender, &open.ticket);
+                    let reply = self.reserve(sender, &open.ticket).await;
                     message::send_message(&mut wr, &header(&reply), HEAD)
                         .await
                         .map_err(disconnected)?;

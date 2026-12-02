@@ -8426,6 +8426,8 @@ async fn work_access(
     let plan = Plan::UploadRaw {
         storage: namespace,
         items: vec![UploadFile {
+            multipart: None,
+            original_node: None,
             task: Uuid::now_v7(),
             source: source.clone(),
             hashing: false,

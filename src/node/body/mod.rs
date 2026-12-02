@@ -357,16 +357,35 @@ impl Reader {
             } else {
                 true
             };
+        let peer_cache = match source {
+            read::Source::Local { node: owner, .. } if *owner != node.client.identity.node_id => {
+                prepared.file_cache(chunk.storage_id).map(|settings| {
+                    let id = if chunk.location_id.is_nil() {
+                        chunk.uuid
+                    } else {
+                        chunk.location_id
+                    };
+                    (id, settings)
+                })
+            }
+            _ => None,
+        };
         if !local {
             match source {
                 read::Source::Pack { pack, .. } => pack.validate(keys.as_ref())?,
                 _ => codec::validate_metadata(chunk, keys.as_ref())?,
             }
-            let id = super::files::id(source).context("cache identity missing")?;
+        }
+        let cache_id = if !local {
             let backend = prepared.backend(source.storage()?.context("source storage missing")?)?;
+            super::files::id(source).filter(|_| backend.profile.cache_enabled)
+        } else {
+            peer_cache.map(|(id, _)| id)
+        };
+        if let Some(id) = cache_id {
             let cached = {
                 let _io = self.io(&prepared, None).await?;
-                self.files.read(id, &backend.profile, raw).await
+                self.files.read(id, raw).await
             };
             if let Some((bytes, compressed, pin)) = cached {
                 let cpu = self.cpu.clone().acquire_owned().await?;
@@ -497,7 +516,7 @@ impl Reader {
         let cpu = self.cpu.clone().acquire_owned().await?;
         let pool = self.pool.clone();
         let chunk = chunk.clone();
-        tokio::task::spawn_blocking(move || {
+        let (decoded, origin) = tokio::task::spawn_blocking(move || {
             let _cpu = cpu;
             #[cfg(feature = "fault-injection")]
             crate::faults::blocking("node-read-decode");
@@ -507,9 +526,13 @@ impl Reader {
                 codec::decode_read(&chunk, encoded, keys.as_ref(), 0, &pool, verify)?.0
             };
             let _read = prepared;
-            Ok((memory.hold(bytes), !local))
+            Ok::<_, anyhow::Error>((memory.hold(bytes), !local))
         })
-        .await?
+        .await??;
+        if let Some((id, settings)) = peer_cache {
+            self.files.fill_peer(id, &decoded, settings);
+        }
+        Ok((decoded, origin))
     }
 
     async fn fragment(
@@ -1085,6 +1108,17 @@ fn stream_once(
                         if let Some(cache)=reads.reader.files.partial(source,profile).await {
                             cache.stream(remote,span,strict,proof,lanes,acquire,retain,recovery)
                         }else{remote.stream(span,if strict {proof}else{None},lanes,acquire,retain,recovery).map_ok(|v|(v,true)).boxed()}
+                    }else if let RawFile::Peer {remote: peer,..} = &file {
+                        let proof=proof.context("pending raw page proofs missing")?;
+                        let cache=match current.file_cache(Some(source.storage_id)) {
+                            Some(settings)=>reads.reader.files.partial_with(source,settings).await,
+                            None=>None,
+                        };
+                        if let Some(cache)=cache {
+                            cache.pending_stream(peer.clone(),span,proof,retain).map_ok(|(v,_)|(v,false)).boxed()
+                        }else{
+                            segments::pending(peer.clone(),span,source.size as u64,proof,retain).map_ok(|v|(v,false)).boxed()
+                        }
                     }else{segments::local(&mut file,span,source.size as u64,if strict {proof}else{None},retain).map_ok(|v|(v,false)).boxed()};
                     while let Some(result)=current.guard(&reads.node,async {Ok(output.next().await)}).await? {
                         if let Err(error)=&result {

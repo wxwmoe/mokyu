@@ -75,6 +75,7 @@ pub(in super::super) async fn test_work(
             .bind(permit).bind(plan.storage().unwrap()).bind(node.node_id).execute(&mut **tx).await?;
     }
     let input = crate::model::node_work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,

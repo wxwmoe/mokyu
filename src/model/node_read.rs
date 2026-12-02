@@ -491,6 +491,8 @@ pub(crate) fn binary_material(
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
+    #[serde(default)]
+    pub(crate) file_cache: crate::storage::profile::ReadCache,
     pub(crate) storage_id: Uuid,
     pub(crate) revision: i64,
     pub(crate) cors_cache_enabled: bool,
@@ -508,6 +510,7 @@ impl TryFrom<&StorageProfile> for Policy {
     fn try_from(profile: &StorageProfile) -> Result<Self> {
         let (refresh, age) = profile.public_cache_times()?;
         Ok(Self {
+            file_cache: crate::storage::profile::ReadCache::from_profile(profile)?,
             storage_id: profile.storage_id,
             revision: profile.revision,
             cors_cache_enabled: profile.cors_cache_enabled

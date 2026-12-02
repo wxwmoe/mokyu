@@ -334,6 +334,8 @@ mod tests {
         let upload = Plan::UploadRaw {
             storage,
             items: vec![crate::model::node_work::UploadFile {
+                multipart: None,
+                original_node: None,
                 task: Uuid::now_v7(),
                 source: source.clone(),
                 hashing: false,

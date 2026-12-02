@@ -71,6 +71,7 @@ storage 在直连端口提供以下物理操作。节点身份和操作授权分
 | `NodeWork/CheckpointRawPages` | Unary，完整检查从指定物理来源核验正文后，按当前任务运行权补建并封存页摘要清单 |
 | `NodeWork/CheckpointTransfer` | Unary；持久化 raw 传输的上传与分片回执，核对当前节点运行权、任务、来源与目标许可 |
 | `NodeWork/ReadMigration` | Unary；取得任务绑定源版本的首个读取窗口，只允许候选所属节点和有效任务执行权 |
+| `NodeWork/CheckpointUpload` | data 和 node 持有效上传租约保存 S3 上传编号和已确认分片的回执摘要。中转地区有完整缓存时，control 可在分片边界通知原节点交接 |
 | `NodeWork/ReadTransfer` | Unary；worker/node 取得当前导出来源或导入对比目标的窗口、缺少的材料和读取保护；raw 附带持久化分段证明，响应窗口可短于请求长度 |
 | `NodeWrites/PrepareTail` | Unary；固定未闭合尾块的持有者、桶后端和空间预留 |
 | `NodeWrites/CommitTail` | Unary；确认尾部持久化并建立片段映射，重复确认复用同一结果 |

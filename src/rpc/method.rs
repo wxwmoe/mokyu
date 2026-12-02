@@ -58,10 +58,15 @@ mod tests {
                 relay_admitted += u16::from(method.admits_relay());
             }
         }
-        assert_eq!(counts, [0, 8, 1, 7, 7, 14, 1, 11, 2, 10, 12, 3, 8, 4]);
+        assert_eq!(counts, [0, 8, 1, 8, 7, 14, 1, 11, 2, 10, 12, 3, 8, 4]);
         assert_eq!(storage_admitted, 8);
         assert_eq!(relay_admitted, 6);
         for (path, number, shape) in [
+            (
+                "/mokyu.node.v1.NodeWork/CheckpointUpload",
+                0x0308,
+                (false, false),
+            ),
             ("/mokyu.node.v1.NodeControl/Probe", 0x0101, (false, false)),
             (
                 "/mokyu.node.v1.NodeIdentity/Directory",

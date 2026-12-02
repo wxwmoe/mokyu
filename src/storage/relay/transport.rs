@@ -175,6 +175,10 @@ impl Route {
             .await?;
         if let Some(watch) = watch {
             *watch.0.lock().unwrap() = Some(pass.as_ref().map(|p| p.peer));
+            watch.1.store(
+                pass.as_ref().is_some_and(|p| p.cached),
+                std::sync::atomic::Ordering::Release,
+            );
         }
         let started = tokio::time::Instant::now();
         let reply = if let Some(p) = &pass {
@@ -261,9 +265,15 @@ pub(crate) fn send<'a>(
 }
 
 #[derive(Default)]
-pub(crate) struct Attempt(std::sync::Mutex<Option<Option<uuid::Uuid>>>);
+pub(crate) struct Attempt(
+    std::sync::Mutex<Option<Option<uuid::Uuid>>>,
+    std::sync::atomic::AtomicBool,
+);
 
 impl Attempt {
+    pub(crate) fn cached(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
     pub(crate) fn stalled(&self, route: Option<&Arc<Route>>) {
         if let Some(route) = route
             && let Some(peer) = *self.0.lock().unwrap()

@@ -186,13 +186,15 @@ pub(super) async fn run(
     let inbound = if let Some(relay) = relay {
         Services::Relay(relay)
     } else if matches!(role, Role::Data | Role::Node) {
+        let mut pending = crate::cluster::pending::io::Serving::new(
+            identity.clone(),
+            node.config.instance.data_path.clone(),
+            Arc::new(Semaphore::new(start_budget.read_concurrency)),
+        );
+        pending.readers = Some(node.upload_readers.clone());
         Services::Data {
             relay: crate::storage::relay::receiver::Receiver::new(node.clone())?,
-            pending: Arc::new(crate::cluster::pending::io::Serving::new(
-                identity.clone(),
-                node.config.instance.data_path.clone(),
-                Arc::new(Semaphore::new(start_budget.read_concurrency)),
-            )),
+            pending: Arc::new(pending),
             node: node.clone(),
         }
     } else {

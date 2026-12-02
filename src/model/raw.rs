@@ -337,6 +337,7 @@ pub(crate) trait RawStore: Send + Sync {
         node: Processor<'_>,
     ) -> Result<()>;
     async fn current(&self, source: Id) -> Result<Option<RawSource>>;
+    async fn relay_write(&self, node: Uuid, operation: Uuid) -> Result<Option<RawSource>>;
     async fn cached_checkpoint(&self, location: Uuid) -> Result<Option<Id>>;
     async fn cached_checkpoints(&self, after: Uuid) -> Result<Vec<(Uuid, Id)>>;
     async fn has_upload(&self, source: Id) -> Result<bool>;

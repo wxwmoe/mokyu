@@ -163,9 +163,89 @@ impl Rewrite {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UploadCheckpoint {
+    pub operation: Uuid,
+    pub upload: Option<String>,
+    pub confirmed: u16,
+    pub receipts: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UploadProgress {
+    pub task: Uuid,
+    pub previous: Option<UploadCheckpoint>,
+    pub next: UploadCheckpoint,
+}
+
+impl UploadProgress {
+    pub(crate) fn validate(&self, plan: &Plan) -> anyhow::Result<()> {
+        let Plan::UploadRaw { items, .. } = plan else {
+            anyhow::bail!(super::Error::NodeOperationConflict)
+        };
+        let item = items
+            .iter()
+            .find(|i| i.task == self.task && !i.hashing)
+            .ok_or(super::Error::NodeOperationConflict)?;
+        let bytes = u64::try_from(item.source.size)?;
+        anyhow::ensure!(
+            bytes > 0
+                && self.next.confirmed as u64
+                    <= bytes.div_ceil(crate::storage::resume::width(bytes))
+                && self
+                    .next
+                    .upload
+                    .as_ref()
+                    .is_none_or(|id| !id.is_empty() && id.len() <= 2048)
+                && (self.next.confirmed == 0 || self.next.upload.is_some())
+                && (self.next.confirmed != 0 || self.next.receipts == [0; 32])
+                && self
+                    .previous
+                    .as_ref()
+                    .is_none_or(|old| old.operation == self.next.operation),
+            super::Error::NodeOperationConflict
+        );
+        Ok(())
+    }
+
+    pub(crate) fn handoff(&self, plan: &Plan, detail: &serde_json::Value) -> bool {
+        let Plan::UploadRaw { items, .. } = plan else {
+            return false;
+        };
+        self.next.confirmed > 0
+            && items.iter().any(|i| {
+                i.task == self.task
+                    && i.original_node.is_none()
+                    && (self.next.confirmed as u64)
+                        < (i.source.size as u64)
+                            .div_ceil(crate::storage::resume::width(i.source.size as u64))
+            })
+            && detail["cached_until"]
+                .as_i64()
+                .is_some_and(|until| until > chrono::Utc::now().timestamp())
+    }
+
+    pub(crate) fn apply(&self, detail: &mut serde_json::Value) -> anyhow::Result<()> {
+        let current: Option<UploadCheckpoint> =
+            serde_json::from_value(detail["s3_upload"].clone())?;
+        anyhow::ensure!(
+            current.as_ref() == Some(&self.next) || current == self.previous,
+            super::Error::NodeOperationConflict
+        );
+        detail["s3_upload"] = serde_json::to_value(&self.next)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UploadFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_node: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multipart: Option<UploadCheckpoint>,
     pub task: Uuid,
     pub source: super::raw::RawSource,
     pub hashing: bool,
@@ -333,6 +413,8 @@ pub(crate) enum Outcome {
         missing: bool,
     },
     Uploaded,
+    HandedOff,
+    CacheLost,
     Converted,
     Migrated,
     Scanned(super::transfer::Scanned),
@@ -370,7 +452,16 @@ pub(crate) struct Completion {
     pub outcomes: Vec<Outcome>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CachedUpload {
+    pub source: super::Id,
+    pub location: Uuid,
+    pub digest: [u8; 16],
+}
+
 pub(crate) struct Exchange {
+    pub cached_upload: Option<CachedUpload>,
     pub transfer_memory_mib: Option<u32>,
     pub protected: Vec<super::Id>,
     pub run: Run,
@@ -417,6 +508,13 @@ impl Exchange {
                 "invalid work result"
             );
         }
+        if let Some(offer) = &self.cached_upload {
+            ensure!(
+                self.class == 2 && self.max_items > 0 && !offer.location.is_nil(),
+                "invalid cached upload offer"
+            );
+            return super::node_chunk::hash(&(self.class, self.max_items, &self.completion, offer));
+        }
         super::node_chunk::hash(&(self.class, self.max_items, &self.completion))
     }
 }
@@ -424,6 +522,7 @@ impl Exchange {
 pub(crate) struct Reply {
     pub check_again: bool,
     pub wake_shared: bool,
+    pub revisit_cache: bool,
     pub operation: Uuid,
     pub plan: Option<Plan>,
     pub materials: Vec<node_read::Material>,
@@ -490,6 +589,7 @@ pub(crate) fn materialize(
     Ok(Reply {
         check_again: false,
         wake_shared: false,
+        revisit_cache: false,
         operation: input.operation,
         plan,
         materials,
@@ -505,6 +605,7 @@ mod tests {
     #[test]
     fn exchange_identity_covers_results_and_limits() -> Result<()> {
         let mut input = Exchange {
+            cached_upload: None,
             transfer_memory_mib: None,
             protected: vec![],
             run: Run {
@@ -533,6 +634,41 @@ mod tests {
         input.max_items = 64;
         input.completion.as_mut().unwrap().operation = input.operation;
         assert!(input.hash().is_err());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod upload_checkpoint_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_receipts_are_idempotent_and_old_writers_cannot_rewind_progress() -> Result<()> {
+        let empty = UploadCheckpoint {
+            operation: Uuid::new_v4(),
+            upload: None,
+            confirmed: 0,
+            receipts: [0; 32],
+        };
+        let mut detail = serde_json::json!({"source_id":1});
+        let first = UploadProgress {
+            task: Uuid::new_v4(),
+            previous: None,
+            next: empty.clone(),
+        };
+        first.apply(&mut detail)?;
+        let open = UploadProgress {
+            task: first.task,
+            previous: Some(empty.clone()),
+            next: UploadCheckpoint {
+                upload: Some("opaque-upload".into()),
+                ..empty
+            },
+        };
+        open.apply(&mut detail)?;
+        open.apply(&mut detail)?;
+        assert!(first.apply(&mut detail).is_err());
+        assert_eq!(detail["source_id"], 1);
         Ok(())
     }
 }

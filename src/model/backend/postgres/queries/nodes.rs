@@ -498,6 +498,16 @@ impl crate::model::cluster::NodeWork for Backend {
     )> {
         transactions::work::export::read(self, node, key, input).await
     }
+    async fn checkpoint_upload(
+        &self,
+        node: &NodeState,
+        key: &crate::content::codec::Key,
+        run: crate::model::session::Run,
+        operation: Uuid,
+        progress: &crate::model::node_work::UploadProgress,
+    ) -> Result<bool> {
+        transactions::work::checkpoint_upload(self, node, key, run, operation, progress).await
+    }
     async fn checkpoint_transfer(
         &self,
         node: &NodeState,

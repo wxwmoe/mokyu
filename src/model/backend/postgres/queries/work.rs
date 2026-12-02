@@ -57,7 +57,7 @@ pub(crate) fn task(
     token: Uuid,
     node: Uuid,
 ) -> Rows<'static, (String, Value, Option<Uuid>)> {
-    sqlx::query_as("SELECT task_type,detail,parent_task_id FROM tasks WHERE id=$1 AND lease_token=$2 AND lease_node_id=$3 AND (execution_scope<>'node' OR target_node_id=$3) AND state='running' AND lease_expires_at>clock_timestamp() FOR UPDATE").bind(id).bind(token).bind(node)
+    sqlx::query_as("SELECT task_type,detail,parent_task_id FROM tasks WHERE id=$1 AND lease_token=$2 AND lease_node_id=$3 AND (execution_scope<>'node' OR target_node_id=$3 OR (task_type='upload' AND detail->>'operation'='cache')) AND state='running' AND lease_expires_at>clock_timestamp() FOR UPDATE").bind(id).bind(token).bind(node)
 }
 
 pub(crate) fn task_lease(id: Uuid, token: Uuid) -> Statement<'static> {

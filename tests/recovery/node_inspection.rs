@@ -40,6 +40,7 @@ pub(super) async fn check(
         id: raw.to_string(),
     };
     let request = |operation, completion| work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,

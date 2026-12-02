@@ -1,6 +1,37 @@
 use super::{Rows, Scalar, Statement};
 use crate::model::Id;
 use uuid::Uuid;
+pub(in super::super) fn suggest_cached(source: Id) -> Statement<'static> {
+    sqlx::query("UPDATE tasks SET detail=json_set(detail,'$.cached_until',unixepoch()+15) WHERE execution_token=(SELECT u.token FROM raw_uploads u JOIN raw_sources r ON r.id=u.source_id WHERE u.source_id=? AND r.size>33554432)
+        AND state='running' AND task_type='upload' AND CAST(json_extract(detail,'$.source_id') AS INTEGER)=?").bind(source).bind(source)
+}
+pub(in super::super) fn upload_progress(
+    task: Uuid,
+    token: Uuid,
+    detail: serde_json::Value,
+) -> Statement<'static> {
+    sqlx::query("UPDATE tasks SET detail=? WHERE id=? AND execution_token=? AND state='running'")
+        .bind(detail)
+        .bind(task)
+        .bind(token)
+}
+pub(in super::super) fn cached_owner(
+    offer: &crate::model::node_work::CachedUpload,
+    node: Uuid,
+) -> Scalar<'static, Uuid> {
+    sqlx::query_scalar(
+        "SELECT u.node_id FROM raw_sources r JOIN raw_uploads u ON u.source_id=r.id
+        JOIN storages s ON s.id=r.storage_id JOIN storage_profiles p ON p.storage_id=s.id
+        JOIN nodes n ON n.id=? AND n.data_region=p.relay_region
+        WHERE r.id=? AND r.location_id=? AND r.digest=? AND r.pending_upload AND r.medium='local'
+        AND r.state='ready' AND r.quarantine_code IS NULL AND u.node_id<>n.id
+        AND s.enabled AND s.type='s3' AND p.cache_enabled AND n.data_url IS NOT NULL",
+    )
+    .bind(node)
+    .bind(offer.source)
+    .bind(offer.location)
+    .bind(offer.digest.to_vec())
+}
 pub(in super::super) fn owner(id: Id) -> Scalar<'static, Option<Uuid>> {
     sqlx::query_scalar("SELECT node_id FROM raw_uploads WHERE source_id=?").bind(id)
 }

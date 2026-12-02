@@ -675,6 +675,14 @@ impl Client {
         self.unary(input, wire::NodeMethod::NodeWorkCheckpointRawPages)
             .await
     }
+    pub(crate) async fn checkpoint_upload(
+        &self,
+        input: wire::TransferCheckpointRequest,
+    ) -> Result<wire::UploadCheckpointReply, Status> {
+        self.unary(input, wire::NodeMethod::NodeWorkCheckpointUpload)
+            .await
+    }
+
     pub(crate) async fn checkpoint_transfer(
         &self,
         input: wire::TransferCheckpointRequest,

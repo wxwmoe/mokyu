@@ -49,10 +49,12 @@ pub(super) async fn offer(
     task: Execution,
     detail: &serde_json::Value,
     key: &Key,
+    original_node: Option<Uuid>,
 ) -> Result<Option<(work::Plan, Vec<u8>)>> {
     let source: Id = serde_json::from_value(detail["source_id"].clone())?;
+    let holder = original_node.unwrap_or(node.node_id);
     ensure!(
-        serde_json::from_value::<Uuid>(detail["source_node"].clone())? == node.node_id,
+        serde_json::from_value::<Uuid>(detail["source_node"].clone())? == holder,
         Error::NodeAuthentication
     );
     let owner = q::owner(source).fetch_optional(&mut **tx).await?;
@@ -62,7 +64,7 @@ pub(super) async fn offer(
             .await?;
         return Ok(None);
     }
-    ensure!(owner == Some(Some(node.node_id)), Error::NodeAuthentication);
+    ensure!(owner == Some(Some(holder)), Error::NodeAuthentication);
     if queries::raw_upload_abandon(source)
         .execute(&mut **tx)
         .await?
@@ -127,6 +129,8 @@ pub(super) async fn offer(
     let plan = work::Plan::UploadRaw {
         storage,
         items: vec![work::UploadFile {
+            original_node,
+            multipart: serde_json::from_value(detail["s3_upload"].clone())?,
             task: task.id,
             source: current.source,
             hashing,
@@ -149,7 +153,8 @@ pub(super) async fn finish(
 ) -> Result<(&'static str, Option<&'static str>)> {
     ensure!(
         item.task == task.id
-            && q::owner(item.source.id).fetch_optional(&mut **tx).await? == Some(Some(node)),
+            && q::owner(item.source.id).fetch_optional(&mut **tx).await?
+                == Some(Some(item.original_node.unwrap_or(node))),
         Error::NodeExpired
     );
     let current = queries::raw_upload_record(item.source.id)
@@ -160,6 +165,28 @@ pub(super) async fn finish(
         Error::NodeExpired
     );
     match outcome {
+        work::Outcome::CacheLost if item.original_node.is_some() => {
+            let mut detail = queries::task_record(task.id)
+                .fetch_one(&mut **tx)
+                .await?
+                .detail;
+            if let Some(obj) = detail.as_object_mut() {
+                obj.remove("cached_until");
+            }
+            q::upload_progress(task.id, task.token, detail)
+                .execute(&mut **tx)
+                .await?;
+            queries::raw_upload_hash(item.source.id, current.content_hash.as_deref())
+                .execute(&mut **tx)
+                .await?;
+            Ok(("queued", None))
+        }
+        work::Outcome::HandedOff if crate::storage::resume::needed(item.source.size as u64) => {
+            queries::raw_upload_hash(item.source.id, current.content_hash.as_deref())
+                .execute(&mut **tx)
+                .await?;
+            Ok(("queued", None))
+        }
         work::Outcome::Retry => {
             queries::raw_upload_retry(&current, Some("backend_io_failed"))
                 .execute(&mut **tx)

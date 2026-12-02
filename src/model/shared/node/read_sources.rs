@@ -42,7 +42,7 @@ pub(in super::super) struct Sources {
     encodings: HashMap<Id, crate::content::codec::Chunk>,
     packs: HashMap<Id, crate::content::pack::Pack>,
     members: HashMap<Id, crate::content::pack::frame::Entry>,
-    pending: HashMap<Id, Option<Uuid>>,
+    pending: HashMap<Id, (Uuid, Option<Uuid>)>,
     fragments: HashMap<Id, super::NodeReadFragment>,
 }
 
@@ -115,6 +115,13 @@ impl Sources {
                 .fetch_all(&mut *db)
                 .await?
                 .into_iter()
+                .filter_map(|(id, owner, key)| {
+                    let file = match key {
+                        Some(key) => Some(crate::storage::parse_upload_cache_name(&key)?),
+                        None => None,
+                    };
+                    Some((id, (owner?, file)))
+                })
                 .collect()
         };
         let fragment_ids: Vec<_> = extents.iter().filter_map(|row| row.fragment_id).collect();
@@ -220,16 +227,19 @@ impl Sources {
                             ordinal: member.position.ordinal,
                             offset: member.position.offset,
                         }
-                    } else if let Some(owner) = self
+                    } else if let Some((owner, file)) = self
                         .pending
                         .get(&id)
                         .copied()
-                        .flatten()
-                        .filter(|owner| !local_journal || *owner == node)
+                        .filter(|(owner, _)| !local_journal || *owner == node)
                     {
+                        let mut physical = chunk.chunk.clone();
+                        if let Some(file) = file {
+                            physical.location_id = file;
+                        }
                         Source::Local {
                             node: owner,
-                            chunk: chunk.chunk.clone(),
+                            chunk: physical,
                         }
                     } else {
                         return Err(Error::SourceUnavailable.into());

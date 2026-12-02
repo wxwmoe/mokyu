@@ -27,8 +27,10 @@ pub(in super::super) fn node_read_encodings(ids: &[Id]) -> Rows<'_, Chunk> {
 pub(in super::super) fn node_read_packs(ids: &[Id]) -> Rows<'_, crate::content::pack::Pack> {
     sqlx::query_as("SELECT (SELECT tl.material FROM tier_locations tl WHERE tl.unit=1 AND tl.physical_id=p.location_id) AS tier_material,p.* FROM packs p WHERE p.id IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) j) AND p.state='ready' AND p.quarantined_at IS NULL ORDER BY p.id LOCK IN SHARE MODE").bind(Json(ids))
 }
-pub(in super::super) fn node_read_pending(ids: &[Id]) -> Rows<'_, (Id, Option<Uuid>)> {
-    sqlx::query_as("SELECT p.chunk_id,COALESCE(p.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)) FROM pending_uploads p WHERE p.chunk_id IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) j) ORDER BY p.chunk_id LOCK IN SHARE MODE").bind(Json(ids))
+pub(in super::super) fn node_read_pending(
+    ids: &[Id],
+) -> Rows<'_, (Id, Option<Uuid>, Option<String>)> {
+    sqlx::query_as("SELECT p.chunk_id,COALESCE(p.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)),p.cache_key FROM pending_uploads p WHERE p.chunk_id IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) j) AND p.source_pack_id IS NULL ORDER BY p.chunk_id LOCK IN SHARE MODE").bind(Json(ids))
 }
 pub(in super::super) fn node_read_fragments(ids: &[Id]) -> Rows<'_, NodeReadFragment> {
     sqlx::query_as("SELECT f.id,f.location_id AS fragment_location,f.size,f.hash,f.staging_storage_id,f.staging_object_key,f.file_id,f.file_offset,m.storage_id AS file_storage,CASE WHEN m.source_id IS NOT NULL THEN m.id END AS raw_source,COALESCE((SELECT t.node_id FROM multipart_tails t WHERE t.fragment_id=f.id),m.node_id,(SELECT id FROM nodes WHERE enabled AND role='control' AND EXISTS(SELECT 1 FROM mokyu_meta WHERE deployment_mode='single_control') AND (SELECT COUNT(*) FROM nodes WHERE enabled AND role='control')=1)) AS node_id FROM fragments f LEFT JOIN multipart_files m ON m.id=f.file_id WHERE f.id IN (SELECT j.id FROM JSON_TABLE(?, '$[*]' COLUMNS(id BIGINT PATH '$')) j) ORDER BY f.id LOCK IN SHARE MODE").bind(Json(ids))

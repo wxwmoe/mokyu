@@ -118,9 +118,22 @@ impl Worker {
                     maximum = 0;
                 }
             }
+            #[cfg(feature = "fault-injection")]
+            if class == 2 && completion.is_none() && maximum != 0 {
+                crate::faults::point("node-cache-before-claim").await;
+            }
             let held = self.cache.snapshot();
             let operation = Uuid::now_v7();
+            let offer = if class == 2 && maximum != 0 {
+                self.node.offer_cached_upload().await
+            } else {
+                None
+            };
             let input = wire::WorkRequest {
+                cached_upload: offer
+                    .as_ref()
+                    .map(|(value, _)| serde_json::to_vec(value))
+                    .transpose()?,
                 transfer_memory_mib: self
                     .node
                     .budget
@@ -162,6 +175,17 @@ impl Worker {
                 reply.materials,
             )?;
             crate::storage::cache::publish_fills(std::mem::take(&mut fills));
+            if let Some((offer, _)) = &offer {
+                if reply.revisit_cache {
+                    let wake = self.node.upload_work.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        wake.notify_one();
+                    });
+                } else if reply.plan_json.is_none() {
+                    self.reader.files.forget_upload_offer(offer.location);
+                }
+            }
             let Some(json) = reply.plan_json else {
                 if maximum == 0 || reply.check_again {
                     // One control-only cleanup can share the current upload turn.
@@ -314,6 +338,9 @@ impl Worker {
                             .clone();
                         let mut outcomes = Vec::with_capacity(items.len());
                         for item in items {
+                            if item.original_node.is_some() {
+                                tracing::info!(target: "mokyu::s3::upload", source=%item.source.location_id, task=%item.task, "claimed cached upload");
+                            }
                             ensure!(
                                 item.source.storage_id == storage,
                                 "cache upload storage differs"
@@ -322,18 +349,33 @@ impl Worker {
                             for grant in &grants {
                                 grant.check()?;
                             }
-                            let result = self
-                                .writes
-                                .flush_raw(
-                                    &backend,
-                                    &item.source,
-                                    item.hashing,
-                                    memory.clone(),
-                                    io.clone(),
-                                    grants.clone(),
+                            let upload = self.writes.flush_raw(
+                                &backend,
+                                &item,
+                                operation,
+                                &snapshot.lease.run,
+                                memory.clone(),
+                                io.clone(),
+                                grants.clone(),
+                            );
+                            let result = crate::storage::relay::cache::SOURCE
+                                .scope(
+                                    crate::storage::relay::cache::Context::pending(&item.source),
+                                    upload,
                                 )
                                 .await;
-                            outcomes.push(result.or_else(retry)?);
+                            let outcome = result.or_else(retry)?;
+                            if item.original_node.is_some()
+                                && matches!(
+                                    outcome,
+                                    work::Outcome::Uploaded | work::Outcome::CacheLost
+                                )
+                            {
+                                self.reader
+                                    .files
+                                    .forget_upload_offer(item.source.location_id);
+                            }
+                            outcomes.push(outcome);
                         }
                         outcomes
                     }

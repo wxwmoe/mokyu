@@ -72,6 +72,7 @@ pub(super) async fn check(
     ]);
     items.sort_by(|a, b| a.path.cmp(&b.path));
     let request = |operation, completion| work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,

@@ -115,6 +115,7 @@ pub(super) async fn check(
     sqlx::query("WITH member AS (UPDATE chunks SET standalone_size=4096,standalone_compressed=true,encryption_algorithm='aes-256-gcm',block_key_id=$2,nonce=$3 WHERE id=$1 RETURNING *) UPDATE chunk_encodings e SET standalone_size=m.standalone_size,standalone_compressed=m.standalone_compressed,encryption_algorithm=m.encryption_algorithm,block_key_id=m.block_key_id,nonce=m.nonce,nonce_id=$4 FROM member m WHERE e.encoding_id=m.current_encoding_id")
         .bind(ids[1]).bind(block).bind(nonce.as_slice()).bind(counter).execute(pool).await?;
     let request = |operation, completion| work::Exchange {
+        cached_upload: None,
         transfer_memory_mib: None,
         protected: vec![],
         run,

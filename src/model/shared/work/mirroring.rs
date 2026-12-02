@@ -68,6 +68,7 @@ impl Backend {
             return Ok(None);
         };
         let input = work::Exchange {
+            cached_upload: None,
             transfer_memory_mib: None,
             protected: vec![],
             run,

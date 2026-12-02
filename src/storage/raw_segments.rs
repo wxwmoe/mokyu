@@ -313,6 +313,39 @@ impl Remote {
     }
 }
 
+pub(crate) fn pending(
+    peer: crate::cluster::pending::io::Remote,
+    requested: Range<u64>,
+    size: u64,
+    proof: Arc<Proof>,
+    retain: Retain,
+) -> BoxStream<'static, Result<Bytes>> {
+    Box::pin(async_stream::try_stream! {
+        let page = proof.page_size as u64;
+        let (span, _) = bounds(&requested, Some(proof.page_size), size);
+        let mut pos = span.start;
+        while pos < span.end {
+            let end = (pos + crate::content::codec::MAX as u64).min(span.end);
+            let memory = retain((end - pos) as usize).await?;
+            let (data, compressed) = peer.read(pos..end).await?;
+            if compressed || data.len() as u64 != end - pos { Err(IntegrityError::Length)?; }
+            let cpu = proof.cpu.clone().acquire_owned().await?;
+            let check = proof.clone();
+            let verified = tokio::task::spawn_blocking(move || {
+                let _cpu = cpu;
+                for (i, block) in data.chunks(page as usize).enumerate() {
+                    check.check(pos + i as u64 * page, block)?;
+                }
+                Ok::<_, anyhow::Error>(held(data, memory))
+            }).await??;
+            let from = requested.start.saturating_sub(pos) as usize;
+            let to = (requested.end.min(end) - pos) as usize;
+            yield verified.slice(from..to);
+            pos = end;
+        }
+    })
+}
+
 pub(crate) fn local<'a>(
     file: &'a mut super::raw::RawFile,
     requested: Range<u64>,

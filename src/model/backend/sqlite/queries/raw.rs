@@ -445,6 +445,22 @@ impl RawStore for Backend {
     ) -> Result<()> {
         transactions::complete_raw_upload(&self.write, work, hash).await
     }
+    async fn relay_write(&self, node: Uuid, operation: Uuid) -> Result<Option<RawSource>> {
+        Ok(sqlx::query_as(
+            "SELECT r.id AS raw_id,r.location_id AS raw_location,r.storage_id AS raw_storage,
+                    w.size AS raw_size,r.page_size AS raw_page_size,w.digest AS raw_digest,
+                    r.state AS raw_state,r.medium AS raw_medium,r.pending_upload AS raw_pending,
+                    r.revision AS raw_revision,r.quarantine_code AS raw_quarantine
+             FROM node_write_raw w JOIN node_writes n ON n.node_id=w.node_id AND n.operation_id=w.operation_id
+             JOIN raw_sources r ON r.id=w.source_id AND r.storage_id=n.storage_id
+             WHERE w.node_id=? AND w.operation_id=? AND n.phase='active' AND n.expires_at>CAST(unixepoch('subsec')*1000000 AS INTEGER)
+               AND NOT w.committed AND r.medium='shared' AND r.quarantine_code IS NULL",
+        )
+        .bind(node)
+        .bind(operation)
+        .fetch_optional(&self.read)
+        .await?)
+    }
     async fn current(&self, source: Id) -> Result<Option<RawSource>> {
         Ok(raw_source(source).fetch_optional(&self.read).await?)
     }
