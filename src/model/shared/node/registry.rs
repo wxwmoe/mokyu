@@ -52,6 +52,9 @@ struct AccessReceipt {
 }
 
 impl Lease {
+    pub(super) fn accepts_work(&self, control: i64) -> bool {
+        !self.draining && self.storage_run(control).is_some()
+    }
     pub(super) fn storage_run(&self, control: i64) -> Option<(Run, i64)> {
         (!self.closed && self.control == control && self.expires > Utc::now()).then_some((
             Run {
@@ -571,7 +574,7 @@ impl NodeSessions for Backend {
         let mut rows = q::relay_peers(region, sender).fetch(&mut *tx);
         let mut peers = Vec::new();
         while let Some((id, url, credential, Json(lease))) = rows.try_next().await? {
-            if !lease.draining && lease.storage_run(epoch).is_some() {
+            if lease.accepts_work(epoch) {
                 peers.push(session::RelayPeer {
                     id,
                     url,

@@ -58,6 +58,10 @@ pub(in super::super) fn relay_peers(
     sqlx::query_as("SELECT n.id,n.data_url,n.credential_encrypted,n.run_state FROM nodes n LEFT JOIN node_handoffs h ON h.node_id=n.id WHERE n.data_region=? AND n.id<>? AND n.enabled AND n.role IN ('data','node') AND n.data_url IS NOT NULL AND n.credential_encrypted IS NOT NULL AND n.run_state IS NOT NULL AND (h.state IS NULL OR h.state='serving') ORDER BY n.id").bind(region).bind(sender)
 }
 
+pub(in super::super) fn upload_owner(node: Uuid) -> Scalar<'static, Json<Lease>> {
+    sqlx::query_scalar("SELECT n.run_state FROM nodes n WHERE n.id=? AND n.enabled AND n.run_state IS NOT NULL AND NOT EXISTS(SELECT 1 FROM node_handoffs h WHERE h.node_id=n.id AND h.state<>'serving')").bind(node)
+}
+
 pub(in super::super) fn named(name: &str) -> Rows<'_, Node> {
     sqlx::query_as("SELECT n.id,n.role,n.enabled,n.credential_generation,n.credential_encrypted,n.run_state,(SELECT deployment_id FROM mokyu_meta WHERE id=1) AS deployment_id FROM nodes n WHERE n.name=?").bind(name)
 }

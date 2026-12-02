@@ -1,9 +1,9 @@
 use super::{Rows, Scalar, Statement};
 use crate::model::Id;
 use uuid::Uuid;
-pub(in super::super) fn suggest_cached(source: Id) -> Statement<'static> {
-    sqlx::query("UPDATE tasks SET detail=json_set(detail,'$.cached_until',unixepoch()+15) WHERE execution_token=(SELECT u.token FROM raw_uploads u JOIN raw_sources r ON r.id=u.source_id WHERE u.source_id=? AND r.size>33554432)
-        AND state='running' AND task_type='upload' AND CAST(json_extract(detail,'$.source_id') AS INTEGER)=?").bind(source).bind(source)
+pub(in super::super) fn suggest_cached(source: Id, holder: Uuid) -> Statement<'static> {
+    sqlx::query("UPDATE tasks SET detail=json_set(detail,'$.cached_until',unixepoch()+15,'$.cached_by',?) WHERE execution_token=(SELECT u.token FROM raw_uploads u JOIN raw_sources r ON r.id=u.source_id WHERE u.source_id=? AND r.size>33554432)
+        AND state='running' AND task_type='upload' AND CAST(json_extract(detail,'$.source_id') AS INTEGER)=?").bind(holder.to_string()).bind(source).bind(source)
 }
 pub(in super::super) fn upload_progress(
     task: Uuid,

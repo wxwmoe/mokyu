@@ -124,7 +124,7 @@ impl Worker {
             }
             let held = self.cache.snapshot();
             let operation = Uuid::now_v7();
-            let offer = if class == 2 && maximum != 0 {
+            let offer = if class == 2 && maximum != 0 && !self.node.stopping() {
                 self.node.offer_cached_upload().await
             } else {
                 None
@@ -375,7 +375,11 @@ impl Worker {
                                     .files
                                     .forget_upload_offer(item.source.location_id);
                             }
+                            let handoff = matches!(outcome, work::Outcome::HandedOff);
                             outcomes.push(outcome);
+                            if handoff && self.node.stopping() {
+                                break;
+                            }
                         }
                         outcomes
                     }

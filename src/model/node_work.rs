@@ -181,6 +181,8 @@ pub(crate) struct UploadProgress {
     pub task: Uuid,
     pub previous: Option<UploadCheckpoint>,
     pub next: UploadCheckpoint,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaving: bool,
 }
 
 impl UploadProgress {
@@ -213,18 +215,37 @@ impl UploadProgress {
         Ok(())
     }
 
-    pub(crate) fn handoff(&self, plan: &Plan, detail: &serde_json::Value) -> bool {
+    fn unfinished<'a>(&self, plan: &'a Plan) -> Option<&'a UploadFile> {
         let Plan::UploadRaw { items, .. } = plan else {
-            return false;
+            return None;
         };
-        self.next.confirmed > 0
-            && items.iter().any(|i| {
-                i.task == self.task
-                    && i.original_node.is_none()
-                    && (self.next.confirmed as u64)
-                        < (i.source.size as u64)
-                            .div_ceil(crate::storage::resume::width(i.source.size as u64))
-            })
+        items.iter().find(|i| {
+            i.task == self.task
+                && self.next.confirmed > 0
+                && (self.next.confirmed as u64)
+                    < (i.source.size as u64)
+                        .div_ceil(crate::storage::resume::width(i.source.size as u64))
+        })
+    }
+
+    pub(crate) fn successor(&self, plan: &Plan, detail: &serde_json::Value) -> Option<Uuid> {
+        if !self.leaving {
+            return None;
+        }
+        let item = self.unfinished(plan)?;
+        if let Some(owner) = item.original_node {
+            return Some(owner);
+        }
+        if self.handoff(plan, detail) {
+            Uuid::parse_str(detail["cached_by"].as_str()?).ok()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn handoff(&self, plan: &Plan, detail: &serde_json::Value) -> bool {
+        self.unfinished(plan)
+            .is_some_and(|i| i.original_node.is_none())
             && detail["cached_until"]
                 .as_i64()
                 .is_some_and(|until| until > chrono::Utc::now().timestamp())
@@ -525,6 +546,7 @@ impl Exchange {
 pub(crate) struct Reply {
     pub check_again: bool,
     pub wake_shared: bool,
+    pub wake_owner: Option<Uuid>,
     pub revisit_cache: bool,
     pub operation: Uuid,
     pub plan: Option<Plan>,
@@ -592,6 +614,7 @@ pub(crate) fn materialize(
     Ok(Reply {
         check_again: false,
         wake_shared: false,
+        wake_owner: None,
         revisit_cache: false,
         operation: input.operation,
         plan,
@@ -604,6 +627,56 @@ pub(crate) fn materialize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaving_multipart_uses_a_known_holder_between_parts() -> Result<()> {
+        let original = Uuid::new_v4();
+        let holder = Uuid::new_v4();
+        let task = Uuid::new_v4();
+        let mut item = UploadFile {
+            source: serde_json::from_value(serde_json::json!({
+                "id": "1", "location_id": task, "storage_id": task, "size": 72 << 20,
+                "state": "ready", "medium": "local", "pending_upload": true, "revision": 1
+            }))?,
+            task,
+            hashing: false,
+            multipart: None,
+            original_node: None,
+        };
+        let plan = |item| Plan::UploadRaw {
+            storage: task,
+            items: vec![item],
+        };
+        let mut progress = UploadProgress {
+            task,
+            leaving: true,
+            previous: None,
+            next: UploadCheckpoint {
+                operation: task,
+                confirmed: 1,
+                upload: Some("u".into()),
+                receipts: [1; 32],
+            },
+        };
+        let offer = serde_json::json!({"cached_by": holder, "cached_until": i64::MAX});
+        assert_eq!(
+            progress.successor(&plan(item.clone()), &offer),
+            Some(holder)
+        );
+        let stale = serde_json::json!({"cached_by": holder, "cached_until": 0});
+        assert_eq!(progress.successor(&plan(item.clone()), &stale), None);
+        item.original_node = Some(original);
+        let delegated = plan(item);
+        assert_eq!(progress.successor(&delegated, &stale), Some(original));
+        progress.leaving = false;
+        assert_eq!(progress.successor(&delegated, &offer), None);
+        progress.leaving = true;
+        for confirmed in [0, 3] {
+            progress.next.confirmed = confirmed;
+            assert_eq!(progress.successor(&delegated, &offer), None);
+        }
+        Ok(())
+    }
 
     #[test]
     fn exchange_identity_covers_results_and_limits() -> Result<()> {
@@ -655,12 +728,14 @@ mod upload_checkpoint_tests {
         };
         let mut detail = serde_json::json!({"source_id":1});
         let first = UploadProgress {
+            leaving: false,
             task: Uuid::new_v4(),
             previous: None,
             next: empty.clone(),
         };
         first.apply(&mut detail)?;
         let open = UploadProgress {
+            leaving: false,
             task: first.task,
             previous: Some(empty.clone()),
             next: UploadCheckpoint {

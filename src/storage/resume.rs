@@ -189,7 +189,7 @@ pub(crate) async fn flush(
 
 use crate::model::node_work::{UploadCheckpoint, UploadProgress};
 pub(crate) struct Coordinator<'a> {
-    pub client: &'a crate::rpc::client::Client,
+    pub node: &'a crate::node::NodeContext,
     pub run: &'a crate::rpc::wire::Run,
     pub work: Uuid,
     pub task: Uuid,
@@ -201,12 +201,18 @@ impl Coordinator<'_> {
         if self.state.as_ref() == Some(&next) {
             return Ok(false);
         }
+        self.checkpoint(next, self.node.stopping()).await
+    }
+
+    async fn checkpoint(&mut self, next: UploadCheckpoint, leaving: bool) -> Result<bool> {
         let progress = UploadProgress {
             task: self.task,
             previous: self.state.clone(),
             next: next.clone(),
+            leaving,
         };
         let reply = self
+            .node
             .client
             .checkpoint_upload(crate::rpc::wire::TransferCheckpointRequest {
                 run: Some(self.run.clone()),
@@ -421,6 +427,18 @@ pub(crate) async fn flush_with(
         let etag = if let Some(etag) = verified {
             etag
         } else {
+            // Recheck only between acknowledged parts. An outstanding S3 write keeps its lease.
+            if let Some(owner) = &mut coordinator
+                && index > 0
+                && owner.node.stopping()
+                && let Some(state) = owner
+                    .state
+                    .as_ref()
+                    .filter(|s| u64::from(s.confirmed) == index)
+                && owner.checkpoint(state.clone(), true).await?
+            {
+                return Ok(false);
+            }
             s3.checked_part(
                 &key,
                 &upload,

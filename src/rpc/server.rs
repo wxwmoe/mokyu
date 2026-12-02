@@ -2219,6 +2219,11 @@ impl NodeWork for Service {
         if value.wake_shared {
             self.app.work_queued();
         }
+        if let Some(owner) = value.wake_owner {
+            self.app
+                .notifications
+                .hint(&model::notification::Signal::OwnerReady(owner));
+        }
         #[cfg(feature = "fault-injection")]
         crate::faults::point("node-work-exchanged").await;
         Ok(Response::new(super::work::reply(value)?))

@@ -165,13 +165,18 @@ pub(super) async fn finish(
         Error::NodeExpired
     );
     match outcome {
-        work::Outcome::CacheLost if item.original_node.is_some() => {
+        work::Outcome::CacheLost | work::Outcome::HandedOff
+            if item.original_node.is_some()
+                && (matches!(outcome, work::Outcome::CacheLost)
+                    || crate::storage::resume::needed(item.source.size as u64)) =>
+        {
             let mut detail = queries::task_record(task.id)
                 .fetch_one(&mut **tx)
                 .await?
                 .detail;
             if let Some(obj) = detail.as_object_mut() {
                 obj.remove("cached_until");
+                obj.remove("cached_by");
             }
             q::upload_progress(task.id, task.token, detail)
                 .execute(&mut **tx)

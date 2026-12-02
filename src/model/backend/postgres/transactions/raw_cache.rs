@@ -65,9 +65,9 @@ pub(crate) async fn claim_cached(
     .fetch_optional(&mut **db)
     .await?
     else {
-        sqlx::query("UPDATE tasks SET detail=jsonb_set(detail,'{cached_until}',to_jsonb(floor(extract(epoch FROM clock_timestamp()))::bigint+15))
+        sqlx::query("UPDATE tasks SET detail=detail || jsonb_build_object('cached_until',floor(extract(epoch FROM clock_timestamp()))::bigint+15,'cached_by',$2::uuid)
             WHERE lease_token=(SELECT u.token FROM raw_uploads u JOIN raw_sources r ON r.id=u.source_id WHERE u.source_id=$1 AND r.size>33554432) AND task_type='upload'
-            AND state='running' AND detail->>'source_id'=$1::uuid::text").bind(source).execute(&mut **db).await?;
+            AND state='running' AND detail->>'source_id'=$1::uuid::text").bind(source).bind(executor).execute(&mut **db).await?;
         return Ok((None, true));
     };
     ensure!(
@@ -280,7 +280,9 @@ pub(crate) async fn finish(
     ensure!(
         !items.is_empty()
             && items.len() <= work::MAX_ITEMS
-            && items.len() == outcomes.len()
+            && (items.len() == outcomes.len()
+                || outcomes.len() < items.len()
+                    && matches!(outcomes.last(), Some(work::Outcome::HandedOff)))
             && items[0].task == task.id,
         Error::NodeOperationConflict
     );
@@ -291,20 +293,29 @@ pub(crate) async fn finish(
             .ok_or(Error::NodeExpired)?;
     }
     let mut first = None;
-    for (item, outcome) in items.iter().zip(outcomes) {
+    for (index, item) in items.iter().enumerate() {
+        // The node can return a confirmed handoff before starting the rest of its batch.
+        let outcome = outcomes.get(index);
         let execution = Execution {
             id: item.task,
             token: task.token,
         };
-        if matches!(outcome, work::Outcome::CacheLost) {
+        if matches!(outcome, Some(work::Outcome::CacheLost))
+            || item.original_node.is_some() && matches!(outcome, Some(work::Outcome::HandedOff))
+        {
             ensure!(item.original_node.is_some(), Error::NodeOperationConflict);
             sqlx::query(
-                "UPDATE tasks SET detail=detail-'cached_until' WHERE id=$1 AND lease_token=$2",
+                "UPDATE tasks SET detail=detail-'cached_until'-'cached_by' WHERE id=$1 AND lease_token=$2",
             )
             .bind(item.task)
             .bind(task.token)
             .execute(&mut **db)
             .await?;
+            if let (Some(work::Outcome::HandedOff), Some(owner)) = (outcome, item.original_node) {
+                queries::notify_task(format!("work:{owner}"))
+                    .execute(&mut **db)
+                    .await?;
+            }
         }
         let result = finish_source(
             db,
@@ -332,7 +343,7 @@ async fn finish_source(
     task: Execution,
     source: &crate::model::raw::RawSource,
     hashing: bool,
-    outcome: &work::Outcome,
+    outcome: Option<&work::Outcome>,
 ) -> Result<(bool, Option<&'static str>)> {
     let hash: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT content_hash FROM raw_uploads WHERE source_id=$1")
@@ -359,32 +370,32 @@ async fn finish_source(
         Error::NodeExpired
     );
     match outcome {
-        work::Outcome::CacheLost => {
+        None | Some(work::Outcome::CacheLost) => {
             queries::raw_upload_hash(source.id, current.content_hash.as_deref())
                 .execute(&mut **db)
                 .await?;
             Ok((false, None))
         }
-        work::Outcome::HandedOff if crate::storage::resume::needed(source.size as u64) => {
+        Some(work::Outcome::HandedOff) if crate::storage::resume::needed(source.size as u64) => {
             queries::raw_upload_hash(source.id, current.content_hash.as_deref())
                 .execute(&mut **db)
                 .await?;
             Ok((false, None))
         }
-        work::Outcome::Retry => {
+        Some(work::Outcome::Retry) => {
             queries::raw_upload_retry(&current, Some("backend_io_failed"))
                 .execute(&mut **db)
                 .await?;
             Ok((false, Some("backend_io_failed")))
         }
-        work::Outcome::Hashed { hash } if hashing => {
+        Some(work::Outcome::Hashed { hash }) if hashing => {
             ensure!(hash.len() == 32, Error::NodeOperationConflict);
             queries::raw_upload_hash(source.id, Some(hash))
                 .execute(&mut **db)
                 .await?;
             Ok((false, None))
         }
-        work::Outcome::Uploaded if !hashing => {
+        Some(work::Outcome::Uploaded) if !hashing => {
             complete_raw_upload_in(db, &current, current.content_hash.as_deref(), Some(node))
                 .await?;
             let complete = !sqlx::query_scalar::<_, bool>(

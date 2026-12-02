@@ -214,7 +214,7 @@ impl Writes {
                 None,
                 backend.profile.relay_region.as_ref().map(|_| {
                     crate::storage::resume::Coordinator {
-                        client: &self.reads.node.client,
+                        node: &self.reads.node,
                         run,
                         work,
                         task: item.task,

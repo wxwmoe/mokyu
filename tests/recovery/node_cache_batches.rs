@@ -292,6 +292,69 @@ pub(super) async fn check(
         backend.exchange_work(node, key, finish).await?;
     }
     assert!(oversized);
+    let large = cached(backend, node, key, run, 130, 40 << 20).await?;
+    let tail = cached(backend, node, key, run, 131, 24 << 20).await?;
+    let batch = backend.exchange_work(node, key, request(None)).await?;
+    let Some(work::Plan::UploadRaw { items, .. }) = &batch.plan else {
+        panic!("expected a multipart upload and its batch tail")
+    };
+    let [first, second] = items.as_slice() else {
+        panic!("expected two cached uploads")
+    };
+    assert_eq!(
+        (first.source.location_id, second.source.location_id),
+        (large, tail)
+    );
+    let checkpoint = work::UploadCheckpoint {
+        operation: Uuid::now_v7(),
+        upload: Some("partial-batch".into()),
+        confirmed: 1,
+        receipts: [1; 32],
+    };
+    backend
+        .checkpoint_upload(
+            node,
+            key,
+            run,
+            batch.operation,
+            &work::UploadProgress {
+                task: first.task,
+                previous: None,
+                next: checkpoint.clone(),
+                leaving: false,
+            },
+        )
+        .await?;
+    let receipt = |outcome| {
+        let mut exchange = request(Some(work::Completion {
+            operation: batch.operation,
+            outcomes: vec![outcome],
+        }));
+        exchange.max_items = 0;
+        exchange
+    };
+    let rejected = backend
+        .exchange_work(node, key, receipt(work::Outcome::Uploaded))
+        .await;
+    assert_eq!(
+        model::error(&rejected.err().unwrap()),
+        Some(model::Error::NodeOperationConflict)
+    );
+    backend
+        .exchange_work(node, key, receipt(work::Outcome::HandedOff))
+        .await?;
+    assert!(sqlx::query_scalar::<_, bool>("SELECT t.state='queued' AND t.lease_token IS NULL AND u.token IS NULL AND u.last_error IS NULL AND u.next_attempt_at<=clock_timestamp() FROM tasks t JOIN raw_uploads u ON u.source_id=$2 WHERE t.id=$1")
+        .bind(second.task).bind(second.source.id).fetch_one(pool).await?);
+    let next = backend.exchange_work(node, key, request(None)).await?;
+    let Some(work::Plan::UploadRaw { items, .. }) = next.plan else {
+        panic!("expected the handed-off upload and its unstarted tail to be claimable")
+    };
+    assert!(
+        items
+            .iter()
+            .any(|i| i.task == first.task && i.multipart.as_ref() == Some(&checkpoint))
+    );
+    assert!(items.iter().any(|i| i.task == second.task));
     Ok(())
 }
 

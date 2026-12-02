@@ -198,6 +198,7 @@ async fn finish(
     completion: &work::Completion,
     maintenance: bool,
     key: &Key,
+    wake_owner: &mut Option<Uuid>,
 ) -> Result<bool> {
     let row = q::batch(node.node_id, completion.operation)
         .fetch_optional(&mut **db)
@@ -344,6 +345,11 @@ async fn finish(
                 &completion.outcomes,
             )
             .await?;
+            if let ([item], [work::Outcome::HandedOff]) =
+                (items.as_slice(), completion.outcomes.as_slice())
+            {
+                *wake_owner = item.original_node;
+            }
         }
         work::Plan::ConvertRaw { .. } => {
             ensure!(!maintenance, Error::OperationAborted);
@@ -1062,6 +1068,7 @@ pub(crate) async fn exchange(
         Error::NodeOperationExpired
     );
     let mut wake_shared = false;
+    let mut wake_owner = None;
     if let Some(completion) = &input.completion {
         wake_shared = finish(
             &mut tx,
@@ -1070,6 +1077,7 @@ pub(crate) async fn exchange(
             completion,
             maintenance_enabled,
             key,
+            &mut wake_owner,
         )
         .await?;
     }
@@ -1797,6 +1805,7 @@ pub(crate) async fn exchange(
         .await?;
     let mut value = reply(node, key, &input, row)?;
     value.wake_shared = wake_shared;
+    value.wake_owner = wake_owner;
     value.revisit_cache = revisit_cache;
     tx.commit().await?;
     #[cfg(feature = "fault-injection")]
@@ -1942,7 +1951,12 @@ pub(crate) async fn checkpoint_upload(
         .fetch_optional(&mut *db)
         .await?
         .ok_or(Error::NodeExpired)?;
-    let handoff = progress.handoff(&plan, &detail);
+    let handoff = if let Some(owner) = progress.successor(&plan, &detail) {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM nodes n JOIN node_sessions s ON s.node_id=n.id AND s.credential_generation=n.credential_generation WHERE n.id=$1 AND n.enabled AND NOT s.draining AND s.expires_at>clock_timestamp() AND NOT EXISTS(SELECT 1 FROM node_handoffs h WHERE h.node_id=n.id AND h.state<>'serving'))")
+            .bind(owner).fetch_one(&mut *db).await?
+    } else {
+        !progress.leaving && progress.handoff(&plan, &detail)
+    };
     progress.apply(&mut detail)?;
     sqlx::query("UPDATE tasks SET detail=$1 WHERE id=$2 AND lease_token=$3")
         .bind(detail)

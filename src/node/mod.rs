@@ -254,6 +254,10 @@ impl NodeContext {
         self.resources.changed.notify_one();
     }
 
+    pub(crate) fn stopping(&self) -> bool {
+        *self.mode.borrow() != Mode::Running
+    }
+
     pub(crate) fn drain(&self) {
         self.mode.send_if_modified(|mode| {
             if *mode == Mode::Running {

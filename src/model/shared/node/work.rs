@@ -246,6 +246,7 @@ async fn finish(
     result: &work::Completion,
     key: &Key,
     wake_shared: &mut bool,
+    wake_owner: &mut Option<Uuid>,
 ) -> Result<()> {
     let hash = crate::model::node_chunk::hash(&result.outcomes)?;
     let offer = q::offer(node, result.operation)
@@ -443,6 +444,9 @@ async fn finish(
         (Some(work::Plan::UploadRaw { items, .. }), [outcome]) if items.len() == 1 => {
             let (next, error) =
                 super::node_files::finish(tx, node, task, &items[0], outcome, wake_shared).await?;
+            if matches!(outcome, work::Outcome::HandedOff) {
+                *wake_owner = items[0].original_node;
+            }
             issue = error;
             next
         }
@@ -580,7 +584,15 @@ impl NodeWork for Backend {
         ensure!(progress.task == task.id, Error::NodeOperationConflict);
         let record = queries::task_record(task.id).fetch_one(&mut *tx).await?;
         let mut detail = record.detail;
-        let handoff = progress.handoff(&plan, &detail);
+        let handoff = if let Some(owner) = progress.successor(&plan, &detail) {
+            let epoch = registry::epoch(self)?;
+            registry::upload_owner(owner)
+                .fetch_optional(&mut *tx)
+                .await?
+                .is_some_and(|lease| lease.accepts_work(epoch))
+        } else {
+            !progress.leaving && progress.handoff(&plan, &detail)
+        };
         progress.apply(&mut detail)?;
         queries::node_files::upload_progress(task.id, task.token, detail)
             .execute(&mut *tx)
@@ -718,6 +730,7 @@ impl NodeWork for Backend {
             return Ok(reply);
         }
         let mut wake_shared = false;
+        let mut wake_owner = None;
         if let Some(result) = &input.completion {
             finish(
                 &mut tx,
@@ -726,6 +739,7 @@ impl NodeWork for Backend {
                 result,
                 key,
                 &mut wake_shared,
+                &mut wake_owner,
             )
             .await?;
         }
@@ -753,7 +767,7 @@ impl NodeWork for Backend {
                 .await?;
             if row.is_none() {
                 revisit_cache = true;
-                queries::node_files::suggest_cached(offer.source)
+                queries::node_files::suggest_cached(offer.source, node.node_id)
                     .execute(&mut *tx)
                     .await?;
             }
@@ -1000,6 +1014,7 @@ impl NodeWork for Backend {
         let mut reply = offer.reply(node, key, &input, &digest)?;
         reply.check_again = check_again;
         reply.wake_shared = wake_shared;
+        reply.wake_owner = wake_owner;
         reply.revisit_cache = revisit_cache;
         tx.commit().await?;
         Ok(reply)
