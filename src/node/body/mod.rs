@@ -1114,11 +1114,8 @@ fn stream_once(
                             Some(settings)=>reads.reader.files.partial_with(source,settings).await,
                             None=>None,
                         };
-                        if let Some(cache)=cache {
-                            cache.pending_stream(peer.clone(),span,proof,retain).map_ok(|(v,_)|(v,false)).boxed()
-                        }else{
-                            segments::pending(peer.clone(),span,source.size as u64,proof,retain).map_ok(|v|(v,false)).boxed()
-                        }
+                        segments::pending_read(peer.clone(),span,source.size as u64,proof,retain,cache,
+                            reads.node.config.instance.region.clone()).map_ok(|(v,_)|(v,false)).boxed()
                     }else{segments::local(&mut file,span,source.size as u64,if strict {proof}else{None},retain).map_ok(|v|(v,false)).boxed()};
                     while let Some(result)=current.guard(&reads.node,async {Ok(output.next().await)}).await? {
                         if let Err(error)=&result {

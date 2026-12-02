@@ -1249,7 +1249,7 @@ message NodeFailure {
 message RelayOpen { string ticket = 1; uint64 length = 2; }
 message RelayStatus { uint32 status = 1; map<string, bytes> headers = 2; }
 message RelayFrame { oneof frame { RelayOpen open = 1; bytes body = 2; RelayStatus status = 3; } }
-message PendingRead { bytes permit = 1; uint64 offset = 2; uint32 length = 3; }
+message PendingRead { bytes permit = 1; uint64 offset = 2; uint32 length = 3; bool prefetch = 4; }
 message PendingData { bytes data = 1; bool compressed = 2; }
 service NodeTransport {
   rpc ReadPending(PendingRead) returns (stream PendingData);

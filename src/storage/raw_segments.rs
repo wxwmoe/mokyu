@@ -4,7 +4,7 @@ use crate::content::{
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Bytes, BytesMut};
-use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream::BoxStream};
 use object_store::{GetOptions, GetRange, ObjectStore, path::Path};
 use std::{
     collections::VecDeque,
@@ -311,6 +311,94 @@ impl Remote {
         }
         Ok(())
     }
+}
+
+pub(crate) fn pending_read(
+    peer: crate::cluster::pending::io::Remote,
+    requested: Range<u64>,
+    size: u64,
+    proof: Arc<Proof>,
+    retain: Retain,
+    cache: Option<super::raw_partial::Partial>,
+    region: Option<String>,
+) -> BoxStream<'static, Result<(Bytes, bool)>> {
+    let page = proof.page_size as u64;
+    let holder = peer.clone();
+    let open = move |range, retain: Retain, prefetch: bool| {
+        let peer = if prefetch { peer.prefetch() } else { peer.clone() };
+        match &cache {
+            Some(cache) => cache.clone().pending_stream(peer, range, proof.clone(), retain),
+            None => pending(peer, range, size, proof.clone(), retain)
+                .map_ok(|bytes| (bytes, true))
+                .boxed(),
+        }
+    };
+    let first = open(requested.clone(), retain.clone(), false);
+    let width = crate::content::codec::MAX as u64;
+    let Some(region) = region.filter(|_| requested.end - requested.start > 2 * width) else {
+        return first;
+    };
+    Box::pin(async_stream::try_stream! {
+        let mut cursor = requested.start;
+        let mut input = first;
+        while let Some(item) = input.next().await {
+            let (bytes, miss) = item?;
+            cursor += bytes.len() as u64;
+            let can_overlap = miss && bytes.len() as u64 >= width - page
+                && cursor.is_multiple_of(page) && requested.end.saturating_sub(cursor) > width;
+            yield (bytes, miss);
+            if can_overlap && holder.different_region(&region) {
+                // Only start a second window once the caller asks for more cold sequential data.
+                drop(input);
+                while requested.end - cursor > width {
+                    let split = cursor + width;
+                    let end = (split + width).min(requested.end);
+                    // Reserve both windows before either can hold a fill lock or wait for memory.
+                    let bytes = end.div_ceil(page).saturating_mul(page).min(size) - cursor;
+                    let Some(memory) = retain(bytes as usize).now_or_never().transpose()? else { break };
+                    let memory = Arc::new(memory);
+                    let prepaid: Retain = Arc::new(move |_| {
+                        let memory = memory.clone();
+                        Box::pin(async move { Ok(Box::new(memory) as Permit) })
+                    });
+                    // An open but stalled HTTP response must never suspend a speculative fill
+                    // while it owns page locks. Dropping the response cancels this one window.
+                    let second = open(split..end, prepaid.clone(), true);
+                    let ahead = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                        second.try_collect::<Vec<_>>(),
+                    ));
+                    let mut head = open(cursor..split, prepaid, false);
+                    while let Some(item) = head.next().await {
+                        if item.as_ref().is_err_and(pending_busy) { break; }
+                        let (bytes, miss) = item?;
+                        cursor += bytes.len() as u64;
+                        yield (bytes, miss);
+                    }
+                    drop(head);
+                    let result = ahead.await?;
+                    if cursor != split || result.as_ref().is_err_and(|error|
+                        error.is::<crate::cluster::pending::Unavailable>()
+                    ) { break; }
+                    for (bytes, miss) in result? {
+                        cursor += bytes.len() as u64;
+                        yield (bytes, miss);
+                    }
+                    if cursor != end { Err(IntegrityError::Length)?; }
+                }
+                if cursor < requested.end {
+                    let mut tail = open(cursor..requested.end, retain.clone(), false);
+                    while let Some(item) = tail.next().await { yield item?; }
+                }
+                break;
+            }
+        }
+    })
+}
+
+fn pending_busy(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<tonic::Status>()
+        .is_some_and(|status| status.code() == tonic::Code::ResourceExhausted)
 }
 
 pub(crate) fn pending(

@@ -53,17 +53,13 @@ impl Serving {
                     "pending reads require a data connection",
                 ));
             }
-            let _slot = self
-                .slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Status::resource_exhausted("pending reads are busy"))?;
             let request: wire::PendingRead = tokio::time::timeout(
                 Duration::from_secs(10),
                 control::input(&mut call.stream, 8192),
             )
             .await
             .map_err(|_| Status::deadline_exceeded("pending request stalled"))??;
+            let _slot = read_slot(&self.slots, request.prefetch)?;
             let end = request
                 .offset
                 .checked_add(u64::from(request.length))
@@ -122,6 +118,19 @@ impl Serving {
         }
     }
 }
+fn read_slot(
+    slots: &Arc<Semaphore>,
+    prefetch: bool,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
+    // The authenticated transport already bounds open streams and the request header.
+    // Speculation may start only when a foreground read could still take a slot.
+    let count = if prefetch { 2 } else { 1 };
+    let mut available = slots.clone()
+        .try_acquire_many_owned(count)
+        .map_err(|_| Status::resource_exhausted("pending reads are busy"))?;
+    Ok(available.split(1).expect("one pending read slot acquired"))
+}
+
 async fn open(path: PathBuf) -> Result<tokio::fs::File> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
@@ -221,8 +230,23 @@ pub(crate) struct Remote {
     pub permit: Permit,
     current: Arc<tokio::sync::Mutex<(i64, Vec<u8>)>>,
     renew: Renew,
+    prefetch: bool,
 }
 impl Remote {
+    pub(crate) fn prefetch(&self) -> Self {
+        Self {
+            prefetch: true,
+            ..self.clone()
+        }
+    }
+    pub(crate) fn is_prefetch(&self) -> bool {
+        self.prefetch
+    }
+    pub(crate) fn different_region(&self, local: &str) -> bool {
+        self.contacts
+            .different_region(self.permit.grant.holder, local)
+    }
+
     pub fn new(routes: Routes, permit: Permit, renew: Renew) -> Result<Self> {
         let contacts = Arc::new(Contacts::default());
         contacts.bind(routes);
@@ -233,6 +257,7 @@ impl Remote {
             permit,
             current,
             renew,
+            prefetch: false,
         })
     }
     pub async fn read(&self, range: Range<u64>) -> Result<(Bytes, bool)> {
@@ -287,6 +312,7 @@ impl Remote {
             permit: encoded,
             offset: range.start,
             length: length.try_into()?,
+            prefetch: self.prefetch,
         };
         let conn = self
             .contacts
@@ -332,4 +358,21 @@ pub async fn node_admits(node: &crate::node::NodeContext, peer: Certificate) -> 
         .resolve_peer(peer.claims.node_id, Some(&peer))
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_keeps_the_last_source_slot_available() {
+        let slots = Arc::new(Semaphore::new(2));
+        let ahead = read_slot(&slots, true).unwrap();
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(read_slot(&slots, true).unwrap_err().code(), tonic::Code::ResourceExhausted);
+        let foreground = read_slot(&slots, false).unwrap();
+        assert_eq!(slots.available_permits(), 0);
+        drop((foreground, ahead));
+        assert_eq!(slots.available_permits(), 2);
+    }
 }

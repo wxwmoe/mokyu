@@ -497,12 +497,15 @@ impl Partial {
         retain: Retain,
     ) -> BoxStream<'static, Result<(Bytes, bool)>> {
         let size = self.source.size as u64;
+        // A concurrent foreground seek may be waiting on these pages. Publish the
+        // speculative fill before releasing its locks so that seek can reuse it.
+        let write_behind = !peer.is_prefetch();
         self.stream_with(
             requested,
             true,
             Some(proof),
             retain.clone(),
-            true,
+            write_behind,
             move |span, proof| {
                 raw_segments::pending(
                     peer.clone(),

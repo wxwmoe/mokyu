@@ -79,6 +79,11 @@ impl Contacts {
     pub(crate) fn bind(&self, routes: Routes) {
         self.routes.get_or_init(|| routes);
     }
+    pub(crate) fn different_region(&self, id: Uuid, local: &str) -> bool {
+        self.recent.lock().unwrap().get(&id).is_some_and(|entry| {
+            entry.endpoint.region.as_deref().is_some_and(|region| region != local)
+        })
+    }
     pub(crate) fn connection<'a>(
         &'a self,
         id: Uuid,
