@@ -282,7 +282,7 @@ pub(super) async fn prepare(
     token: Uuid,
     format: &crate::storage::journal::Format<'_>,
     secrets: &crate::config::Secrets,
-) -> Result<bool> {
+) -> Result<Option<usize>> {
     use super::queries;
     use crate::model::journal::{
         Cursor,
@@ -299,7 +299,7 @@ pub(super) async fn prepare(
     q::fence(storage, token).fetch_one(&mut *db).await?;
     q::rotate(storage, bucket).execute(&mut *db).await?;
     let Some(event) = q::event(bucket).fetch_optional(&mut *db).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let format = &crate::storage::journal::Format {
         encrypted: event.encrypt_frames,
@@ -486,5 +486,5 @@ pub(super) async fn prepare(
     q::save_draft(bucket, event.seq, &state, &protected)
         .execute(&mut *db)
         .await?;
-    Ok(true)
+    Ok(Some(protected.len()))
 }

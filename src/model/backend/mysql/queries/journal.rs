@@ -360,8 +360,8 @@ impl JournalStore for Backend {
         storage: Uuid,
         after: Option<Uuid>,
         limit: i64,
-    ) -> Result<Vec<Uuid>> {
-        Ok(sqlx::query_scalar("SELECT bucket_id FROM journal_buckets WHERE storage_id=? AND published_seq<last_seq ORDER BY CASE WHEN bucket_id>? THEN 0 ELSE 1 END,bucket_id LIMIT ?")
+    ) -> Result<Vec<(Uuid, i64)>> {
+        Ok(sqlx::query_as("SELECT bucket_id,last_seq-published_seq FROM journal_buckets WHERE storage_id=? AND published_seq<last_seq ORDER BY CASE WHEN bucket_id>? THEN 0 ELSE 1 END,bucket_id LIMIT ?")
             .bind(storage).bind(after.unwrap_or(Uuid::nil())).bind(limit).fetch_all(&self.pool).await?)
     }
 
@@ -394,12 +394,12 @@ impl JournalStore for Backend {
         token: Uuid,
         format: &Format<'_>,
         secrets: &Secrets,
-    ) -> Result<bool> {
+    ) -> Result<Option<usize>> {
         let mut tx = self.pool.begin().await?;
         let progress =
             super::super::journal::prepare(&mut tx, storage, bucket, local, token, format, secrets)
                 .await?;
-        if progress {
+        if progress.is_some() {
             sqlx::query("UPDATE journal_buckets SET prepare_error=NULL WHERE bucket_id=? AND prepare_error IS NOT NULL").bind(bucket).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -450,11 +450,13 @@ impl JournalStore for Backend {
         tx.commit().await?;
         Ok(())
     }
-    async fn file_frames(&self, file: Uuid) -> Result<Vec<Vec<u8>>> {
+    async fn file_frames(&self, file: Uuid, range: std::ops::Range<i64>) -> Result<Vec<Vec<u8>>> {
         Ok(sqlx::query_scalar(
-            "SELECT encoded FROM journal_file_frames WHERE file_id=? ORDER BY byte_offset",
+            "SELECT encoded FROM journal_file_frames WHERE file_id=? AND byte_offset>=? AND byte_offset<? ORDER BY byte_offset",
         )
         .bind(file)
+        .bind(range.start)
+        .bind(range.end)
         .fetch_all(&self.pool)
         .await?)
     }

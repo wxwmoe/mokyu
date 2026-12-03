@@ -29,6 +29,74 @@ pub(crate) struct File {
     pub upload_id: Option<String>,
 }
 impl File {
+    pub async fn multipart_progress(
+        &self,
+        db: &dyn super::JournalStore,
+    ) -> Result<MultipartProgress> {
+        let parts = if self.mode == "multipart" {
+            db.parts(self.id).await?
+        } else {
+            Vec::new()
+        };
+        let (confirmed_count, confirmed_bytes) = self.confirmed_prefix(&parts)?;
+        Ok(MultipartProgress {
+            parts,
+            confirmed_count,
+            confirmed_bytes,
+        })
+    }
+
+    fn confirmed_prefix(&self, parts: &[Part]) -> Result<(usize, i64)> {
+        let mut end = 0_i64;
+        let mut count = 0;
+        for (i, part) in parts.iter().enumerate() {
+            ensure!(
+                part.file_id == self.id
+                    && part.number == i32::try_from(i + 1)?
+                    && part.byte_offset == end
+                    && part.byte_count > 0
+                    && part.digest.len() == 32
+                    && self.upload_id.is_some(),
+                "invalid journal part receipt"
+            );
+            let next = end
+                .checked_add(part.byte_count)
+                .context("journal part overflow")?;
+            if next > self.part_cut {
+                ensure!(
+                    self.state == "sealed" && next == self.byte_count && i + 1 == parts.len(),
+                    "invalid final journal part boundary"
+                );
+                break;
+            }
+            let Some(etag) = &part.etag else {
+                ensure!(i + 1 == parts.len(), "missing journal part acknowledgement");
+                break;
+            };
+            ensure!(!etag.is_empty(), "empty journal part ETag");
+            end = next;
+            count += 1;
+        }
+        Ok((count, end))
+    }
+
+    pub fn upload_buffers(&self, multipart: &MultipartProgress) -> Result<usize> {
+        let tail = self
+            .byte_count
+            .checked_sub(multipart.confirmed_bytes)
+            .context("invalid journal part offset")?;
+        let largest = if self.state == "sealed" {
+            multipart.parts[..multipart.confirmed_count]
+                .iter()
+                .map(|p| p.byte_count)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(usize::try_from(tail.max(largest))?.saturating_mul(2))
+    }
+
     pub fn path(&self) -> Result<String> {
         Ok(segment_path(self.epoch, u64::try_from(self.first_seq)?))
     }
@@ -42,6 +110,12 @@ pub(crate) struct Part {
     pub byte_count: i64,
     pub digest: Vec<u8>,
     pub etag: Option<String>,
+}
+
+pub(crate) struct MultipartProgress {
+    pub parts: Vec<Part>,
+    pub confirmed_count: usize,
+    pub confirmed_bytes: i64,
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]

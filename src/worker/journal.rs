@@ -68,9 +68,10 @@ async fn step(
     let db = app.journal.as_ref();
     if let Some(file) = db.next_file(id).await? {
         let _permit = app.storage.profile_permit(id, "maintenance").await?;
+        let multipart = file.multipart_progress(db).await?;
         let _memory = app
             .storage
-            .pack_memory(usize::try_from(file.byte_count)?.saturating_mul(2))
+            .pack_memory(file.upload_buffers(&multipart)?)
             .await?;
         return Ok((
             remote
@@ -81,6 +82,7 @@ async fn step(
                     token,
                     &file,
                     &app.secrets.credential_key,
+                    &multipart,
                 )
                 .await?,
             0,
@@ -94,18 +96,12 @@ async fn step(
         && file.mode == "multipart"
         && file.part_cut > 0
     {
-        let sent: i64 = db
-            .parts(file.id)
-            .await?
-            .iter()
-            .filter(|p| p.etag.is_some())
-            .map(|p| p.byte_count)
-            .sum();
-        if sent < file.part_cut {
+        let multipart = file.multipart_progress(db).await?;
+        if multipart.confirmed_bytes < file.part_cut {
             let _permit = app.storage.profile_permit(id, "maintenance").await?;
             let _memory = app
                 .storage
-                .pack_memory(usize::try_from(file.byte_count)?.saturating_mul(2))
+                .pack_memory(file.upload_buffers(&multipart)?)
                 .await?;
             return Ok((
                 remote
@@ -116,6 +112,7 @@ async fn step(
                         token,
                         file,
                         &app.secrets.credential_key,
+                        &multipart,
                     )
                     .await?,
                 0,
@@ -127,28 +124,40 @@ async fn step(
     let buckets = db.due_buckets(id, ledger.last_bucket, 16).await?;
     let share = 16usize.div_ceil(buckets.len().max(1)) as i64;
     let mut drafts = Vec::new();
-    for bucket in buckets {
-        match db
-            .prepare_page(
-                id,
-                bucket,
-                ledger.local,
-                token,
-                &remote.format(),
-                &app.secrets,
-            )
-            .await
-        {
-            Ok(progress) => prepared |= progress,
-            Err(error) => {
-                let message = error
-                    .to_string()
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(512)
-                    .collect::<String>();
-                db.prepare_error(id, token, bucket, &message).await?;
-                blocked = Some(error);
+    let until = tokio::time::Instant::now() + Duration::from_millis(50);
+    let mut bytes = 0;
+    for (bucket, pending) in buckets {
+        for page in 0..share.min(pending) {
+            if page > 0 && (bytes >= 1024 * 1024 || tokio::time::Instant::now() >= until) {
+                break;
+            }
+            match db
+                .prepare_page(
+                    id,
+                    bucket,
+                    ledger.local,
+                    token,
+                    &remote.format(),
+                    &app.secrets,
+                )
+                .await
+            {
+                Ok(Some(size)) => {
+                    prepared = true;
+                    bytes += size;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let message = error
+                        .to_string()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(512)
+                        .collect::<String>();
+                    db.prepare_error(id, token, bucket, &message).await?;
+                    blocked = Some(error);
+                    break;
+                }
             }
         }
         drafts.extend(db.drafts(bucket, share).await?);

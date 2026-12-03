@@ -771,7 +771,12 @@ async fn native_publication_fixture(rollback_fault: Option<EvidenceFault>) -> Re
         .next_file(namespace)
         .await?
         .context("native journal allocation missing")?;
-    let bytes = bytes::Bytes::from(backend.file_frames(file.id).await?.concat());
+    let bytes = bytes::Bytes::from(
+        backend
+            .file_frames(file.id, 0..file.byte_count)
+            .await?
+            .concat(),
+    );
     assert!(bytes.starts_with(b"MOKYU\x00\x00\x0a"));
     assert!(
         backend
@@ -3605,7 +3610,12 @@ async fn repair_generations(logged: bool) -> Result<()> {
             .next_file(namespace)
             .await?
             .context("repair journal was not allocated")?;
-        let bytes = Bytes::from(backend.file_frames(file.id).await?.concat());
+        let bytes = Bytes::from(
+            backend
+                .file_frames(file.id, 0..file.byte_count)
+                .await?
+                .concat(),
+        );
         remote
             .publish_native(
                 backend.as_ref(),

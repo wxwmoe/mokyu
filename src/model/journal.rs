@@ -115,7 +115,7 @@ pub(crate) trait JournalStore:
         storage: Uuid,
         after: Option<Uuid>,
         limit: i64,
-    ) -> Result<Vec<Uuid>>;
+    ) -> Result<Vec<(Uuid, i64)>>;
     async fn prepare_error(
         &self,
         storage: Uuid,
@@ -131,7 +131,7 @@ pub(crate) trait JournalStore:
         token: Uuid,
         format: &Format<'_>,
         secrets: &Secrets,
-    ) -> Result<bool>;
+    ) -> Result<Option<usize>>;
     async fn drafts(&self, bucket: Uuid, limit: i64) -> Result<Vec<Draft>>;
     async fn open(&self, storage: Uuid, id: Uuid) -> Result<publication::File>;
     async fn next_file(&self, storage: Uuid) -> Result<Option<publication::File>>;
@@ -147,7 +147,7 @@ pub(crate) trait JournalStore:
         token: Uuid,
         plan: &publication::Allocation,
     ) -> Result<()>;
-    async fn file_frames(&self, file: Uuid) -> Result<Vec<Vec<u8>>>;
+    async fn file_frames(&self, file: Uuid, range: std::ops::Range<i64>) -> Result<Vec<Vec<u8>>>;
     async fn start_upload(&self, storage: Uuid, file: Uuid, token: Uuid) -> Result<bool>;
     async fn upload_id(&self, storage: Uuid, file: Uuid, token: Uuid, upload: &str) -> Result<()>;
     async fn parts(&self, file: Uuid) -> Result<Vec<publication::Part>>;

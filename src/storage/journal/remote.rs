@@ -6,7 +6,7 @@ use crate::{
         StorageProfileStore, StorageRecordStore,
         journal::{
             JournalStore, Ledger,
-            publication::{File, Part},
+            publication::{File, MultipartProgress, Part},
         },
     },
     storage::{
@@ -159,13 +159,18 @@ impl Remote {
         })
     }
 
-    async fn existing(&self, path: &str, expected: &[u8]) -> Result<Option<Written>> {
+    async fn existing(
+        &self,
+        path: &str,
+        size: usize,
+        expected: blake3::Hash,
+    ) -> Result<Option<Written>> {
         let object = match self.backend.get(&Path::from(path)).await {
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
             result => result?,
         };
         ensure!(
-            object.meta.size == expected.len() as u64,
+            object.meta.size == size as u64,
             "journal path has conflicting size"
         );
         let etag = object
@@ -175,18 +180,20 @@ impl Remote {
             .context("journal object has no ETag")?;
         let version = object.meta.version.clone();
         let mut stream = object.into_stream();
-        let mut at = 0usize;
+        let mut hash = blake3::Hasher::new();
+        let mut received = 0usize;
         while let Some(part) = stream.try_next().await? {
-            let end = at
+            received = received
                 .checked_add(part.len())
                 .context("journal length overflow")?;
-            ensure!(
-                expected.get(at..end) == Some(part.as_ref()),
-                "journal path has conflicting contents"
-            );
-            at = end;
+            ensure!(received <= size, "journal path has conflicting size");
+            hash.update(&part);
         }
-        ensure!(at == expected.len(), "truncated journal object");
+        ensure!(received == size, "truncated journal object");
+        ensure!(
+            hash.finalize() == expected,
+            "journal path has conflicting contents"
+        );
         Ok(Some(Written { etag, version }))
     }
 
@@ -266,6 +273,50 @@ impl Remote {
         Ok(true)
     }
 
+    async fn verify_confirmed_parts(
+        db: &dyn JournalStore,
+        file: &File,
+        receipts: &[Part],
+    ) -> Result<(Vec<UploadedPart>, blake3::Hasher)> {
+        let mut parts = Vec::with_capacity(receipts.len());
+        let mut segment_hash = blake3::Hasher::new();
+        for receipt in receipts {
+            let end = receipt
+                .byte_offset
+                .checked_add(receipt.byte_count)
+                .context("invalid journal part boundary")?;
+            let frames = db.file_frames(file.id, receipt.byte_offset..end).await?;
+            let mut hash = blake3::Hasher::new();
+            let mut offset = receipt.byte_offset;
+            for frame in frames {
+                offset = offset
+                    .checked_add(i64::try_from(frame.len())?)
+                    .context("journal part overflow")?;
+                ensure!(
+                    offset <= end
+                        && (super::FrameType::read(&frame)? == super::FrameType::PartCommit)
+                            == (offset == end),
+                    "invalid journal part boundary"
+                );
+                hash.update(&frame);
+                segment_hash.update(&frame);
+            }
+            ensure!(
+                offset == end && receipt.digest == hash.finalize().as_bytes(),
+                "invalid journal part receipt"
+            );
+            parts.push(UploadedPart {
+                number: u16::try_from(receipt.number)?,
+                size: u64::try_from(receipt.byte_count)?,
+                etag: receipt
+                    .etag
+                    .clone()
+                    .context("missing journal part acknowledgement")?,
+            });
+        }
+        Ok((parts, segment_hash))
+    }
+
     pub async fn publish(
         &self,
         db: &dyn JournalStore,
@@ -274,14 +325,25 @@ impl Remote {
         token: Uuid,
         file: &File,
         credential: &crate::content::codec::Key,
+        multipart: &MultipartProgress,
     ) -> Result<bool> {
         let path = file.path()?;
-        let frames = db.file_frames(file.id).await?;
         let size = usize::try_from(file.byte_count)?;
         ensure!(
             size <= crate::model::journal::policy::MAX_LIMIT as usize,
             "journal file exceeds limit"
         );
+        let (mut parts, mut segment_hash) = if file.state == "sealed"
+            && multipart.confirmed_count > 0
+        {
+            Self::verify_confirmed_parts(db, file, &multipart.parts[..multipart.confirmed_count])
+                .await?
+        } else {
+            (Vec::new(), blake3::Hasher::new())
+        };
+        let frames = db
+            .file_frames(file.id, multipart.confirmed_bytes..file.byte_count)
+            .await?;
         if let Some(local) = &self.local {
             let pending: usize = frames.iter().map(Vec::len).sum();
             let start = size
@@ -341,11 +403,15 @@ impl Remote {
                 .await?;
             return Ok(true);
         }
-        let mut body = Vec::with_capacity(size);
+        let offset = usize::try_from(multipart.confirmed_bytes)?;
+        let pending = size
+            .checked_sub(offset)
+            .context("invalid journal part offset")?;
+        let mut body = Vec::with_capacity(pending);
         let mut cuts = Vec::new();
         for frame in frames {
             ensure!(
-                frame.len() <= size - body.len(),
+                frame.len() <= pending - body.len(),
                 "journal file length mismatch"
             );
             let boundary = super::FrameType::read(&frame)? == super::FrameType::PartCommit;
@@ -354,7 +420,7 @@ impl Remote {
                 cuts.push(body.len());
             }
         }
-        ensure!(body.len() == size, "journal file is incomplete");
+        ensure!(body.len() == pending, "journal file is incomplete");
         let bytes = Bytes::from(body);
         if self.native.is_some() {
             return self
@@ -375,11 +441,14 @@ impl Remote {
                 .await
             {
                 Ok(written) => written,
-                Err(error) => self.existing(&path, &bytes).await?.ok_or(error)?,
+                Err(error) => self
+                    .existing(&path, size, blake3::hash(&bytes))
+                    .await?
+                    .ok_or(error)?,
             }
         } else {
             if file.state == "sealed" {
-                cuts.push(size);
+                cuts.push(pending);
             }
             if cuts.is_empty() {
                 return Ok(false);
@@ -405,18 +474,22 @@ impl Remote {
                     id
                 }
             };
-            let receipts = db.parts(file.id).await?;
-            let mut parts = Vec::new();
+            let first_part = multipart.confirmed_count;
+            let receipts = &multipart.parts;
+            ensure!(
+                receipts.len() <= first_part + cuts.len(),
+                "unexpected journal part receipt"
+            );
             let mut start = 0;
             for (i, end) in cuts.into_iter().enumerate() {
-                let number = u16::try_from(i + 1)?;
+                let number = u16::try_from(first_part + i + 1)?;
                 let data = bytes.slice(start..end);
-                if let Some(old) = receipts.get(i)
+                if let Some(old) = receipts.get(first_part + i)
                     && let Some(etag) = &old.etag
                 {
                     ensure!(
                         old.number == i32::from(number)
-                            && old.byte_offset == start as i64
+                            && old.byte_offset == (offset + start) as i64
                             && old.byte_count == data.len() as i64
                             && old.digest == blake3::hash(&data).as_bytes(),
                         "invalid journal part receipt"
@@ -430,7 +503,7 @@ impl Remote {
                     let mut intent = Part {
                         file_id: file.id,
                         number: i32::from(number),
-                        byte_offset: start as i64,
+                        byte_offset: (offset + start) as i64,
                         byte_count: data.len() as i64,
                         digest: blake3::hash(&data).as_bytes().to_vec(),
                         etag: None,
@@ -444,14 +517,19 @@ impl Remote {
                 start = end;
             }
             if file.state != "sealed" {
-                return Ok(parts.len() > receipts.iter().filter(|p| p.etag.is_some()).count());
+                return Ok(
+                    first_part + parts.len() > receipts.iter().filter(|p| p.etag.is_some()).count()
+                );
             }
             match client
                 .complete_upload(&path, &upload, &parts, &Condition::Absent)
                 .await
             {
                 Ok(written) => written,
-                Err(error) => self.existing(&path, &bytes).await?.ok_or(error)?,
+                Err(error) => self
+                    .existing(&path, size, segment_hash.update(&bytes).finalize())
+                    .await?
+                    .ok_or(error)?,
             }
         };
         db.acknowledge(
