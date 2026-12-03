@@ -32,6 +32,7 @@ fn request(
         run,
         operation,
         change: Change {
+            batch_delete: false,
             versions: vec![],
             versioning: None,
             access: "writer".into(),
@@ -124,6 +125,42 @@ async fn postgres_node_objects_replay_without_mutating_replacements() -> Result<
         peer_pool.acquire().await?.detach(),
         false,
     );
+    let batch_operation = Uuid::now_v7();
+    let batch = || {
+        let mut input = request(
+            session.run,
+            batch_operation,
+            &["ordinary", "protected"],
+            None,
+            revision,
+        );
+        input.change.batch_delete = true;
+        input.change.versions = vec![String::new(), "null".into()];
+        input
+    };
+    seed(&pool, bucket, "ordinary").await?;
+    let protected = seed(&pool, bucket, "protected").await?;
+    let receipt = backend.change_objects(&node, &key, batch()).await?;
+    let Outcome::DeletedBatch(items) = &receipt else {
+        panic!("expected batch receipt");
+    };
+    assert_eq!(items.len(), 2);
+    assert!(items[0].error.is_none());
+    assert_eq!(items[1].error.as_deref(), Some("AccessDenied"));
+    let replacement = seed(&pool, bucket, "ordinary").await?;
+    assert_eq!(peer.change_objects(&node, &key, batch()).await?, receipt);
+    for (name, expected) in [("ordinary", replacement), ("protected", protected)] {
+        assert_eq!(
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT stream_id FROM objects WHERE bucket_id=$1 AND object_key=$2"
+            )
+            .bind(bucket)
+            .bind(name)
+            .fetch_one(&pool)
+            .await?,
+            expected
+        );
+    }
     let conditional_operation = Uuid::now_v7();
     let conditional = |operation, condition: &str| {
         let mut input = request(session.run, operation, &["conditional"], None, revision);

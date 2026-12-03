@@ -10,7 +10,7 @@ S3 入口默认 9000，公共读入口默认 9001。网关实现下列 S3 子集
 | ListBuckets | 仅列已授权桶，支持 prefix/region 过滤和分页；max-buckets 默认 1000，范围 1～10000 |
 | PutObject | 流式 CDC、校验、元数据、ACL 和条件发布；失败保留旧对象 |
 | GetObject / HeadObject | 原始字节、ETag、长度、时间、元数据及请求的已有 checksum；匿名公共读可协商压缩；单段 Range 和条件请求 |
-| DeleteObject / DeleteObjects | 逻辑删除；单对象支持 If-Match ETag／`*`，条件与删除原子执行；批量最多 1000 项，逐项错误／Quiet；共享块由 GC 回收 |
+| DeleteObject / DeleteObjects | 逻辑删除；单对象支持 If-Match ETag／`*`，条件与删除原子执行；批量最多 1000 项，需有 `object.delete` 权限。指定版本的条目还需 `object.versions.delete`。失败条目单独返回，`Quiet` 只省略成功条目。共享块由 GC 回收 |
 | GetBucketVersioning / PutBucketVersioning | 默认关闭；首次启用保留已有对象的 null 版本。暂停后覆盖同一键的 null 版本，保留有编号的历史。 |
 | ListObjectVersions | 按键和版本列举正文及删除标记，支持前缀和分隔符。续页时原样传回 `NextKeyMarker` 和返回的 `NextVersionIdMarker`，即使已删除上一页的版本也能继续。读取、复制或永久删除历史版本时使用条目自身的 `VersionId`。 |
 | ListObjectsV2 | prefix/delimiter/start-after/continuation-token/encoding-type=url；max-keys 为 0～1000，C 排序，游标绑定桶和前缀 |

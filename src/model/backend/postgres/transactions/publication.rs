@@ -395,7 +395,7 @@ pub(in super::super) async fn change_object(pool: &PgPool, input: ObjectChange) 
     }
     permit.lock(&mut tx).await?;
     lock_object_bucket(&mut tx, input.bucket).await?;
-    let changed = change_object_in(
+    let changed = change_locked(
         &mut tx,
         input.bucket,
         &input.key,
@@ -419,7 +419,7 @@ async fn lock_object_bucket(tx: &mut Transaction<'_, Postgres>, bucket: Uuid) ->
     Ok(())
 }
 
-async fn change_object_in(
+pub(in super::super) async fn change_locked(
     tx: &mut Transaction<'_, Postgres>,
     bucket: Uuid,
     object_key: &str,
@@ -523,102 +523,116 @@ pub(in super::super) async fn change_node_objects(
         access_key: change.access.clone(),
         revision: change.credential_revision,
     };
-    let mut permit = Permit {
-        time_step: None,
-        principal,
-        resources: Default::default(),
-    };
-    if change.versioning.is_some() {
-        permit.add(bucket.id, Action::Settings);
-    }
-    if change.public.is_some() {
-        permit.add(bucket.id, Action::Acl);
-    }
-    let items = change.items();
-    for (key, version) in &items {
-        let _ = key;
-        if change.public.is_none() {
-            let action = if version.is_empty() {
-                Action::Delete
-            } else {
-                Action::DeleteVersion
-            };
-            if !permit
-                .resources
-                .get(&bucket.id)
-                .is_some_and(|v| v.contains(&action))
-            {
-                permit.add(bucket.id, action);
-            }
-        }
-    }
-    if items.is_empty() && change.versioning.is_none() {
-        permit.add(bucket.id, Action::Delete);
-    }
-    let if_match = change
-        .if_match
-        .as_ref()
-        .map(|value| s3s::dto::ETagCondition::parse_http_header(value.as_bytes()))
-        .transpose()?;
-    if matches!(if_match, Some(s3s::dto::ETagCondition::ETag(_))) {
-        permit.add(bucket.id, Action::Read);
-    }
-    permit.lock(&mut tx).await?;
-    lock_object_bucket(&mut tx, bucket.id).await?;
-    // All batches acquire object locks in the same order, including duplicate keys.
-    if let Some(mode) = change.versioning {
-        super::super::history::set_mode(&mut tx, bucket.id, Some(mode)).await?;
-    }
-    let mut outcome = Outcome::Applied;
-    let mut removed = Vec::new();
-    for (object_key, version) in items {
-        if !version.is_empty() {
-            if let Some(row) =
-                super::super::history::delete(&mut tx, bucket.id, &object_key, &version).await?
-            {
-                removed.push(row.into());
-            }
-            continue;
-        }
-        match change_object_in(
-            &mut tx,
-            bucket.id,
-            &object_key,
-            None,
-            change.public,
-            if_match.as_ref(),
+    let outcome = if change.batch_delete {
+        Outcome::DeletedBatch(
+            super::super::node_delete::apply(
+                &mut tx,
+                &principal,
+                bucket.id,
+                &change.keys,
+                &change.versions,
+            )
+            .await?,
         )
-        .await
-        {
-            Ok(_) => {
-                if change.public.is_none()
-                    && bucket.version_mode != 0
-                    && let Some(row) =
-                        queries::history::one(&mut tx, bucket.id, &object_key, None).await?
+    } else {
+        let mut permit = Permit {
+            time_step: None,
+            principal,
+            resources: Default::default(),
+        };
+        if change.versioning.is_some() {
+            permit.add(bucket.id, Action::Settings);
+        }
+        if change.public.is_some() {
+            permit.add(bucket.id, Action::Acl);
+        }
+        let items = change.items();
+        for (key, version) in &items {
+            let _ = key;
+            if change.public.is_none() {
+                let action = if version.is_empty() {
+                    Action::Delete
+                } else {
+                    Action::DeleteVersion
+                };
+                if !permit
+                    .resources
+                    .get(&bucket.id)
+                    .is_some_and(|v| v.contains(&action))
+                {
+                    permit.add(bucket.id, action);
+                }
+            }
+        }
+        if items.is_empty() && change.versioning.is_none() {
+            permit.add(bucket.id, Action::Delete);
+        }
+        let if_match = change
+            .if_match
+            .as_ref()
+            .map(|value| s3s::dto::ETagCondition::parse_http_header(value.as_bytes()))
+            .transpose()?;
+        if matches!(if_match, Some(s3s::dto::ETagCondition::ETag(_))) {
+            permit.add(bucket.id, Action::Read);
+        }
+        permit.lock(&mut tx).await?;
+        lock_object_bucket(&mut tx, bucket.id).await?;
+        // All batches acquire object locks in the same order, including duplicate keys.
+        if let Some(mode) = change.versioning {
+            super::super::history::set_mode(&mut tx, bucket.id, Some(mode)).await?;
+        }
+        let mut outcome = Outcome::Applied;
+        let mut removed = Vec::new();
+        for (object_key, version) in items {
+            if !version.is_empty() {
+                if let Some(row) =
+                    super::super::history::delete(&mut tx, bucket.id, &object_key, &version).await?
                 {
                     removed.push(row.into());
                 }
+                continue;
             }
-            Err(error)
-                if error
-                    .downcast_ref::<s3s::S3Error>()
-                    .is_some_and(|error| error.code() == &s3s::S3ErrorCode::NoSuchKey) =>
+            match change_locked(
+                &mut tx,
+                bucket.id,
+                &object_key,
+                None,
+                change.public,
+                if_match.as_ref(),
+            )
+            .await
             {
-                outcome = Outcome::NoSuchKey;
+                Ok(_) => {
+                    if change.public.is_none()
+                        && bucket.version_mode != 0
+                        && let Some(row) =
+                            queries::history::one(&mut tx, bucket.id, &object_key, None).await?
+                    {
+                        removed.push(row.into());
+                    }
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<s3s::S3Error>()
+                        .is_some_and(|error| error.code() == &s3s::S3ErrorCode::NoSuchKey) =>
+                {
+                    outcome = Outcome::NoSuchKey;
+                }
+                Err(error)
+                    if error.downcast_ref::<s3s::S3Error>().is_some_and(|error| {
+                        error.code() == &s3s::S3ErrorCode::PreconditionFailed
+                    }) =>
+                {
+                    outcome = Outcome::PreconditionFailed;
+                }
+                Err(error) => return Err(error),
             }
-            Err(error)
-                if error
-                    .downcast_ref::<s3s::S3Error>()
-                    .is_some_and(|error| error.code() == &s3s::S3ErrorCode::PreconditionFailed) =>
-            {
-                outcome = Outcome::PreconditionFailed;
-            }
-            Err(error) => return Err(error),
         }
-    }
-    if outcome == Outcome::Applied && !removed.is_empty() {
-        outcome = Outcome::Removed(removed);
-    }
+        if outcome == Outcome::Applied && !removed.is_empty() {
+            outcome = Outcome::Removed(removed);
+        }
+        outcome
+    };
     queries::save_node_object_change(node, input.operation, &hash, outcome.clone())
         .execute(&mut *tx)
         .await?;

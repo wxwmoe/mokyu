@@ -1246,6 +1246,7 @@ impl S3 for Gateway {
                 None,
                 vec![],
                 Some(mode),
+                false,
             )
             .await
             .map_err(delivery::error)?;

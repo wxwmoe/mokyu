@@ -30,8 +30,10 @@ impl Gateway {
                 i.if_match,
                 i.version_id.clone().into_iter().collect(),
                 None,
+                false,
             )
-            .await?;
+            .await?
+            .versions;
         Ok(S3Response::new(DeleteObjectOutput {
             version_id: rows.first().map(|r| r.version_id.clone()).or(i.version_id),
             delete_marker: rows.first().and_then(|r| r.marker.then_some(true)),
@@ -52,62 +54,41 @@ impl Gateway {
             .credentials
             .as_ref()
             .ok_or_else(|| s3s::s3_error!(AccessDenied))?;
-        let mut keys = Vec::new();
-        let mut ids = Vec::new();
-        let mut errors = Vec::new();
-        for object in i.delete.objects {
-            if object.e_tag.is_some()
-                || object.size.is_some()
-                || object.last_modified_time.is_some()
-            {
-                errors.push(Error {
-                    key: Some(object.key),
-                    code: Some("NotImplemented".into()),
-                    ..Default::default()
-                });
-            } else {
-                keys.push(object.key);
-                ids.push(object.version_id.unwrap_or_default());
-            }
-        }
-        let rows = prepared()?
+        let objects = i.delete.objects;
+        let (keys, versions): (Vec<_>, Vec<_>) = objects
+            .iter()
+            .filter(|o| gateway::delete_item_error(o).is_none())
+            .map(|o| (o.key.clone(), o.version_id.clone().unwrap_or_default()))
+            .unzip();
+        let count = keys.len();
+        let reply = prepared()?
             .change(
                 &self.reads,
                 &access.access_key,
                 &i.bucket,
-                keys.clone(),
+                keys,
                 None,
                 None,
-                ids.clone(),
+                versions,
                 None,
+                true,
             )
             .await?;
-        let deleted = if i.delete.quiet == Some(true) {
-            vec![]
-        } else {
-            keys.into_iter()
-                .zip(ids)
-                .map(|(key, id)| {
-                    let row = rows
-                        .iter()
-                        .find(|r| r.key == key && (id.is_empty() || r.version_id == id));
-                    DeletedObject {
-                        version_id: (!id.is_empty()).then_some(id),
-                        delete_marker: row.and_then(|r| r.marker.then_some(true)),
-                        delete_marker_version_id: row
-                            .filter(|r| r.marker)
-                            .map(|r| r.version_id.clone()),
-                        key: Some(key),
-                        ..Default::default()
-                    }
-                })
-                .collect()
-        };
-        Ok(S3Response::new(DeleteObjectsOutput {
-            deleted: Some(deleted),
-            errors: Some(errors),
-            ..Default::default()
-        }))
+        ensure!(
+            reply.items.len() == count,
+            "incomplete batch delete receipt"
+        );
+        gateway::batch_delete_reply(
+            objects,
+            i.delete.quiet == Some(true),
+            reply
+                .items
+                .into_iter()
+                .map(|item| crate::model::node_object::DeleteItem {
+                    marker: item.marker,
+                    error: item.error,
+                }),
+        )
     }
 
     pub(super) async fn set_acl(
@@ -135,6 +116,7 @@ impl Gateway {
                 None,
                 Vec::new(),
                 None,
+                false,
             )
             .await?;
         Ok(S3Response::new(PutObjectAclOutput::default()))

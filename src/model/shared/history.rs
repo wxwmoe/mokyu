@@ -220,6 +220,22 @@ impl History for Backend {
         tx.commit().await?;
         Ok(result)
     }
+    async fn delete_batch(
+        &self,
+        principal: &Principal,
+        bucket: Uuid,
+        keys: &[String],
+        versions: &[String],
+    ) -> Result<Vec<crate::model::node_object::DeleteItem>> {
+        ensure!(
+            keys.len() == versions.len() && keys.len() <= 1000,
+            "invalid delete batch"
+        );
+        let mut tx = q::begin(self, true).await?;
+        let items = super::node_delete::apply(&mut tx, principal, bucket, keys, versions).await?;
+        tx.commit().await?;
+        Ok(items)
+    }
     async fn delete_version(
         &self,
         authority: &Permit,

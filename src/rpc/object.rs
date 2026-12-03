@@ -13,6 +13,7 @@ pub(super) fn change(input: wire::ChangeObjectsRequest) -> Result<node_object::R
         run: read::run(input.run)?,
         operation: super::uuid(&input.operation_id)?,
         change: node_object::Change {
+            batch_delete: input.batch_delete,
             access: input.access_key,
             credential_revision: input
                 .credential_revision
@@ -37,6 +38,16 @@ pub(super) fn change(input: wire::ChangeObjectsRequest) -> Result<node_object::R
 
 pub(super) fn reply(outcome: node_object::Outcome) -> wire::ChangeObjectsReply {
     wire::ChangeObjectsReply {
+        items: match &outcome {
+            node_object::Outcome::DeletedBatch(items) => items
+                .iter()
+                .map(|item| wire::DeleteItem {
+                    marker: item.marker.clone(),
+                    error: item.error.clone(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
         versions: match &outcome {
             node_object::Outcome::Removed(rows) => rows
                 .iter()
@@ -49,9 +60,9 @@ pub(super) fn reply(outcome: node_object::Outcome) -> wire::ChangeObjectsReply {
             _ => Vec::new(),
         },
         outcome: match outcome {
-            node_object::Outcome::Removed(_) | node_object::Outcome::Applied => {
-                wire::ObjectChangeOutcome::Applied
-            }
+            node_object::Outcome::DeletedBatch(_)
+            | node_object::Outcome::Removed(_)
+            | node_object::Outcome::Applied => wire::ObjectChangeOutcome::Applied,
             node_object::Outcome::NoSuchKey => wire::ObjectChangeOutcome::ObjectChangeNoSuchKey,
             node_object::Outcome::PreconditionFailed => {
                 wire::ObjectChangeOutcome::ObjectChangePreconditionFailed

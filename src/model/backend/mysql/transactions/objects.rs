@@ -176,42 +176,60 @@ pub(in super::super) async fn change_object_in(
         permit.add(input.bucket, Action::Read);
     }
     lock_media_scope(tx, &permit).await?;
-    super::super::transactions::redundancy::writable(tx, input.bucket, &input.key, None).await?;
-    let old = queries::lock_object_version(input.bucket, &input.key)
+    change_locked(
+        tx,
+        input.bucket,
+        &input.key,
+        input.expected,
+        input.public,
+        input.if_match.as_ref(),
+    )
+    .await
+}
+
+pub(in super::super) async fn change_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+    bucket: Uuid,
+    key: &str,
+    expected: Option<Id>,
+    public: Option<bool>,
+    if_match: Option<&s3s::dto::ETagCondition>,
+) -> Result<bool> {
+    super::super::transactions::redundancy::writable(tx, bucket, key, None).await?;
+    let old = queries::lock_object_version(bucket, key)
         .fetch_optional(&mut **tx)
         .await?
         .and_then(|r| r.0);
     ensure!(
-        input.expected.is_none() || input.expected == old,
+        expected.is_none() || expected == old,
         s3s::s3_error!(PreconditionFailed)
     );
-    if let Some(condition) = input.if_match.as_ref() {
+    if let Some(condition) = if_match {
         let etag = match old {
             Some(id) => Some(queries::stream_size_etag(id).fetch_one(&mut **tx).await?.1),
             None => None,
         };
         crate::model::check_write_conditions(etag.as_deref(), Some(condition), None)?;
     }
-    if let Some(public) = input.public {
+    if let Some(public) = public {
         let id = old.ok_or_else(|| s3s::s3_error!(NoSuchKey))?;
         queries::set_stream_public(id, public)
             .execute(&mut **tx)
             .await?;
-        queries::set_catalog_public(input.bucket, &input.key, public)
+        queries::set_catalog_public(bucket, key, public)
             .execute(&mut **tx)
             .await?;
         complete_media_operation(tx, Some(id)).await?;
         return Ok(false);
     }
     if let Ok(step) = crate::model::time_recovery::REMOVE.try_with(Clone::clone) {
-        super::super::time_recovery::applied(tx, &step, input.bucket, &input.key, old, true)
-            .await?;
+        super::super::time_recovery::applied(tx, &step, bucket, key, old, true).await?;
     }
-    remove_object_reference(tx, input.bucket, &input.key, old).await?;
+    remove_object_reference(tx, bucket, key, old).await?;
     if let Some(id) = old {
         queries::retire_stream(id).execute(&mut **tx).await?;
     }
-    queries::history::deleted(tx, input.bucket, &input.key, old.is_none()).await?;
+    queries::history::deleted(tx, bucket, key, old.is_none()).await?;
     complete_media_operation(tx, None).await?;
     Ok(true)
 }

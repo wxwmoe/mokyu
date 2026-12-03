@@ -623,12 +623,16 @@ message ChangeObjectsRequest {
   optional string if_match = 8;
   repeated string versions = 9;
   optional int32 versioning = 10;
+  bool batch_delete = 11;
 }
 
 message ChangeObjectsReply {
   ObjectChangeOutcome outcome = 1;
   repeated RemovedVersion versions = 2;
+  repeated DeleteItem items = 3;
 }
+
+message DeleteItem { optional string marker = 1; optional string error = 2; }
 
 message RemovedVersion { string key = 1; string version_id = 2; bool marker = 3; }
 

@@ -1,4 +1,4 @@
--- Generated from the complete postgres migration chain through 20261202104800.
+-- Generated from the complete postgres migration chain through 20261204010318.
 -- Do not edit directly. The initializer owns deployment metadata and migration history.
 
 SET LOCAL check_function_bodies = false;
@@ -2032,7 +2032,7 @@ CREATE TABLE public.node_object_changes (
     request_hash bytea NOT NULL,
     outcome jsonb NOT NULL,
     created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
-    CONSTRAINT node_object_changes_outcome_check CHECK ((outcome = ANY (ARRAY['"applied"'::jsonb, '"no_such_key"'::jsonb, '"precondition_failed"'::jsonb]))),
+    CONSTRAINT node_object_changes_outcome_check CHECK (((outcome = ANY (ARRAY['"applied"'::jsonb, '"no_such_key"'::jsonb, '"precondition_failed"'::jsonb])) OR ((outcome ? 'removed'::text) AND ((outcome - 'removed'::text) = '{}'::jsonb) AND (jsonb_typeof((outcome -> 'removed'::text)) = 'array'::text)) OR ((outcome ? 'deleted_batch'::text) AND ((outcome - 'deleted_batch'::text) = '{}'::jsonb) AND (jsonb_typeof((outcome -> 'deleted_batch'::text)) = 'array'::text)))),
     CONSTRAINT node_object_changes_request_hash_check CHECK ((octet_length(request_hash) = 32))
 );
 

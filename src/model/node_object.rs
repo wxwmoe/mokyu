@@ -7,6 +7,8 @@ pub(crate) const REQUEST_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Change {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub batch_delete: bool,
     pub access: String,
     pub credential_revision: i64,
     pub bucket: String,
@@ -54,6 +56,11 @@ impl Change {
                             .versions
                             .iter()
                             .all(|v| v.is_empty() || super::history::valid_id(v)))
+                && (!self.batch_delete
+                    || (self.public.is_none()
+                        && self.if_match.is_none()
+                        && self.versioning.is_none()
+                        && self.keys.len() == self.versions.len()))
                 && self.keys.len() <= 1000
                 && self.keys.iter().all(|key| name(key, 1024))
                 && (self.public.is_none() || self.keys.len() == 1)
@@ -101,8 +108,15 @@ impl From<super::history::Version> for Removed {
 pub(crate) enum Outcome {
     Applied,
     Removed(Vec<Removed>),
+    DeletedBatch(Vec<DeleteItem>),
     NoSuchKey,
     PreconditionFailed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeleteItem {
+    pub marker: Option<String>,
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
@@ -112,6 +126,7 @@ mod tests {
     #[test]
     fn changes_bind_order_authority_and_acl_with_bounded_keys() -> Result<()> {
         let mut change = Change {
+            batch_delete: false,
             access: "writer".into(),
             credential_revision: 1,
             bucket: "bucket".into(),

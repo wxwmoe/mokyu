@@ -94,7 +94,8 @@ impl Request {
         if_match: Option<s3s::dto::ETagCondition>,
         versions: Vec<String>,
         versioning: Option<i32>,
-    ) -> Result<Vec<wire::RemovedVersion>> {
+        batch_delete: bool,
+    ) -> Result<wire::ChangeObjectsReply> {
         let credential = self.authorize(access, bucket)?;
         let resolved: crate::app::Bucket = self.material(
             self.reply
@@ -112,6 +113,7 @@ impl Request {
             .change_objects(wire::ChangeObjectsRequest {
                 run: Some(self.run.run.clone()),
                 operation_id: uuid::Uuid::now_v7().to_string(),
+                batch_delete,
                 access_key: access.to_owned(),
                 credential_revision: Some(credential.revision as u64),
                 bucket: bucket.to_owned(),
@@ -129,7 +131,7 @@ impl Request {
             .await?;
         self.check()?;
         match wire::ObjectChangeOutcome::try_from(reply.outcome)? {
-            wire::ObjectChangeOutcome::Applied => Ok(reply.versions),
+            wire::ObjectChangeOutcome::Applied => Ok(reply),
             wire::ObjectChangeOutcome::ObjectChangeNoSuchKey => {
                 Err(s3s::s3_error!(NoSuchKey).into())
             }

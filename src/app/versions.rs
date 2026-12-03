@@ -68,6 +68,32 @@ impl App {
             .await?;
         self.publish(id, (bucket, key), None, None).await
     }
+    pub(crate) async fn delete_batch(
+        &self,
+        permit: &Permit,
+        bucket: Uuid,
+        keys: &[String],
+        versions: &[String],
+    ) -> Result<Vec<crate::model::node_object::DeleteItem>> {
+        self.writable()?;
+        let _coord = self.coord.lock().await;
+        self.writable()?;
+        let clustered = self.deployment_mode() == "single_control";
+        let _changes: Vec<_> = keys
+            .iter()
+            .map(|key| self.public_reads.object_change(bucket, key, clustered))
+            .collect();
+        let items = self
+            .objects
+            .delete_batch(&permit.principal, bucket, keys, versions)
+            .await?;
+        self.wake_gc.notify_one();
+        self.wake_local_journal.notify_waiters();
+        if clustered {
+            self.notifications.committed();
+        }
+        Ok(items)
+    }
     pub(crate) async fn history_delete(
         &self,
         permit: &Permit,

@@ -1,6 +1,8 @@
 use queries::storage_recovery::begin as begin_recovery;
 #[path = "../../shared/history.rs"]
 mod history;
+#[path = "../../shared/node/delete.rs"]
+mod node_delete;
 #[path = "../../shared/node_handoff.rs"]
 mod node_handoff;
 #[path = "../../shared/node/rotation.rs"]

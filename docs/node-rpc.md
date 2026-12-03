@@ -60,7 +60,7 @@ storage 在直连端口提供以下物理操作。节点身份和操作授权分
 | `NodeReads/ReportRead` | Unary；报告当前读取窗口内最多 16 个来源段，请求持久后端复核，仅允许 data |
 | `NodeSessions/NodeSession` | 双向流；首条必须为 Hello，Welcome 包含 control 实例 ID；Ping/Pong 检查连接，Pulse 维护运行权和资源，Notice 传递提示或缓存失效批次，Receipt 确认已应用的失效 |
 | `NodeWrites/BeginWrite` | Unary；校验权限、创建写入上下文与租约并预留配额，返回存储材料；仅允许 data |
-| `NodeObjects/ChangeObjects` | Unary；批量删除对象或修改单个对象的 canned ACL，持久保存操作结果；仅允许 data |
+| `NodeObjects/ChangeObjects` | data 删除对象、修改单个对象的 canned ACL 或设置桶版本模式，control 持久保存操作回执 |
 | `NodeWrites/PrepareChunks` | Unary；批量领取或复用区块，保存上传目标与编码参数，返回所需存储、密钥及上传许可 |
 | `NodeWrites/CommitChunks` | Unary；确认整批上传完成并建立引用，可按批次乱序完成 |
 | `NodeWrites/PrepareRaw` | Unary；校验完整文件身份、预留配额、查询去重并分配物理身份；远端上传另取得许可 |
@@ -167,7 +167,9 @@ PrepareRequest 请求最多 128 KiB；`include` 从 `S3_CREDENTIAL`、`BUCKET`�
 
 `query.object_acl` 使用 `object.read` 权限，随签名材料一次返回对象的公开标志，不获取正文映射或存储凭据。GetObjectAcl 在签名验证后输出所有者与 canned ACL，缺失对象也等签名验证后报告。
 
-ChangeObjects 在入站签名验证后执行，携带相同凭据修订、桶、操作 ID、最多 1000 个对象键和可选的 `public_read`。省略 `public_read` 表示删除；设置时必须只有一个键，要求 `object.acl` 权限。删除要求 `object.delete` 权限；单键删除可传 `if_match`，指定 ETag 时还要求 `object.read`，`*` 只要求删除权限。条件与删除在同一事务内执行，成功和条件失败均保存幂等结果。键最多 1024 字节，请求最多 2 MiB。control 在一个短事务内重新校验授权、桶状态、维护状态和运行权，按键排序获取锁并提交全部有效删除；S3 DeleteObjects 的不支持字段仍逐项报告，Quiet 只省略成功项。删除只退役引用，物理回收继续遵守读租约和其他引用保护。
+签名验证通过后，data 在 `ChangeObjects` 中发送凭据修订、桶和操作 ID。设置 `public_read` 时只能提交一个键，并且需要 `object.acl` 权限。单键删除支持 `if_match`。指定 ETag 还需要 `object.read` 权限，使用 `*` 时只需相应的删除权限。control 在同一事务中检查条件、执行删除并记录结果，重试可取回原回执。
+
+S3 `DeleteObjects` 使用 `batch_delete`。每次最多提交 1000 项，每个键最多 1024 字节，整个 RPC 最多 2 MiB。control 在事务内复核 `object.delete` 权限、桶状态和节点运行权。指定版本的条目还需 `object.versions.delete` 权限，缺少此权限的条目返回 `AccessDenied`，同批普通删除仍可成功。control 按键排序加锁，同一个键的操作保留请求顺序。回执中的 `items` 与提交的条目一一对应，记录生成或删除的标记版本及各项错误。data 将这些回执与参数校验错误按原顺序对应到 S3 响应。`Quiet` 只省略成功项。物理回收仍需等待读租约和其他引用释放。
 
 对象变更回执绑定节点、凭据代次、UUIDv7 操作 ID 和完整参数哈希，包括 ACL 的缺失对象结果。响应丢失后重试原操作只返回已保存结果，不影响随后覆盖的对象；参数变化被拒绝。首次调用的时间窗口为过去 15 分钟至未来 30 秒，回执至少保留一天；清理后旧操作不会重新执行。节点变更期间使对应对象及别名的本地公共快照失效，其他节点继续遵守已有缓存有效期。
 

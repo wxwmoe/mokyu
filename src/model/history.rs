@@ -163,6 +163,13 @@ pub(crate) trait History: Send + Sync {
         bucket: Uuid,
         filter: RetentionFilter,
     ) -> Result<RetentionPreview>;
+    async fn delete_batch(
+        &self,
+        principal: &crate::authorization::Principal,
+        bucket: Uuid,
+        keys: &[String],
+        versions: &[String],
+    ) -> Result<Vec<super::node_object::DeleteItem>>;
     async fn delete_version(
         &self,
         authority: &Permit,

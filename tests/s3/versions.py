@@ -50,6 +50,19 @@ try:
     replay = client.complete_multipart_upload(**target, UploadId=upload, MultipartUpload=manifest)
     assert completed["VersionId"] == replay["VersionId"] == client.head_object(**target)["VersionId"]
     assert completed["VersionId"] != restored["VersionId"]
+    removed = client.delete_objects(Bucket=bucket, Delete={"Objects": [
+        {"Key": key}, {"Key": key}, {"Key": key, "VersionId": first}, {"Key": key, "VersionId": first},
+    ]})
+    entries = removed["Deleted"]
+    assert len(entries) == 4 and not removed.get("Errors"), removed
+    assert all(row["DeleteMarker"] for row in entries[:2])
+    assert entries[0]["DeleteMarkerVersionId"] != entries[1]["DeleteMarkerVersionId"]
+    assert all(row["VersionId"] == first and not row.get("DeleteMarker") for row in entries[2:])
+    quiet = client.delete_objects(Bucket=bucket, Delete={"Quiet": True, "Objects": [
+        {"Key": key, "VersionId": "invalid"}, {"Key": key},
+    ]})
+    assert not quiet.get("Deleted") and len(quiet["Errors"]) == 1, quiet
+    assert quiet["Errors"][0]["Code"] == "InvalidArgument" and quiet["Errors"][0]["VersionId"] == "invalid"
 finally:
     rows = client.list_object_versions(Bucket=bucket, Prefix=key)
     for row in rows.get("Versions", []) + rows.get("DeleteMarkers", []):

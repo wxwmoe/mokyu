@@ -17,6 +17,8 @@ mod migration;
 mod mirroring_transactions;
 #[path = "../../shared/node/native_parts.rs"]
 mod native_parts;
+#[path = "../../shared/node/delete.rs"]
+mod node_delete;
 #[path = "../../shared/node/files.rs"]
 mod node_files;
 #[path = "../../shared/node_handoff.rs"]

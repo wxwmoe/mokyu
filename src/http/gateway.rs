@@ -47,6 +47,66 @@ impl Gateway {
         self.0.bucket(name, false).await
     }
 }
+pub(super) fn delete_item_error(object: &ObjectIdentifier) -> Option<&'static str> {
+    if object.e_tag.is_some() || object.size.is_some() || object.last_modified_time.is_some() {
+        return Some("NotImplemented");
+    }
+    if object.key.is_empty()
+        || object.key.len() > 1024
+        || object.key.contains('\0')
+        || object
+            .version_id
+            .as_ref()
+            .is_some_and(|id| !crate::model::history::valid_id(id))
+    {
+        return Some("InvalidArgument");
+    }
+    None
+}
+
+pub(super) fn batch_delete_reply(
+    objects: Vec<ObjectIdentifier>,
+    quiet: bool,
+    mut items: impl Iterator<Item = crate::model::node_object::DeleteItem>,
+) -> Result<S3Response<DeleteObjectsOutput>> {
+    let mut deleted = Vec::new();
+    let mut errors = Vec::new();
+    for object in objects {
+        if let Some(code) = delete_item_error(&object) {
+            errors.push(Error {
+                key: Some(object.key),
+                version_id: object.version_id,
+                code: Some(code.into()),
+                ..Default::default()
+            });
+            continue;
+        }
+        let item = items.next().context("missing batch delete receipt")?;
+        if let Some(error) = item.error {
+            errors.push(Error {
+                key: Some(object.key),
+                version_id: object.version_id,
+                code: Some(error),
+                message: Some("delete failed".into()),
+                ..Default::default()
+            });
+        } else if !quiet {
+            deleted.push(DeletedObject {
+                key: Some(object.key),
+                version_id: object.version_id,
+                delete_marker: item.marker.as_ref().map(|_| true),
+                delete_marker_version_id: item.marker,
+                ..Default::default()
+            });
+        }
+    }
+    Ok(S3Response::new(DeleteObjectsOutput {
+        deleted: Some(deleted),
+        errors: Some(errors),
+        ..Default::default()
+    }))
+}
+
 pub fn stamp(t: DateTime<Utc>) -> Timestamp {
     Timestamp::from(std::time::SystemTime::from(
         DateTime::from_timestamp(t.timestamp(), 0).unwrap(),
@@ -888,54 +948,46 @@ impl S3 for Gateway {
             if i.delete.objects.len() > 1000 {
                 return Err(s3_error!(InvalidArgument).into());
             }
-            let mut deleted = Vec::new();
-            let mut errors = Vec::new();
-            for o in i.delete.objects {
-                if o.e_tag.is_some() || o.size.is_some() || o.last_modified_time.is_some() {
-                    errors.push(Error {
-                        key: Some(o.key),
-                        code: Some("NotImplemented".into()),
-                        ..Default::default()
-                    });
-                    continue;
-                }
-                match self
+            let objects = i.delete.objects;
+            let (keys, versions): (Vec<_>, Vec<_>) = objects
+                .iter()
+                .filter(|o| delete_item_error(o).is_none())
+                .map(|o| (o.key.clone(), o.version_id.clone().unwrap_or_default()))
+                .unzip();
+            use crate::model::node_object::DeleteItem;
+            let mut items = Vec::with_capacity(keys.len());
+            if let [key] = &keys[..] {
+                let version = (!versions[0].is_empty()).then_some(versions[0].as_str());
+                let item = match self
                     .0
-                    .history_delete(&authority, b.id, &o.key, o.version_id.as_deref(), None)
+                    .history_delete(&authority, b.id, key, version, None)
                     .await
                 {
-                    Ok(row) => {
-                        if i.delete.quiet != Some(true) {
-                            deleted.push(DeletedObject {
-                                delete_marker: row
-                                    .as_ref()
-                                    .and_then(|r| r.stream.is_none().then_some(true)),
-                                delete_marker_version_id: row
-                                    .as_ref()
-                                    .filter(|r| r.stream.is_none())
-                                    .map(|r| r.version_id.clone()),
-                                version_id: o.version_id,
-                                key: Some(o.key),
-                                ..Default::default()
-                            });
+                    Ok(row) => DeleteItem {
+                        marker: row.filter(|r| r.stream.is_none()).map(|r| r.version_id),
+                        error: None,
+                    },
+                    Err(e) => DeleteItem {
+                        marker: None,
+                        error: Some(internal(e).code().as_str().into()),
+                    },
+                };
+                items.push(item);
+            } else {
+                for (keys, versions) in keys.chunks(64).zip(versions.chunks(64)) {
+                    match self.0.delete_batch(&authority, b.id, keys, versions).await {
+                        Ok(batch) => items.extend(batch),
+                        Err(e) => {
+                            let item = DeleteItem {
+                                marker: None,
+                                error: Some(internal(e).code().as_str().into()),
+                            };
+                            items.extend(std::iter::repeat_n(item, keys.len()));
                         }
-                    }
-                    Err(e) => {
-                        let e = internal(e);
-                        errors.push(Error {
-                            key: Some(o.key),
-                            code: Some(e.code().as_str().into()),
-                            message: Some("delete failed".into()),
-                            ..Default::default()
-                        });
                     }
                 }
             }
-            Ok(S3Response::new(DeleteObjectsOutput {
-                deleted: Some(deleted),
-                errors: Some(errors),
-                ..Default::default()
-            }))
+            batch_delete_reply(objects, i.delete.quiet == Some(true), items.into_iter())
         }
         .await
         .map_err(internal)
