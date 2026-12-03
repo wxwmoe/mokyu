@@ -56,7 +56,8 @@ pub(in super::super) fn seed_history_mode(bucket: Uuid) -> Statement<'static> {
     sqlx::query("INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes,history_subject) SELECT st.block_key_id IS NOT NULL,j.bucket_id,j.last_seq+1,j.generation,'put','~m',NULL,NULL,JSON_OBJECT('size',0,'etag','','metadata',JSON_OBJECT(),'checksums',JSON_OBJECT(),'payload','chunks','modified_us',0,'history',JSON_OBJECT('mode',b.version_mode)),TRUE FROM journal_buckets j JOIN storages st ON st.id=j.storage_id JOIN buckets b ON b.id=j.bucket_id WHERE b.version_mode<>0 AND b.id=?").bind(bucket)
 }
 pub(in super::super) fn seed_history(bucket: Uuid) -> Statement<'static> {
-    sqlx::query("INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes,history_subject) SELECT st.block_key_id IS NOT NULL,j.bucket_id,j.last_seq+ROW_NUMBER() OVER (ORDER BY v.object_key,v.seq),j.generation,'put',CONCAT('~h/',v.version_id,'/',v.object_key),v.stream_id,s.payload_revision,JSON_OBJECT('size',COALESCE(s.size,0),'etag',COALESCE(s.etag,''),'metadata',COALESCE(JSON_EXTRACT(s.metadata,'$'),JSON_OBJECT()),'checksums',COALESCE(JSON_EXTRACT(s.checksums,'$'),JSON_OBJECT()),'payload',COALESCE(s.payload_type,'chunks'),'modified_us',v.modified_us,'history',JSON_OBJECT('order',v.seq,'time',v.modified_us,'marker',CASE WHEN v.stream_id IS NULL THEN 1 ELSE 0 END)),TRUE FROM journal_buckets j JOIN storages st ON st.id=j.storage_id JOIN object_versions v ON v.bucket_id=j.bucket_id LEFT JOIN streams s ON s.id=v.stream_id WHERE j.bucket_id=?").bind(bucket)
+    // Group the window input explicitly for MariaDB 10.6 with ONLY_FULL_GROUP_BY.
+    sqlx::query("INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes,history_subject) SELECT st.block_key_id IS NOT NULL,j.bucket_id,j.last_seq+v.rn,j.generation,'put',CONCAT('~h/',v.version_id,'/',v.object_key),v.stream_id,s.payload_revision,JSON_OBJECT('size',COALESCE(s.size,0),'etag',COALESCE(s.etag,''),'metadata',COALESCE(JSON_EXTRACT(s.metadata,'$'),JSON_OBJECT()),'checksums',COALESCE(JSON_EXTRACT(s.checksums,'$'),JSON_OBJECT()),'payload',COALESCE(s.payload_type,'chunks'),'modified_us',v.modified_us,'history',JSON_OBJECT('order',v.seq,'time',v.modified_us,'marker',CASE WHEN v.stream_id IS NULL THEN 1 ELSE 0 END)),TRUE FROM journal_buckets j JOIN storages st ON st.id=j.storage_id JOIN (SELECT bucket_id,object_key,seq,version_id,stream_id,modified_us,ROW_NUMBER() OVER (ORDER BY object_key,seq) AS rn FROM object_versions WHERE bucket_id=? GROUP BY bucket_id,object_key,seq,version_id,stream_id,modified_us) v ON v.bucket_id=j.bucket_id LEFT JOIN streams s ON s.id=v.stream_id").bind(bucket)
 }
 pub(in super::super) fn advanced_history(n: i64, b: Uuid) -> Statement<'static> {
     sqlx::query("UPDATE journal_buckets SET last_seq=last_seq+? WHERE bucket_id=?")
@@ -560,8 +561,24 @@ impl JournalStore for Backend {
         policy
             .validate(state.local || native)
             .map_err(|e| s3s::s3_error!(InvalidArgument, "{e}"))?;
-        let changed = sqlx::query("UPDATE journal_stores SET policy=CASE WHEN open_file IS NULL AND allocated_seq=emitted_seq AND NOT EXISTS(SELECT 1 FROM journal_files f WHERE f.storage_id=journal_stores.storage_id AND f.state='sealed') THEN ? ELSE policy END,pending_policy=CASE WHEN open_file IS NULL AND allocated_seq=emitted_seq AND NOT EXISTS(SELECT 1 FROM journal_files f WHERE f.storage_id=journal_stores.storage_id AND f.state='sealed') THEN NULL ELSE ? END,flush_requested=CASE WHEN open_file IS NOT NULL OR allocated_seq>emitted_seq THEN TRUE ELSE flush_requested END,revision=revision+1 WHERE storage_id=? AND revision=?")
-            .bind(sqlx::types::Json(policy)).bind(sqlx::types::Json(policy)).bind(storage).bind(revision).execute(&mut *tx).await?.rows_affected();
+        let changed = sqlx::query(
+            "UPDATE journal_stores SET
+             policy=CASE WHEN open_file IS NULL AND allocated_seq=emitted_seq AND NOT EXISTS(
+                 SELECT 1 FROM journal_files f WHERE f.storage_id=journal_stores.storage_id AND f.state='sealed'
+             ) THEN CONVERT(? USING utf8mb4) ELSE policy END,
+             pending_policy=CASE WHEN open_file IS NULL AND allocated_seq=emitted_seq AND NOT EXISTS(
+                 SELECT 1 FROM journal_files f WHERE f.storage_id=journal_stores.storage_id AND f.state='sealed'
+             ) THEN NULL ELSE CONVERT(? USING utf8mb4) END,
+             flush_requested=CASE WHEN open_file IS NOT NULL OR allocated_seq>emitted_seq THEN TRUE ELSE flush_requested END,
+             revision=revision+1 WHERE storage_id=? AND revision=?",
+        )
+        .bind(sqlx::types::Json(policy))
+        .bind(sqlx::types::Json(policy))
+        .bind(storage)
+        .bind(revision)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         anyhow::ensure!(
             changed == 1,
             s3s::s3_error!(PreconditionFailed, "journal policy revision changed")
@@ -602,5 +619,5 @@ pub(in super::super) fn seed_time_window(bucket: Uuid) -> Statement<'static> {
     sqlx::query("INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes,history_subject) SELECT st.block_key_id IS NOT NULL,j.bucket_id,j.last_seq+1,j.generation,'put','~w',NULL,NULL,JSON_OBJECT('size',0,'etag','','metadata',JSON_OBJECT(),'checksums',JSON_OBJECT(),'payload','chunks','modified_us',0,'history',JSON_OBJECT('seconds',b.seconds,'floor',b.floor_us,'gaps',JSON_EXTRACT(b.gaps,'$'))),TRUE FROM journal_buckets j JOIN storages st ON st.id=j.storage_id JOIN bucket_time_windows b ON b.bucket_id=j.bucket_id WHERE b.bucket_id=?").bind(bucket)
 }
 pub(in super::super) fn seed_time_points(bucket: Uuid) -> Statement<'static> {
-    sqlx::query("INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes,history_subject) SELECT st.block_key_id IS NOT NULL,j.bucket_id,j.last_seq+ROW_NUMBER() OVER (ORDER BY v.object_key,v.seq),j.generation,'put',CONCAT('~t/',v.seq,'/',v.object_key),v.stream_id,s.payload_revision,JSON_OBJECT('size',COALESCE(s.size,0),'etag',COALESCE(s.etag,''),'metadata',COALESCE(JSON_EXTRACT(s.metadata,'$'),JSON_OBJECT()),'checksums',COALESCE(JSON_EXTRACT(s.checksums,'$'),JSON_OBJECT()),'payload',COALESCE(s.payload_type,'chunks'),'modified_us',v.seen_us,'history',JSON_OBJECT('tick',v.seq,'time',v.seen_us,'marker',CASE WHEN v.stream_id IS NULL THEN 1 ELSE 0 END)),TRUE FROM journal_buckets j JOIN storages st ON st.id=j.storage_id JOIN object_time_points v ON v.bucket_id=j.bucket_id LEFT JOIN streams s ON s.id=v.stream_id WHERE j.bucket_id=?").bind(bucket)
+    sqlx::query("INSERT INTO journal_entries(encrypt_frames,bucket_id,seq,generation,operation,object_key,stream_id,payload_revision,attributes,history_subject) SELECT st.block_key_id IS NOT NULL,j.bucket_id,j.last_seq+v.rn,j.generation,'put',CONCAT('~t/',v.seq,'/',v.object_key),v.stream_id,s.payload_revision,JSON_OBJECT('size',COALESCE(s.size,0),'etag',COALESCE(s.etag,''),'metadata',COALESCE(JSON_EXTRACT(s.metadata,'$'),JSON_OBJECT()),'checksums',COALESCE(JSON_EXTRACT(s.checksums,'$'),JSON_OBJECT()),'payload',COALESCE(s.payload_type,'chunks'),'modified_us',v.seen_us,'history',JSON_OBJECT('tick',v.seq,'time',v.seen_us,'marker',CASE WHEN v.stream_id IS NULL THEN 1 ELSE 0 END)),TRUE FROM journal_buckets j JOIN storages st ON st.id=j.storage_id JOIN (SELECT bucket_id,object_key,seq,stream_id,seen_us,ROW_NUMBER() OVER (ORDER BY object_key,seq) AS rn FROM object_time_points WHERE bucket_id=? GROUP BY bucket_id,object_key,seq,stream_id,seen_us) v ON v.bucket_id=j.bucket_id LEFT JOIN streams s ON s.id=v.stream_id").bind(bucket)
 }
