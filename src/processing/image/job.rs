@@ -41,8 +41,11 @@ pub(crate) async fn recover(disk: &Arc<Disk>, deferred: &super::cache::Deferred)
         {
             if let Err(error) = tokio::fs::remove_dir_all(file.path()).await {
                 let bytes = super::cache::remaining(&file.path()).await;
-                disk.account_existing(crate::storage::Area::Images, bytes);
-                super::cache::deferred(&mut deferred.lock().unwrap(), file.path(), bytes);
+                let mut pending = deferred.lock().unwrap();
+                if !pending.iter().any(|(path, _)| path == &file.path()) {
+                    disk.account_existing(crate::storage::Area::Images, bytes);
+                    super::cache::deferred(&mut pending, file.path(), bytes);
+                }
                 tracing::warn!(%error, "image workspace cleanup deferred");
             }
         }
@@ -193,6 +196,17 @@ fn key(source: &str, rule: &Pipeline) -> Result<String> {
     .to_hex()
     .to_string())
 }
+fn omit_still_frame(rule: &mut Pipeline) -> bool {
+    let mut changed = false;
+    for stage in &mut rule.stages {
+        let count = stage.operations.len();
+        stage
+            .operations
+            .retain(|op| !matches!(op, super::Operation::Frame { index: 0 }));
+        changed |= stage.operations.len() != count;
+    }
+    changed
+}
 fn resolve(rule: &Pipeline, source: &Source, accept: Option<&str>) -> Result<Pipeline> {
     let mut fixed = rule.clone();
     if fixed.format() == Format::Auto {
@@ -209,23 +223,33 @@ fn resolve(rule: &Pipeline, source: &Source, accept: Option<&str>) -> Result<Pip
         )?;
     }
     if source.frames == 1 {
-        for stage in &mut fixed.stages {
-            stage
-                .operations
-                .retain(|op| !matches!(op, super::Operation::Frame { index: 0 }));
-        }
+        omit_still_frame(&mut fixed);
     }
     Ok(fixed)
 }
 impl Service {
     pub fn new(resources: Resources, capacity: u64) -> Arc<Self> {
-        Arc::new(Self {
+        let service = Arc::new(Self {
             cache: Cache::new(resources.disk.clone(), capacity),
             resources,
             flights: Default::default(),
             waiting: Arc::new(Semaphore::new(32)),
             job: Arc::new(Semaphore::new(1)),
-        })
+        });
+        let weak = Arc::downgrade(&service);
+        tokio::spawn(async move {
+            let mut delay = Duration::from_secs(2);
+            while let Some(service) = weak.upgrade() {
+                match service.cache.recover().await {
+                    Ok(()) => break,
+                    Err(error) => tracing::warn!(%error, "image cache recovery will retry"),
+                }
+                drop(service);
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(60));
+            }
+        });
+        service
     }
     pub fn source(&self, identity: &str) -> Option<Source> {
         self.cache.source(identity)
@@ -306,9 +330,10 @@ impl Service {
         output: u64,
         retained: Option<Arc<OwnedSemaphorePermit>>,
     ) -> Result<Option<Product>> {
-        let fixed = if let Some(source) = self.source(identity) {
-            input.check(&source)?;
-            resolve(rule, &source, accept)?
+        let source = self.source(identity);
+        let mut fixed = if let Some(source) = &source {
+            input.check(source)?;
+            resolve(rule, source, accept)?
         } else if rule.format() == Format::Auto {
             return Ok(None);
         } else {
@@ -316,12 +341,16 @@ impl Service {
         };
         let slot = self.slot(retained)?;
         let _io = self.resources.disk.io.clone().acquire_owned().await?;
-        if let Some((entry, file)) = self
-            .cache
-            .get(&key(identity, &fixed)?)
-            .await
-            .filter(|(e, _)| e.metadata.output.bytes <= output)
-        {
+        let mut cached = self.cache.get(&key(identity, &fixed)?).await;
+        if cached.is_none() && source.is_none() && omit_still_frame(&mut fixed) {
+            // A still image may have been indexed under its normalized rule before its source was rediscovered.
+            cached = self
+                .cache
+                .get(&key(identity, &fixed)?)
+                .await
+                .filter(|(entry, _)| entry.metadata.source.frames == 1);
+        }
+        if let Some((entry, file)) = cached.filter(|(e, _)| e.metadata.output.bytes <= output) {
             input.check(&entry.metadata.source)?;
             return Ok(Some(self.product(
                 entry,

@@ -410,9 +410,6 @@ impl App {
             },
             config::cache_bytes(&config.instance.image_cache_size)?,
         );
-        if let Err(error) = images.cache.ready().await {
-            tracing::warn!(%error, "image cache recovery incomplete");
-        }
         let (compression_observations, compression_receiver) = compression::Observations::new();
         let (credential_activity, credential_receiver) = credential_activity::Activity::new();
         let response_cache = responses::Cache::new(budget.response_cache_bytes);

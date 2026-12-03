@@ -109,7 +109,12 @@ impl Budget {
         if active != 0 {
             return Ok(());
         }
-        let observed = allocated_tree(&self.root)?;
+        let Some(observed) = walk_allocated(&self.root, || {
+            self.usage.lock().unwrap().revision == started
+        })?
+        else {
+            return Ok(());
+        };
         let mut usage = self.usage.lock().unwrap();
         // A rename can move a file behind the walker; only reclaim from a stable walk.
         if usage.active == 0 && usage.revision == started {
@@ -221,8 +226,13 @@ pub(super) fn allocated_files(paths: &[PathBuf]) -> Result<u64> {
 }
 
 fn allocated_tree(root: &Path) -> Result<u64> {
+    walk_allocated(root, || true)?.context("data directory scan interrupted")
+}
+
+fn walk_allocated(root: &Path, mut current: impl FnMut() -> bool) -> Result<Option<u64>> {
     let mut used = super::local::allocated(&std::fs::symlink_metadata(root)?);
     let mut directories = vec![std::fs::read_dir(root)?];
+    let mut until_check = 256;
     #[cfg(unix)]
     let mut links = std::collections::HashSet::new();
     while let Some(directory) = directories.last_mut() {
@@ -230,6 +240,13 @@ fn allocated_tree(root: &Path) -> Result<u64> {
             directories.pop();
             continue;
         };
+        until_check -= 1;
+        if until_check == 0 {
+            if !current() {
+                return Ok(None);
+            }
+            until_check = 256;
+        }
         let entry = entry?;
         let metadata = match std::fs::symlink_metadata(entry.path()) {
             Ok(value) => value,
@@ -257,12 +274,34 @@ fn allocated_tree(root: &Path) -> Result<u64> {
             }
         }
     }
-    Ok(used)
+    Ok(Some(used))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalidated_scan_stops_before_publishing_partial_usage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for i in 0..600 {
+            std::fs::File::create(dir.path().join(i.to_string()))?;
+        }
+        let budget = Budget::open(dir.path(), u64::MAX)?;
+        let before = budget.measurement().unwrap();
+        let mut checks = 0;
+        let interrupted = walk_allocated(dir.path(), || {
+            checks += 1;
+            drop(budget.reserve(0).unwrap());
+            budget.measurement().unwrap().2 == before.2
+        })?;
+        assert_eq!((interrupted, checks), (None, 1));
+        assert_eq!(budget.snapshot().1, before.0);
+        std::fs::write(dir.path().join("external"), [7; 4096])?;
+        budget.reconcile()?;
+        assert_eq!(budget.snapshot().1, allocated_tree(dir.path())?);
+        Ok(())
+    }
 
     #[test]
     fn accounting_stamp_advances_with_usage_and_never_wraps() -> Result<()> {
@@ -339,11 +378,7 @@ mod tests {
             floor: 0,
             spaces: Mutex::default(),
             upload_limit: None,
-            usage: Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: Default::default(),
-            }),
+            usage: Mutex::new(Usage::default()),
             io: Arc::new(tokio::sync::Semaphore::new(8)),
             pending: Mutex::default(),
         });

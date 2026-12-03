@@ -193,7 +193,8 @@ pub(crate) struct Cache {
     pub(super) deferred: Deferred,
     root: PathBuf,
     capacity: u64,
-    ready: OnceCell<()>,
+    shards: OnceCell<HashMap<String, OnceCell<()>>>,
+    recovered: AtomicBool,
     index: Mutex<Index>,
 }
 impl Cache {
@@ -203,114 +204,146 @@ impl Cache {
             deferred: Default::default(),
             disk,
             capacity,
-            ready: OnceCell::new(),
+            shards: OnceCell::new(),
+            recovered: AtomicBool::new(false),
             index: Mutex::default(),
         }
     }
-    pub async fn ready(&self) -> Result<()> {
-        self.ready
-            .get_or_init(|| async {
-                let result = async {
-                    super::job::recover(&self.disk, &self.deferred).await?;
-                    let mut dirs = tokio::fs::read_dir(&self.root).await?;
-                    while let Some(dir) = dirs.next_entry().await? {
-                        let name = dir.file_name();
-                        let Some(shard) = name.to_str() else { continue };
-                        if !dir.file_type().await?.is_dir() {
-                            continue;
-                        }
-                        if digest_name(shard) {
-                            let mut entries = tokio::fs::read_dir(dir.path()).await?;
-                            let mut old = false;
-                            let mut known = true;
-                            while let Some(e) = entries.next_entry().await? {
-                                known &= e.file_type().await?.is_file()
-                                    && matches!(
-                                        e.file_name().to_str(),
-                                        Some("metadata" | "output")
-                                    );
-                                old = true;
-                            }
-                            if old && known {
-                                self.remove_existing(&dir.path());
-                            }
-                            continue;
-                        }
-                        if !(2..=3).contains(&shard.len()) || !hex(shard) {
-                            continue;
-                        }
-                        let mut files = tokio::fs::read_dir(dir.path()).await?;
-                        while let Some(entry) = files.next_entry().await? {
-                            let filename = entry.file_name();
-                            let Some(name) = filename.to_str() else {
-                                continue;
-                            };
-                            let key = name.strip_suffix(".meta").unwrap_or(name);
-                            if !digest_name(key) || entry.file_type().await?.is_dir() {
-                                continue;
-                            }
-                            let path = dir.path().join(key);
-                            if &key[..3] != shard {
-                                self.remove_existing(&path);
-                                continue;
-                            }
-                            let sidecar = path.with_extension("meta");
-                            if name == key {
-                                if !tokio::fs::symlink_metadata(&sidecar)
-                                    .await
-                                    .is_ok_and(|m| m.is_file())
-                                {
-                                    self.remove_existing(&path);
-                                }
-                                continue;
-                            }
-                            let Ok((metadata, bytes)) = Self::restore(&path, key).await else {
-                                self.remove_existing(&path);
-                                continue;
-                            };
-                            let entry = Arc::new(Entry {
-                                metadata,
-                                path,
-                                disk: self.disk.clone(),
-                                deferred: self.deferred.clone(),
-                                bytes,
-                                discard: AtomicBool::new(true),
-                                referenced: AtomicBool::new(false),
-                                footprint: Mutex::default(),
-                            });
-                            self.disk.account_existing(Area::Images, bytes);
-                            self.remember(
-                                entry.metadata.source_id.clone(),
-                                entry.metadata.source.clone(),
-                            );
-                            self.retain(entry, true);
-                        }
+    pub(super) async fn ready(&self) -> Result<&HashMap<String, OnceCell<()>>> {
+        self.shards
+            .get_or_try_init(|| async {
+                super::job::recover(&self.disk, &self.deferred).await?;
+                let mut shards = HashMap::new();
+                let mut dirs = tokio::fs::read_dir(&self.root).await?;
+                while let Some(dir) = dirs.next_entry().await? {
+                    let name = dir.file_name();
+                    let Some(shard) = name.to_str() else { continue };
+                    if !dir.file_type().await?.is_dir() {
+                        continue;
                     }
-                    let old = self.disk.root.join("thumbnails");
-                    if let Ok(mut files) = tokio::fs::read_dir(old).await {
-                        while let Some(file) = files.next_entry().await? {
-                            if file.file_type().await?.is_file()
-                                && file
-                                    .file_name()
-                                    .to_str()
-                                    .and_then(|s| s.strip_prefix("v1-"))
-                                    .and_then(|s| s.parse::<crate::model::Id>().ok())
-                                    .is_some()
-                            {
-                                if let Err(error) = tokio::fs::remove_file(file.path()).await {
-                                    tracing::warn!(%error, "obsolete thumbnail cleanup failed");
-                                }
+                    if digest_name(shard) {
+                        let mut entries = tokio::fs::read_dir(dir.path()).await?;
+                        let mut old = false;
+                        let mut known = true;
+                        while let Some(e) = entries.next_entry().await? {
+                            known &= e.file_type().await?.is_file()
+                                && matches!(e.file_name().to_str(), Some("metadata" | "output"));
+                            old = true;
+                        }
+                        if old && known {
+                            self.remove_existing(&dir.path());
+                        }
+                        continue;
+                    }
+                    if !(2..=3).contains(&shard.len()) || !hex(shard) {
+                        continue;
+                    }
+                    shards.insert(shard.to_owned(), OnceCell::new());
+                }
+                let old = self.disk.root.join("thumbnails");
+                if let Ok(mut files) = tokio::fs::read_dir(old).await {
+                    while let Some(file) = files.next_entry().await? {
+                        if file.file_type().await?.is_file()
+                            && file
+                                .file_name()
+                                .to_str()
+                                .and_then(|s| s.strip_prefix("v1-"))
+                                .and_then(|s| s.parse::<crate::model::Id>().ok())
+                                .is_some()
+                        {
+                            if let Err(error) = tokio::fs::remove_file(file.path()).await {
+                                tracing::warn!(%error, "obsolete thumbnail cleanup failed");
                             }
                         }
                     }
-                    Ok::<_, anyhow::Error>(())
                 }
-                .await;
-                if let Err(error) = result {
-                    tracing::warn!(%error, "image cache recovery incomplete");
-                }
+                Ok(shards)
             })
-            .await;
+            .await
+    }
+    async fn restore_shard(&self, shard: &str) -> Result<()> {
+        let mut files = match tokio::fs::read_dir(self.root.join(shard)).await {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        while let Some(entry) = files.next_entry().await? {
+            let filename = entry.file_name();
+            let Some(name) = filename.to_str() else {
+                continue;
+            };
+            let key = name.strip_suffix(".meta").unwrap_or(name);
+            if !digest_name(key) || entry.file_type().await?.is_dir() {
+                continue;
+            }
+            let path = self.root.join(shard).join(key);
+            if &key[..3] != shard {
+                self.remove_existing(&path);
+                continue;
+            }
+            let sidecar = path.with_extension("meta");
+            if name == key {
+                match tokio::fs::symlink_metadata(&sidecar).await {
+                    Ok(m) if m.is_file() => {}
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                    _ => self.remove_existing(&path),
+                }
+                continue;
+            }
+            if self.index.lock().unwrap().entries.contains_key(key)
+                || self
+                    .deferred
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(p, _)| p == &path)
+            {
+                continue;
+            }
+            let (metadata, bytes) = match Self::restore(&path, key).await {
+                Ok(value) => value,
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() != std::io::ErrorKind::NotFound) =>
+                {
+                    return Err(error);
+                }
+                Err(_) => {
+                    self.remove_existing(&path);
+                    continue;
+                }
+            };
+            let entry = Arc::new(Entry {
+                metadata,
+                path,
+                disk: self.disk.clone(),
+                deferred: self.deferred.clone(),
+                bytes,
+                discard: AtomicBool::new(true),
+                referenced: AtomicBool::new(false),
+                footprint: Mutex::default(),
+            });
+            self.disk.account_existing(Area::Images, bytes);
+            self.remember(
+                entry.metadata.source_id.clone(),
+                entry.metadata.source.clone(),
+            );
+            self.retain(entry, true);
+        }
+        Ok(())
+    }
+    pub(super) async fn recover(&self) -> Result<()> {
+        let mut failure = None;
+        for (shard, gate) in self.ready().await? {
+            if let Err(error) = gate.get_or_try_init(|| self.restore_shard(shard)).await {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        self.recovered.store(true, Ordering::Release);
         Ok(())
     }
     async fn restore(path: &std::path::Path, key: &str) -> Result<(Metadata, u64)> {
@@ -370,11 +403,14 @@ impl Cache {
                 .transient
                 .insert(entry.metadata.key.clone(), Arc::downgrade(&entry));
         }
+        if !persistent {
+            return;
+        }
         for _ in 0..index.order.len().min(128) {
             if index
                 .bytes
                 .saturating_add(entry.bytes)
-                .max(self.disk.used()[Area::Images as usize])
+                .max(self.disk.image_resident_bytes())
                 <= self.capacity
                 && index.entries.len() < ENTRIES
                 && index.memory + entry.memory() <= INDEX_MEMORY
@@ -392,12 +428,11 @@ impl Cache {
                 index.order.push_back(key);
             }
         }
-        if persistent
-            && index
-                .bytes
-                .saturating_add(entry.bytes)
-                .max(self.disk.used()[Area::Images as usize])
-                <= self.capacity
+        if index
+            .bytes
+            .saturating_add(entry.bytes)
+            .max(self.disk.image_resident_bytes())
+            <= self.capacity
             && index.entries.len() < ENTRIES
             && index.memory + entry.memory() <= INDEX_MEMORY
         {
@@ -409,6 +444,13 @@ impl Cache {
         }
     }
     pub async fn get(&self, key: &str) -> Option<(Arc<Entry>, tokio::fs::File)> {
+        if !self.recovered.load(Ordering::Acquire)
+            && let Some(gate) = self.ready().await.ok()?.get(&key[..3])
+        {
+            gate.get_or_try_init(|| self.restore_shard(&key[..3]))
+                .await
+                .ok()?;
+        }
         let entry = {
             let index = self.index.lock().unwrap();
             index
@@ -525,49 +567,53 @@ impl Cache {
         let to = target.clone();
         let disk = self.disk.clone();
         let pending = self.deferred.clone();
-        let persistent = tokio::task::spawn_blocking(move || -> Result<bool> {
-            match std::fs::create_dir(&shard) {
-                Ok(()) => std::fs::File::open(shard.parent().unwrap())?.sync_all()?,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
-                    std::fs::symlink_metadata(&shard)?.is_dir(),
-                    "invalid image cache directory"
-                ),
-                Err(e) => return Err(e.into()),
-            }
-            let image = from.join("output");
-            let header = from.join("metadata");
-            std::fs::File::open(&image)?.sync_all()?;
-            std::fs::File::open(&header)?.sync_all()?;
-            let directory = std::fs::File::open(&shard)?;
-            let mut pending = pending.lock().unwrap();
-            if pending.iter().any(|(p, _)| p == &to) {
-                return Ok(false);
-            }
-            let meta = to.with_extension("meta");
-            if std::fs::symlink_metadata(&to).is_ok() || std::fs::symlink_metadata(&meta).is_ok() {
-                return Ok(false);
-            }
-            #[cfg(feature = "fault-injection")]
-            crate::faults::blocking("image-before-publish");
-            std::fs::rename(image, &to)?;
-            let finish = (|| -> std::io::Result<()> {
-                directory.sync_all()?;
+        // Until all existing files are counted, new results can still be served from their workspace.
+        let persistent = self.recovered.load(Ordering::Acquire)
+            && tokio::task::spawn_blocking(move || -> Result<bool> {
+                match std::fs::create_dir(&shard) {
+                    Ok(()) => std::fs::File::open(shard.parent().unwrap())?.sync_all()?,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
+                        std::fs::symlink_metadata(&shard)?.is_dir(),
+                        "invalid image cache directory"
+                    ),
+                    Err(e) => return Err(e.into()),
+                }
+                let image = from.join("output");
+                let header = from.join("metadata");
+                std::fs::File::open(&image)?.sync_all()?;
+                std::fs::File::open(&header)?.sync_all()?;
+                let directory = std::fs::File::open(&shard)?;
+                let mut pending = pending.lock().unwrap();
+                if pending.iter().any(|(p, _)| p == &to) {
+                    return Ok(false);
+                }
+                let meta = to.with_extension("meta");
+                if std::fs::symlink_metadata(&to).is_ok()
+                    || std::fs::symlink_metadata(&meta).is_ok()
+                {
+                    return Ok(false);
+                }
                 #[cfg(feature = "fault-injection")]
-                crate::faults::blocking("image-body-published");
-                std::fs::rename(header, &meta)?;
-                directory.sync_all()
-            })();
-            if let Err(error) = finish {
-                let left = residue(&to);
-                disk.account_existing(Area::Images, left);
-                discard(&disk, &mut pending, &to, left);
-                return Err(error.into());
-            }
-            #[cfg(feature = "fault-injection")]
-            crate::faults::blocking("image-pair-published");
-            Ok(true)
-        })
-        .await??;
+                crate::faults::blocking("image-before-publish");
+                std::fs::rename(image, &to)?;
+                let finish = (|| -> std::io::Result<()> {
+                    directory.sync_all()?;
+                    #[cfg(feature = "fault-injection")]
+                    crate::faults::blocking("image-body-published");
+                    std::fs::rename(header, &meta)?;
+                    directory.sync_all()
+                })();
+                if let Err(error) = finish {
+                    let left = residue(&to);
+                    disk.account_existing(Area::Images, left);
+                    discard(&disk, &mut pending, &to, left);
+                    return Err(error.into());
+                }
+                #[cfg(feature = "fault-injection")]
+                crate::faults::blocking("image-pair-published");
+                Ok(true)
+            })
+            .await??;
         let path = if persistent { target } else { path };
         temporary.charge.take().unwrap().commit_written(bytes);
         temporary.retained = !persistent;

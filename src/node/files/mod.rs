@@ -108,11 +108,7 @@ impl Cache {
                 .as_deref()
                 .map(crate::config::cache_bytes)
                 .transpose()?,
-            usage: Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: HashMap::new(),
-            }),
+            usage: Mutex::new(Usage::default()),
             io: Arc::new(Semaphore::new(budget.cpu_jobs)),
             pending: Mutex::default(),
         });

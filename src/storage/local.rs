@@ -21,6 +21,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_workspaces_do_not_evict_resident_images() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let disk = Disk::workspace(root.path().to_owned(), None, 0, 1);
+        disk.account_existing(Area::Images, 1024);
+        let first = disk.image_workspace(65536, root.path())?;
+        let second = disk.image_workspace(65536, root.path())?;
+        assert_eq!(disk.image_resident_bytes(), 1024);
+        first.commit_written(512);
+        assert_eq!(disk.image_resident_bytes(), 1536);
+        drop(second);
+        assert_eq!(disk.used()[Area::Images as usize], 1536);
+        Ok(())
+    }
+
+    #[test]
     fn upload_limits_preserve_shared_and_per_storage_budgets() -> Result<()> {
         let root = std::env::temp_dir().join(format!("mokyu-upload-budget-{}", Uuid::new_v4()));
         std::fs::create_dir(&root)?;
@@ -31,11 +46,7 @@ mod tests {
             floor: 0,
             spaces: Mutex::default(),
             upload_limit: Some(4096),
-            usage: Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: HashMap::new(),
-            }),
+            usage: Mutex::new(Usage::default()),
             io: Arc::new(Semaphore::new(1)),
             pending: Mutex::default(),
         });
@@ -92,11 +103,7 @@ mod tests {
             floor: 0,
             spaces: Mutex::default(),
             upload_limit: None,
-            usage: Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: HashMap::new(),
-            }),
+            usage: Mutex::new(Usage::default()),
             io: Arc::new(Semaphore::new(1)),
             pending: Mutex::default(),
         });
@@ -170,7 +177,9 @@ pub(crate) async fn read_tail(path: &std::path::Path, size: i32, hash: &[u8]) ->
     );
     Ok(bytes)
 }
+#[derive(Default)]
 pub(crate) struct Usage {
+    image_workspaces: u64,
     pub(crate) used: [u64; 3],
     pub(crate) upload: u64,
     pub(crate) upload_by_storage: HashMap<Uuid, u64>,
@@ -200,6 +209,7 @@ pub(crate) struct Reservation {
     pub(crate) area: Area,
     pub(crate) bytes: u64,
     pub(crate) committed: bool,
+    workspace: bool,
     _space: Space,
 }
 impl Reservation {
@@ -215,6 +225,10 @@ impl Reservation {
         usage.used[self.area as usize] = usage.used[self.area as usize]
             .saturating_sub(self.bytes)
             .saturating_add(bytes);
+        if self.workspace {
+            usage.image_workspaces -= self.bytes;
+            self.workspace = false;
+        }
         if self._space.observed.is_none() {
             self._space.written(bytes);
         }
@@ -223,12 +237,17 @@ impl Reservation {
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if !self.committed {
-            if self._space.observed.is_none() {
-                self._space.written(0);
+        if self.workspace || !self.committed {
+            let mut usage = self.disk.usage.lock().unwrap();
+            if self.workspace {
+                usage.image_workspaces -= self.bytes;
             }
-            let mut u = self.disk.usage.lock().unwrap();
-            u.used[self.area as usize] -= self.bytes;
+            if !self.committed {
+                if self._space.observed.is_none() {
+                    self._space.written(0);
+                }
+                usage.used[self.area as usize] -= self.bytes;
+            }
         }
     }
 }
@@ -403,11 +422,7 @@ impl Disk {
             floor,
             spaces: Mutex::default(),
             upload_limit: None,
-            usage: Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: HashMap::new(),
-            }),
+            usage: Mutex::new(Usage::default()),
             io: Arc::new(Semaphore::new(slots)),
             pending: Mutex::default(),
         })
@@ -630,13 +645,21 @@ impl Disk {
         );
         let space = self.reserve_space(path, self.floor, if existing { 0 } else { bytes })?;
         usage.used[area as usize] = next;
+        if !retained {
+            usage.image_workspaces += bytes;
+        }
         Ok(Reservation {
             disk: self.clone(),
             area,
             bytes,
             committed: false,
+            workspace: !retained,
             _space: space,
         })
+    }
+    pub(crate) fn image_resident_bytes(&self) -> u64 {
+        let usage = self.usage.lock().unwrap();
+        usage.used[Area::Images as usize] - usage.image_workspaces
     }
     pub(crate) fn used(&self) -> [u64; 3] {
         self.usage.lock().unwrap().used

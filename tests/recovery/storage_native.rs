@@ -7339,11 +7339,7 @@ async fn pack_streams(
         floor: 0,
         spaces: Default::default(),
         upload_limit: None,
-        usage: std::sync::Mutex::new(Usage {
-            used: [0; 3],
-            upload: 0,
-            upload_by_storage: Default::default(),
-        }),
+        usage: std::sync::Mutex::new(Usage::default()),
         io: Arc::new(Semaphore::new(1)),
         pending: Default::default(),
     });

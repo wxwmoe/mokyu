@@ -387,10 +387,7 @@ impl Files<'_> {
 mod tests {
     use super::*;
     use crate::storage::local::{Disk, Usage};
-    use std::{
-        collections::{HashMap, HashSet},
-        sync::Mutex,
-    };
+    use std::{collections::HashSet, sync::Mutex};
     use tokio::sync::Semaphore;
 
     #[tokio::test]
@@ -404,11 +401,7 @@ mod tests {
             floor: 0,
             spaces: Mutex::default(),
             upload_limit: None,
-            usage: Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: HashMap::new(),
-            }),
+            usage: Mutex::new(Usage::default()),
             io: Arc::new(Semaphore::new(1)),
             pending: Mutex::new(HashSet::new()),
         });

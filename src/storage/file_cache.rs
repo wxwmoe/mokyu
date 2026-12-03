@@ -460,7 +460,7 @@ pub(super) async fn link(source: &Path, destination: &Path, size: u64) -> Result
 mod tests {
     use super::*;
     use crate::storage::local::Usage;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     use tokio::sync::Semaphore;
 
     fn disk(root: &Path) -> Arc<Disk> {
@@ -471,11 +471,7 @@ mod tests {
             floor: 0,
             spaces: Default::default(),
             upload_limit: None,
-            usage: std::sync::Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: HashMap::new(),
-            }),
+            usage: std::sync::Mutex::new(Usage::default()),
             io: Arc::new(Semaphore::new(1)),
             pending: std::sync::Mutex::new(HashSet::new()),
         })
@@ -758,11 +754,7 @@ mod tests {
             floor: 0,
             spaces: Default::default(),
             upload_limit: None,
-            usage: std::sync::Mutex::new(Usage {
-                used: [0; 3],
-                upload: 0,
-                upload_by_storage: HashMap::new(),
-            }),
+            usage: std::sync::Mutex::new(Usage::default()),
             io: Arc::new(Semaphore::new(1)),
             pending: std::sync::Mutex::new(HashSet::new()),
         });
