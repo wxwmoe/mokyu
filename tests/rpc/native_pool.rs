@@ -65,6 +65,100 @@ async fn echo(mut call: Call) -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restarted_peer_reuses_only_closed_pool_slots() -> Result<()> {
+    let deployment = Uuid::new_v4();
+    let a = identity(deployment, "data")?;
+    let b = identity(deployment, "data")?;
+    // The lower node ID proposes the slot. Exercise both sides of admission.
+    for (holder, reader) in [(&a, &b), (&b, &a)] {
+        let (pool, mut calls) = Pool::bounded(1, 8);
+        let (old_pool, mut old_calls) = Pool::bounded(1, 8);
+        let (fresh_pool, _) = Pool::bounded(1, 8);
+        let (endpoint, listener) = listening(holder, &pool).await?;
+        let lane = Lane::Data;
+        let old = old_pool.connection(reader, &endpoint, lane).await?;
+        let mut sender = old.open().await?;
+        sender.write_u8(12).await?;
+        let mut receiver = calls
+            .data
+            .recv()
+            .await
+            .context("missing active stream")?
+            .stream;
+        assert_eq!(receiver.read_u8().await?, 12);
+        assert!(
+            fresh_pool
+                .connection(reader, &endpoint, lane)
+                .await
+                .is_err()
+        );
+        sender.write_u8(13).await?;
+        assert_eq!(receiver.read_u8().await?, 13);
+        drop(sender);
+        drop(receiver);
+        timeout(Duration::from_secs(2), async {
+            while pool
+                .established(&reader.certificate, lane)
+                .unwrap()
+                .in_flight()
+                > 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+
+        // A responsive idle connection remains available to its current owner.
+        let (attempt, checked) =
+            tokio::join!(fresh_pool.connection(reader, &endpoint, lane), async {
+                let call = timeout(Duration::from_secs(3), old_calls.data.recv())
+                    .await?
+                    .context("missing idle probe")?;
+                echo(call).await
+            });
+        checked?;
+        assert!(attempt.is_err());
+        assert!(!old.is_closed());
+
+        // Model an idle TCP socket that reports disconnect only on the next write.
+        let (replacement, closed) =
+            tokio::join!(fresh_pool.connection(reader, &endpoint, lane), async {
+                let mut probe = timeout(Duration::from_secs(3), old_calls.data.recv())
+                    .await?
+                    .context("missing stale probe")?
+                    .stream;
+                assert_eq!(
+                    probe.read_u16().await?,
+                    wire::NodeMethod::NodeTransportEcho as u16
+                );
+                old.close();
+                anyhow::Ok(())
+            });
+        closed?;
+        let replacement = replacement?;
+        let ping = wire::NodeEcho { nonce: 93 };
+        let (pong, echoed) = tokio::join!(
+            control::unary::<_, wire::NodeEcho>(
+                &replacement,
+                wire::NodeMethod::NodeTransportEcho,
+                &ping,
+            ),
+            async {
+                let call = timeout(Duration::from_secs(3), calls.data.recv())
+                    .await?
+                    .context("missing new call")?;
+                echo(call).await
+            }
+        );
+        echoed?;
+        assert_eq!(pong?, ping);
+        assert_eq!(pool.statistics().connections[0].connections, 1);
+        listener.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_pool_simultaneous_dials_and_worker_reverse_calls() -> Result<()> {
     let deployment = Uuid::new_v4();
     let (a, b) = (

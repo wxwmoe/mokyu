@@ -20,6 +20,7 @@ type Opening = (oneshot::Sender<Result<Stream, tonic::Status>>, Permits);
 
 #[derive(Clone)]
 pub(crate) struct Connection {
+    pub(super) established: tokio::time::Instant,
     pub(crate) executor: Option<uuid::Uuid>,
     pub(super) remote_ip: Option<std::net::IpAddr>,
     pub(super) mapped: bool,
@@ -78,6 +79,10 @@ impl Connection {
     }
     pub(crate) fn is_closed(&self) -> bool {
         self.opens.is_closed()
+    }
+
+    pub(super) async fn closed(&self) {
+        self.opens.closed().await;
     }
 
     pub(crate) async fn open(&self) -> Result<Stream, tonic::Status> {
@@ -244,6 +249,7 @@ impl Connection {
         });
         (
             Self {
+                established: tokio::time::Instant::now(),
                 executor: None,
                 remote_ip: None,
                 mapped: false,

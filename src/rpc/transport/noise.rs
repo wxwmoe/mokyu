@@ -39,6 +39,7 @@ struct Hello {
 }
 
 pub(crate) struct Link {
+    pub(super) started: tokio::time::Instant,
     pub(super) remote_ip: Option<std::net::IpAddr>,
     pub(super) mapped: bool,
     pub(crate) peer: Certificate,
@@ -212,6 +213,7 @@ async fn handshake(
     local: &IdentityFile,
     target: Option<(&Certificate, Lane, bool)>,
 ) -> Result<Link> {
+    let started = tokio::time::Instant::now();
     let (remote_ip, congestion) = socket.prepare()?;
     let mine = &local.certificate.claims;
     let private = decode::<32>(&local.private_key)?;
@@ -273,6 +275,7 @@ async fn handshake(
     };
     let (reader, writer) = complete(socket, handshake, target.is_some()).await?;
     Ok(Link {
+        started,
         remote_ip,
         mapped: false,
         peer,

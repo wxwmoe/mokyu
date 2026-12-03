@@ -388,6 +388,18 @@ impl Pool {
             .clone()
             .try_acquire_owned()
             .ok()?;
+        self.reserve_slot(peer, lane, id, target, fixed, capacity)
+    }
+
+    fn reserve_slot(
+        self: &Arc<Self>,
+        peer: &Certificate,
+        lane: Lane,
+        id: Uuid,
+        target: usize,
+        fixed: Option<usize>,
+        capacity: OwnedSemaphorePermit,
+    ) -> Option<Reservation> {
         let key = Self::key(peer, lane);
         let mut groups = self.groups.lock().unwrap();
         groups.retain(|_, g| {
@@ -426,6 +438,66 @@ impl Pool {
             id,
             capacity: Some(capacity),
         })
+    }
+
+    async fn admit(
+        self: &Arc<Self>,
+        peer: &Certificate,
+        lane: Lane,
+        id: Uuid,
+        started: Instant,
+        target: usize,
+        fixed: Option<usize>,
+    ) -> Option<Reservation> {
+        if let Some(reservation) = self.reserve(peer, lane, id, target, fixed) {
+            return Some(reservation);
+        }
+        // A restarted peer can lose its socket without delivering a FIN. Traffic on
+        // the old socket lets TCP discover the disconnect before we retry admission.
+        let old = {
+            let groups = self.groups.lock().unwrap();
+            let group = groups.get(&Self::key(peer, lane))?;
+            let limit = target.max(group.target).clamp(1, lane.ceiling());
+            let slots = match fixed {
+                Some(i) => std::slice::from_ref(group.slots.get(i)?),
+                None => &group.slots[..limit],
+            };
+            if slots.iter().any(Option::is_none) {
+                return None;
+            }
+            slots
+                .iter()
+                .filter_map(|s| s.as_ref()?.handle.as_ref())
+                // Crossed dials can install a healthy socket during this handshake.
+                .find(|c| c.established < started && c.in_flight() == 0 && c.queued() == 0)
+                .cloned()
+        }?;
+        let ping = crate::rpc::wire::NodeEcho {
+            nonce: id.as_u64_pair().0,
+        };
+        timeout(Duration::from_secs(1), async {
+            if super::control::unary::<_, crate::rpc::wire::NodeEcho>(
+                &old,
+                crate::rpc::wire::NodeMethod::NodeTransportEcho,
+                &ping,
+            )
+            .await
+            .is_ok()
+            {
+                return self.reserve(peer, lane, id, target, fixed);
+            }
+            // A failed stream can wake before the driver drops the physical permit.
+            old.closed().await;
+            let capacity = self.physical[lane.index()]
+                .clone()
+                .acquire_owned()
+                .await
+                .ok()?;
+            self.reserve_slot(peer, lane, id, target, fixed, capacity)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub(crate) async fn attach(
@@ -472,7 +544,16 @@ impl Pool {
                 requested.is_power_of_two() && requested <= lane.ceiling(),
                 "invalid node pool size"
             );
-            let reserved = self.reserve(&peer, lane, link.connection, target.max(requested), None);
+            let reserved = self
+                .admit(
+                    &peer,
+                    lane,
+                    link.connection,
+                    link.started,
+                    target.max(requested),
+                    None,
+                )
+                .await;
             let slot = reserved.as_ref().map_or(REFUSED, |r| r.index as u8);
             link.writer.write(&[slot]).await?;
             if reserved.is_none() {
@@ -493,7 +574,16 @@ impl Pool {
                 return Ok(None);
             }
             let index = usize::from(buf[0]);
-            let reserved = self.reserve(&peer, lane, link.connection, target, Some(index));
+            let reserved = self
+                .admit(
+                    &peer,
+                    lane,
+                    link.connection,
+                    link.started,
+                    target,
+                    Some(index),
+                )
+                .await;
             link.writer.write(&[u8::from(reserved.is_some())]).await?;
             reserved.context("cannot admit node pool socket")?
         };
@@ -577,6 +667,7 @@ impl Pool {
         lane: Lane,
         revision: Option<i64>,
     ) -> Result<Connection> {
+        let started = Instant::now();
         ensure!(
             Self::control_allowed(
                 self.controls.read().unwrap().as_ref(),
@@ -670,6 +761,7 @@ impl Pool {
             let mut link = noise::connect_pool(tcp, file, &endpoint.certificate, lane)
                 .await
                 .inspect_err(|_| mapped_handshake_failed = mapped)?;
+            link.started = started;
             link.mapped = mapped;
             self.attach_at(link, file, true, target, Some(&endpoint.url), revision)
                 .await
