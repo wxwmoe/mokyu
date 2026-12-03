@@ -14,6 +14,14 @@ pub(super) fn size(name: &str, default: &str) -> Result<u64> {
     crate::config::bytes(&setting(name)?.unwrap_or_else(|| default.into()))
         .with_context(|| format!("invalid {name}"))
 }
+pub(super) fn concurrency() -> Result<usize> {
+    let requested = setting("MOKYU_DUMP_CONCURRENCY")?
+        .unwrap_or_else(|| "4".into())
+        .parse::<usize>()
+        .context("invalid MOKYU_DUMP_CONCURRENCY")?;
+    ensure!(requested > 0, "MOKYU_DUMP_CONCURRENCY must be positive");
+    Ok(requested)
+}
 struct Destination {
     client: Client,
     endpoint: String,
@@ -70,11 +78,7 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
         memory >= 32 * 1024 * 1024,
         "MOKYU_DUMP_MEMORY_LIMIT must allow at least 32MiB for an export"
     );
-    let requested = setting("MOKYU_DUMP_CONCURRENCY")?
-        .unwrap_or_else(|| "4".into())
-        .parse::<usize>()
-        .context("invalid MOKYU_DUMP_CONCURRENCY")?;
-    ensure!(requested > 0, "MOKYU_DUMP_CONCURRENCY must be positive");
+    let requested = concurrency()?;
     let dest = destination(&target)?;
     let lock = OpenOptions::new().read(true).write(true).open(path)?;
     lock.try_lock()

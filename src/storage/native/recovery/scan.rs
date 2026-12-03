@@ -322,13 +322,45 @@ impl Scanner {
         Ok(())
     }
 
+    async fn scan_medium(
+        self: &Arc<Self>,
+        id: Uuid,
+        namespace: Uuid,
+        member: Uuid,
+    ) -> Result<Vec<Link>> {
+        let mut heads = Vec::new();
+        let count = self
+            .offline
+            .as_ref()
+            .and_then(|m| m.sources.get(&member))
+            .map_or(1, Vec::len);
+        for alias in 0..count {
+            // An unreadable directory does not invalidate the other inventories on this medium.
+            for scope in ["layouts", "history", "recovery"] {
+                if let Err(e) = self
+                    .scan(id, namespace, member, scope, alias, &mut heads)
+                    .await
+                {
+                    if !e.is::<InterruptedInventory>() {
+                        return Err(e);
+                    }
+                    eprintln!(
+                        "Recovery medium {member}, source {}, {scope}: {e:#}",
+                        alias + 1
+                    );
+                }
+            }
+        }
+        Ok(heads)
+    }
+
     pub async fn collect(
         self: &Arc<Self>,
         id: Uuid,
         namespace: Uuid,
         media: &[Uuid],
     ) -> Result<Proof> {
-        self.collect_at(id, namespace, media, None).await
+        self.collect_at(id, namespace, media, None, 1).await
     }
     pub async fn collect_at(
         self: &Arc<Self>,
@@ -336,6 +368,7 @@ impl Scanner {
         namespace: Uuid,
         media: &[Uuid],
         digest: Option<&str>,
+        readers: usize,
     ) -> Result<Proof> {
         ensure!(
             !media.is_empty()
@@ -346,28 +379,15 @@ impl Scanner {
         self.clusters
             .catalog_open(id, namespace, &self.anchor)
             .await?;
+        let scans = futures_util::stream::iter(media.iter().copied())
+            .map(|member| self.scan_medium(id, namespace, member))
+            .buffer_unordered(readers.clamp(1, 4));
+        tokio::pin!(scans);
         let mut heads = Vec::new();
-        for member in media {
-            let count = self
-                .offline
-                .as_ref()
-                .and_then(|m| m.sources.get(member))
-                .map_or(1, Vec::len);
-            for alias in 0..count {
-                // An unreadable directory does not invalidate the other inventories on this medium.
-                for scope in ["layouts", "history", "recovery"] {
-                    if let Err(e) = self
-                        .scan(id, namespace, *member, scope, alias, &mut heads)
-                        .await
-                    {
-                        if !e.is::<InterruptedInventory>() {
-                            return Err(e);
-                        }
-                        eprintln!(
-                            "Recovery medium {member}, source {}, {scope}: {e:#}",
-                            alias + 1
-                        );
-                    }
+        while let Some(found) = scans.try_next().await? {
+            for link in found {
+                if !heads.contains(&link) {
+                    heads.push(link);
                 }
             }
         }

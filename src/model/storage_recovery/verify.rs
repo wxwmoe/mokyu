@@ -409,7 +409,9 @@ pub(crate) async fn fragments(
         .count();
     ensure!(
         independent >= usize::from(group.layout.data_shards),
-        "recovery part has too few independent fragments"
+        "recovery part {} has {independent} independent shards, needs {}",
+        part.intent.operation,
+        group.layout.data_shards
     );
     Ok(slots.into_iter().flatten().collect())
 }

@@ -362,6 +362,7 @@ async fn earlier(
     disk: &Arc<Disk>,
 ) -> Result<Option<(String, u64)>> {
     let mut proof = fixed.proof.clone();
+    let may_have_readable_part = sql.may_have_readable_part(fixed.catalog).await?;
     while let Some(link) = proof.publication.previous.clone() {
         let revision = proof.publication.revision - 1;
         let Some(CatalogEntry::Proof(previous)) = sql
@@ -371,6 +372,12 @@ async fn earlier(
             break;
         };
         proof.follows(Some(&previous))?;
+        // A positive watermark needs at least one readable journal or snapshot file.
+        // Sequence zero can describe an empty catalog with no files.
+        if !may_have_readable_part && previous.publication.through > 0 {
+            proof = previous;
+            continue;
+        }
         let candidate = Uuid::now_v7();
         sql.copy_evidence(fixed.catalog, candidate).await?;
         let trial = async {
@@ -443,8 +450,17 @@ pub(super) async fn build(
         media.clone(),
         list.backup_group.clone(),
     );
+    let memory = super::export::size("MOKYU_DUMP_MEMORY_LIMIT", "256MiB")?;
+    let readers =
+        super::export::concurrency()?.min((memory / (32 * 1024 * 1024)).clamp(1, 4) as usize);
     let proof = scan
-        .collect_at(id, list.namespace, &ids, list.publication_digest.as_deref())
+        .collect_at(
+            id,
+            list.namespace,
+            &ids,
+            list.publication_digest.as_deref(),
+            readers,
+        )
         .await?;
     let mut layouts = Vec::new();
     for rev in 1..=anchor.revision {

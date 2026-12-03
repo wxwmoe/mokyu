@@ -65,6 +65,20 @@ impl OfflineCatalog {
     pub async fn close(&self) {
         self.pool.close().await;
     }
+
+    pub async fn may_have_readable_part(&self, catalog: uuid::Uuid) -> Result<bool> {
+        // Count even retired files and duplicate slots. This can only rule out a quorum.
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM storage_recovery_files f WHERE f.catalog = ? AND
+             (SELECT COUNT(*) FROM storage_recovery_entries e
+              WHERE e.catalog=f.catalog AND e.category=2 AND e.owner_id=f.operation)
+             >= json_extract(f.part, '$.intent.layout.data_shards'))",
+        )
+        .bind(catalog)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn copy_evidence(&self, source: uuid::Uuid, target: uuid::Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT INTO storage_recovery_catalogs(id,namespace_id,anchor) SELECT ?,namespace_id,anchor FROM storage_recovery_catalogs WHERE id=?")

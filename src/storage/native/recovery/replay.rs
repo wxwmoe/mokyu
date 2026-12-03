@@ -200,15 +200,20 @@ impl Replay<'_> {
             .await?
             .is_some()
         {
-            for epoch in std::iter::once(self.source.journal.writer_epoch)
-                .chain(history.iter().rev().map(|p| p.epoch))
-            {
-                if let Ok((_, index)) = self.index(&snapshot::index_path(), epoch).await {
-                    current = Some((epoch, index));
+            let path = snapshot::index_path();
+            let mut epoch = self.source.journal.writer_epoch;
+            let mut index = self.index(&path, epoch).await;
+            for prior in history.iter().rev() {
+                if index.is_ok() {
                     break;
                 }
+                epoch = prior.epoch;
+                index = self.index(&path, epoch).await;
             }
-            ensure!(current.is_some(), "cannot authenticate recovery index");
+            current = Some((
+                epoch,
+                index.context("cannot read published recovery index")?.1,
+            ));
         }
         let mut checkpoint = None;
         let mut checkpoint_revision = None;
