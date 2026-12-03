@@ -364,7 +364,8 @@ impl App {
             "completed S3 object exceeds its selected parts"
         );
         drop(body);
-        let (digest, sums) = completion_checksums(full, u, parts, headers)?;
+        let (digest, sums) = full.finish(None)?;
+        let sums = completion_checksums(sums, u, parts, headers)?;
         let digest = hex::decode(digest)?;
         pages.finish(self.raw.as_ref(), total, &digest).await?;
         let content = *content.finalize().as_bytes();

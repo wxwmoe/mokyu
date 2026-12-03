@@ -41,8 +41,12 @@ pub(in super::super) fn complete_upload<'a>(
     sqlx::query("UPDATE uploads SET state='completed',result=?,output_stream=?,touched_at=CURRENT_TIMESTAMP(6) WHERE id=? AND state='completing' AND manifest_hash=? AND completion_token=? AND (completion_expires_at>CURRENT_TIMESTAMP(6) OR output_stream=?)").bind(result).bind(stream).bind(upload).bind(hash).bind(token).bind(stream)
 }
 
-pub(in super::super) fn upload_part_streams(upload: Uuid) -> Scalar<'static, Id> {
-    sqlx::query_scalar("SELECT stream_id FROM parts WHERE upload_id=? AND stream_id IS NOT NULL ORDER BY part_number").bind(upload)
+pub(in super::super) fn reserved_part_streams(upload: Uuid) -> Scalar<'static, Id> {
+    sqlx::query_scalar("SELECT p.stream_id FROM parts p JOIN quota_writes w ON w.stream_id=p.stream_id WHERE p.upload_id=? ORDER BY p.part_number").bind(upload)
+}
+
+pub(in super::super) fn retire_part_streams(upload: Uuid) -> Statement<'static> {
+    sqlx::query("UPDATE parts p STRAIGHT_JOIN streams s ON s.id=p.stream_id SET s.state='retired',s.touched_at=CURRENT_TIMESTAMP(6) WHERE p.upload_id=?").bind(upload)
 }
 
 pub(in super::super) fn delete_upload_parts(upload: Uuid) -> Statement<'static> {

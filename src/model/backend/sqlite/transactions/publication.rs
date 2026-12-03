@@ -189,17 +189,7 @@ pub(in super::super) async fn publish_in(
         {
             return Ok(false);
         }
-        close_upload_quota(tx, &mut accounts, upload).await?;
-        for part in queries::upload_part_streams(upload)
-            .fetch_all(&mut **tx)
-            .await?
-        {
-            forget_quota_write(tx, &mut accounts, part).await?;
-            queries::retire_stream(part).execute(&mut **tx).await?;
-        }
-        queries::delete_upload_parts(upload)
-            .execute(&mut **tx)
-            .await?;
+        retire_upload_parts(tx, &mut accounts, upload).await?;
         checkpoint_event(tx,"upload.complete",&upload.to_string(),serde_json::json!({"bucket_id":stream.bucket_id,"key":stream.object_key,"size":stream.size})).await?;
     }
     if old.is_some() && accounts.iter().any(|v| v.logical_bytes_limit.is_some()) {

@@ -786,7 +786,14 @@ impl App {
             None
         };
         let mut offset = 0;
-        let mut full = Integrity::new(&hyper::HeaderMap::new(), u.checksum_algorithm.as_deref())?;
+        // Composite checksums use the selected parts. Raw storage also needs the assembled MD5.
+        let body_algorithm = u
+            .checksum_algorithm
+            .as_deref()
+            .filter(|_| u.checksum_type.as_deref() != Some("COMPOSITE"));
+        let mut full = (raw_writer.is_some() || body_algorithm.is_some())
+            .then(|| Integrity::new(&hyper::HeaderMap::new(), body_algorithm))
+            .transpose()?;
         for part in parts {
             let mut part_hash = Md5::new();
             let mut pos = 0;
@@ -809,7 +816,9 @@ impl App {
                     "assembled part exceeds length"
                 );
                 part_hash.update(&data);
-                full.update(&data);
+                if let Some(check) = &mut full {
+                    check.update(&data);
+                }
                 pos += data.len() as i64;
                 if let Some((_, writer)) = raw_writer.as_mut() {
                     self.renew_write_lease(id).await?;
@@ -849,9 +858,10 @@ impl App {
             window.drain(..n);
         }
         ensure!(offset == total, "assembled size mismatch");
-        let (payload_digest, sums) = completion_checksums(full, u, parts, headers)?;
+        let (payload_digest, sums) = full.map(|check| check.finish(None)).transpose()?.unzip();
+        let sums = completion_checksums(sums.unwrap_or_else(|| json!({})), u, parts, headers)?;
         if let Some((source, writer)) = raw_writer {
-            let digest = hex::decode(payload_digest)?;
+            let digest = hex::decode(payload_digest.context("missing raw payload digest")?)?;
             pages
                 .unwrap()
                 .finish(self.raw.as_ref(), total, &digest)
@@ -1243,20 +1253,18 @@ fn retry_in_one_minute(mut error: s3s::S3Error) -> s3s::S3Error {
 }
 
 pub(super) fn completion_checksums(
-    full: Integrity,
+    sums: Value,
     u: &Upload,
     parts: &[StoredStream],
     headers: &hyper::HeaderMap,
-) -> Result<(String, Value)> {
-    let (payload_digest, sums) = full.finish(None)?;
-    let sums = crate::model::node_complete::checksums(
+) -> Result<Value> {
+    crate::model::node_complete::checksums(
         sums,
         u.checksum_algorithm.as_deref(),
         u.checksum_type.as_deref(),
         parts.iter().map(|part| &part.checksums),
         &checksum_headers(headers)?,
-    )?;
-    Ok((payload_digest, sums))
+    )
 }
 
 pub(crate) fn listed_parts(

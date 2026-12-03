@@ -1,5 +1,26 @@
 use super::*;
 
+pub(super) async fn retire_upload_parts(
+    connection: &mut MySqlConnection,
+    accounts: &mut [QuotaAccount; 2],
+    upload: Uuid,
+) -> Result<()> {
+    close_upload_quota(connection, accounts, upload).await?;
+    for stream in queries::reserved_part_streams(upload)
+        .fetch_all(&mut *connection)
+        .await?
+    {
+        forget_quota_write(connection, accounts, stream).await?;
+    }
+    queries::retire_part_streams(upload)
+        .execute(&mut *connection)
+        .await?;
+    queries::delete_upload_parts(upload)
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
+}
+
 pub(in super::super) async fn create_multipart(
     pool: &sqlx::MySqlPool,
     input: MultipartCreate<'_>,
@@ -360,17 +381,7 @@ pub(in super::super) async fn abort_multipart_in(
         return Err(s3s::s3_error!(NoSuchUpload).into());
     }
     let mut accounts = lock_quota(tx, parent.bucket_id).await?;
-    close_upload_quota(tx, &mut accounts, upload).await?;
-    for stream in queries::upload_part_streams(upload)
-        .fetch_all(&mut **tx)
-        .await?
-    {
-        forget_quota_write(tx, &mut accounts, stream).await?;
-        queries::retire_stream(stream).execute(&mut **tx).await?;
-    }
-    queries::delete_upload_parts(upload)
-        .execute(&mut **tx)
-        .await?;
+    retire_upload_parts(tx, &mut accounts, upload).await?;
     if authority.principal.user_id().is_some() && crate::model::audit::active() {
         checkpoint_event(
             tx,
