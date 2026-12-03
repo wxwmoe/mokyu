@@ -357,11 +357,12 @@ impl App {
             )
             .await?;
         let mut proxy = None;
+        let mut completed = None;
         let mut memory = None;
         if let Some(reader) = reader.take() {
             let hold = work_memory.clone();
-            let (send, mut receive) = tokio::sync::mpsc::channel::<io::Result<bytes::Bytes>>(8);
-            let body = async_stream::stream! { while let Some(bytes) = receive.recv().await { yield bytes; } };
+            let (send, body, done) =
+                origin::reader(self.storage.disk.clone(), opened.length, hold.clone());
             let mut headers = crate::http::object::metadata_headers(&metadata)?;
             if let Some(length) = opened.length {
                 headers.insert(header::CONTENT_LENGTH, length.to_string().parse()?);
@@ -370,13 +371,14 @@ impl App {
             let read = Read {
                 status: StatusCode::OK,
                 headers,
-                body: Some(StreamingBlob::wrap(body)),
+                body: Some(crate::http::object::blob(body)),
                 metadata,
                 checksums: serde_json::json!({}),
                 partial: false,
             };
             if reader.send(Ok(read)).is_ok() {
                 proxy = Some(send);
+                completed = Some(done);
                 memory = Some(hold);
             }
         }
@@ -384,7 +386,6 @@ impl App {
         self.task_control
             .progress(task, "", 0, detail.clone())
             .await?;
-        let error_sender = proxy.clone();
         let app = self.clone();
         let mut progress = detail.clone();
         let length = opened.length.map(i64::try_from).transpose()?;
@@ -397,8 +398,8 @@ impl App {
                 for slice in bytes.chunks(64 * 1024) {
                     let bytes = if let Some(memory) = &memory { crate::storage::external::buffered(slice.to_vec(), memory) } else { bytes::Bytes::copy_from_slice(slice) };
                     bytes_read += bytes.len() as i64;
-                    if let Some(send) = &proxy {
-                        if !matches!(tokio::time::timeout(Duration::from_secs(30), send.send(Ok(bytes.clone()))).await, Ok(Ok(()))) { proxy = None; }
+                    if let Some(feed) = &mut proxy {
+                        feed.send(bytes.clone()).await;
                     }
                     yield bytes;
                 }
@@ -417,16 +418,15 @@ impl App {
         let received = self
             .receive_origin(stream, storage, body, &integrity, length)
             .await;
+        if let Some(done) = completed {
+            let _ = done.send(received.is_ok());
+        }
         let (size, _, _, _) = match received {
             Ok(value) => value,
             Err(error) => {
-                if let Some(sender) = error_sender {
-                    let _ = sender.try_send(Err(io::Error::other("origin fill interrupted")));
-                }
                 return Err(error);
             }
         };
-        drop(error_sender);
         detail["phase"] = "publishing".into();
         detail["source_bytes"] = size.into();
         self.task_control

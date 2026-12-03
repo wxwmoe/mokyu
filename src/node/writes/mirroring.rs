@@ -298,8 +298,13 @@ impl Writes {
         )?;
         operation.packing = operation.backend.profile.pack_enabled;
         let mut proxy = None;
+        let mut completed = None;
         if let Some(reader) = reader.take() {
-            let (send, mut receive) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
+            let (send, body, done) = origin::reader(
+                self.reads.reader.files.disk.clone(),
+                length,
+                buffers.clone(),
+            );
             let metadata = origin::metadata(&opened.headers)?;
             let mut headers = crate::http::object::metadata_headers(&metadata)?;
             if let Some(length) = length {
@@ -309,17 +314,15 @@ impl Writes {
                 status: hyper::StatusCode::OK,
                 headers,
                 metadata,
-                body: Some(s3s::dto::StreamingBlob::wrap(
-                    async_stream::stream! { while let Some(bytes) = receive.recv().await { yield bytes; } },
-                )),
+                body: Some(crate::http::object::blob(body)),
                 checksums: serde_json::json!({}),
                 partial: false,
             };
             if reader.send(Ok(read)).is_ok() {
                 proxy = Some(send);
+                completed = Some(done);
             }
         }
-        let error_sender = proxy.clone();
         let source_bytes = opened.bytes.clone();
         let progress_node = self.reads.node.clone();
         let progress_run = snapshot.lease.run.clone();
@@ -330,8 +333,8 @@ impl Writes {
                 let bytes=bytes.map_err(std::io::Error::other)?;
                 for slice in bytes.chunks(64 * 1024) {
                     let bytes = crate::storage::external::buffered(slice.to_vec(), &buffers);
-                    if let Some(sender) = &proxy {
-                        if !matches!(tokio::time::timeout(Duration::from_secs(30), sender.send(Ok(bytes.clone()))).await, Ok(Ok(()))) { proxy=None; }
+                    if let Some(feed) = &mut proxy {
+                        feed.send(bytes.clone()).await;
                     }
                     yield bytes;
                 }
@@ -364,10 +367,10 @@ impl Writes {
                 Ok(size)
             })
             .await;
+        if let Some(done) = completed {
+            let _ = done.send(result.is_ok());
+        }
         if result.is_err() {
-            if let Some(sender) = error_sender {
-                let _ = sender.try_send(Err(std::io::Error::other("origin fill interrupted")));
-            }
             let _ = node.client.abort_write(operation.lookup()).await;
         }
         result

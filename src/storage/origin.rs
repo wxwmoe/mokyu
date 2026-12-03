@@ -30,6 +30,7 @@ use tower::Service;
 
 #[path = "origin_range.rs"]
 mod ranges;
+pub(crate) use super::origin_reader::reader;
 pub(crate) use ranges::{changed, observed, ranged, requested};
 
 pub(crate) fn retry_backup(error: &anyhow::Error) -> bool {

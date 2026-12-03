@@ -21,6 +21,7 @@ pub(crate) mod model;
 mod multipart;
 pub(crate) mod native;
 pub(crate) mod origin;
+mod origin_reader;
 pub(crate) mod pack_ranges;
 pub(crate) mod pack_writer;
 mod partial_map;
