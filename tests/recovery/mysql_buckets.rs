@@ -302,12 +302,12 @@ async fn mysql_bucket_contract() -> Result<()> {
     backend.finish(stream, 32, "etag", json!({})).await?;
     assert!(backend.publish(stream, None, None, None).await?);
     assert_eq!(
-        backend.list_objects(bucket.id, key, "", true).await?[0].id,
+        backend.media_items(bucket.id, &[key.to_owned()]).await?[0].id,
         stream
     );
     assert!(
         backend
-            .list_objects(bucket.id, key, key, false)
+            .list_s3_objects(bucket.id, key, key, false, 64, "")
             .await?
             .is_empty()
     );

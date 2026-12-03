@@ -347,14 +347,22 @@ impl BucketStore for Backend {
         .await
     }
 
-    async fn list_objects(
+    async fn media_items(
         &self,
         bucket: Uuid,
-        prefix: &str,
-        key: &str,
-        inclusive: bool,
-    ) -> Result<Vec<StoredStream>> {
-        let mut query = object_page("SELECT s.*", bucket, prefix, key, inclusive, false, 64);
+        keys: &[String],
+    ) -> Result<Vec<crate::model::object::MediaItem>> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT s.id,o.object_key,CAST(s.size AS TEXT) AS size,s.created_at AS modified_at,s.public_read,
+                    CASE WHEN json_type(s.metadata,'$.content_type')='text' THEN json_extract(s.metadata,'$.content_type') ELSE 'application/octet-stream' END AS content_type
+             FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=",
+        );
+        query.push_bind(bucket).push(" AND o.object_key IN (");
+        let mut values = query.separated(",");
+        for key in keys {
+            values.push_bind(key.as_bytes());
+        }
+        query.push(") ORDER BY o.object_key");
         Ok(query.build_query_as().fetch_all(&self.read).await?)
     }
     async fn create(&self, principal: &Principal, input: CreateBucket) -> Result<Bucket> {

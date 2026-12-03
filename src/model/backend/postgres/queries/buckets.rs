@@ -203,22 +203,6 @@ pub(in super::super) fn bucket_by_name<'q>(name: &'q str) -> Rows<'q, Bucket> {
     sqlx::query_as("SELECT * FROM buckets WHERE name=$1").bind(name)
 }
 
-pub(in super::super) fn list_bucket_objects<'q>(
-    bucket: Uuid,
-    prefix: &'q str,
-    key: &'q str,
-    inclusive: bool,
-) -> Rows<'q, crate::app::StoredStream> {
-    let pattern = format!(
-        "{}%",
-        prefix
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
-    sqlx::query_as("SELECT s.* FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=$1 AND o.object_key LIKE $2 AND (o.object_key>$3 OR ($4 AND o.object_key=$3)) ORDER BY o.object_key LIMIT 64").bind(bucket).bind(pattern).bind(key).bind(inclusive)
-}
-
 pub(in super::super) fn active_bucket_by_name<'q>(name: &'q str) -> Rows<'q, Bucket> {
     sqlx::query_as("SELECT * FROM buckets WHERE name=$1 AND state='active'").bind(name)
 }
@@ -345,16 +329,17 @@ impl BucketStore for Backend {
         .await
     }
 
-    async fn list_objects(
+    async fn media_items(
         &self,
         bucket: Uuid,
-        prefix: &str,
-        key: &str,
-        inclusive: bool,
-    ) -> Result<Vec<crate::app::StoredStream>> {
-        Ok(list_bucket_objects(bucket, prefix, key, inclusive)
-            .fetch_all(&self.pool)
-            .await?)
+        keys: &[String],
+    ) -> Result<Vec<crate::model::object::MediaItem>> {
+        Ok(sqlx::query_as(
+            "SELECT s.id,o.object_key,s.size::text AS size,s.created_at AS modified_at,s.public_read,
+                    CASE WHEN jsonb_typeof(s.metadata->'content_type')='string' THEN s.metadata->>'content_type' ELSE 'application/octet-stream' END AS content_type
+             FROM objects o JOIN streams s ON s.id=o.stream_id
+             WHERE o.bucket_id=$1 AND o.object_key=ANY($2) ORDER BY o.object_key",
+        ).bind(bucket).bind(keys).fetch_all(&self.pool).await?)
     }
     async fn creation_options(
         &self,

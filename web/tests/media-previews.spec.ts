@@ -27,6 +27,7 @@ test('gallery thumbnails, compact and expanded viewer, safe text and versioned d
     })
   })
   const files: [string, string, Buffer][] = [['mochi.png', 'image/png', picture], ['readme.txt', 'text/plain', Buffer.from('<script>document.body.remove()</script>\nA little room for love.')], ['motion.webm', 'video/webm', Buffer.from(recording)]]
+  files.push(['second.png', 'image/png', picture])
   const errors: string[] = [], requests: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => { if (message.type() === 'error' && /Content Security Policy|Refused to/i.test(message.text())) errors.push(message.text()) })
@@ -46,10 +47,26 @@ test('gallery thumbnails, compact and expanded viewer, safe text and versioned d
     await page.getByRole('button', { name: en.signIn, exact: true }).click()
     await expect(page).toHaveURL(/\/overview$/); await page.goto('/media')
     const location = '/media/' + bucket.id + '?' + new URLSearchParams({ prefix })
+    const thumbnailKeys: string[] = []
+    await page.route('**/object/thumbnail?**', async route => {
+      const key = new URL(route.request().url()).searchParams.get('key')
+      if (key?.startsWith(prefix)) {
+        thumbnailKeys.push(key)
+        if (key === thumbnailKeys[0] && thumbnailKeys.filter(k => k === key).length <= 2) {
+          await route.fulfill({ status: 503, body: '' })
+          return
+        }
+      }
+      await route.continue()
+    })
     await page.goto(location)
     await page.getByRole('button', { name: en.galleryView, exact: true }).click()
     const mochi = page.locator('.gallery-card').filter({ hasText: 'mochi.png' })
     await expect(mochi.locator('img')).toBeVisible()
+    await expect(page.locator('.gallery-card').filter({ hasText: 'second.png' }).locator('img')).toBeVisible()
+    const first = thumbnailKeys[0]!
+    expect(thumbnailKeys.filter(key => key === first)).toHaveLength(3)
+    expect(thumbnailKeys.slice(0, thumbnailKeys.lastIndexOf(first)).some(key => key !== first)).toBe(true)
     expect(requests.filter(url => url.includes('/object/content'))).toEqual([])
     await mochi.click()
     const viewer = page.getByRole('dialog', { name: 'mochi.png', exact: true })

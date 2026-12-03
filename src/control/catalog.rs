@@ -113,11 +113,9 @@ pub(super) async fn list(
         && q.order == "asc";
     if folders {
         let page = app
-            .list(
+            .list_media(
                 bucket,
                 &q.prefix,
-                "/",
-                None,
                 cursor.as_ref().and_then(|c| c.folder.as_deref()),
                 q.limit,
             )
@@ -136,7 +134,7 @@ pub(super) async fn list(
             .transpose()?
             .map(|v| URL_SAFE_NO_PAD.encode(v));
         return Ok(Json(MediaPage {
-            objects: page.objects.into_iter().map(Into::into).collect(),
+            objects: page.objects,
             prefixes: page.prefixes,
             next,
             layout: "folders",

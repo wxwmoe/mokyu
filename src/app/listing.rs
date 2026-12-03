@@ -1,4 +1,4 @@
-use crate::app::{App, StoredStream};
+use crate::app::App;
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ struct Cursor {
     key: String,
     inclusive: bool,
 }
-pub struct Listing<T = StoredStream> {
+pub struct Listing<T> {
     pub objects: Vec<T>,
     pub prefixes: Vec<String>,
     pub next: Option<String>,
@@ -221,24 +221,27 @@ impl App {
         Ok(page.finish())
     }
 
-    pub async fn list(
+    pub(crate) async fn list_media(
         &self,
         bucket: Uuid,
         prefix: &str,
-        delimiter: &str,
-        after: Option<&str>,
         token: Option<&str>,
         limit: usize,
-    ) -> Result<Listing> {
-        let mut page = Page::new(bucket, prefix, delimiter, after, token, limit)?;
-        while let Some((key, inclusive)) = page.position() {
-            let rows = self
-                .buckets
-                .list_objects(bucket, prefix, key, inclusive)
-                .await?;
-            page.append(rows, 64, |row| &row.object_key)?;
-        }
-        Ok(page.finish())
+    ) -> Result<Listing<crate::model::object::MediaItem>> {
+        let page = self
+            .list_s3(bucket, prefix, "/", None, token, limit)
+            .await?;
+        let keys: Vec<_> = page.objects.into_iter().map(|row| row.key).collect();
+        let objects = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.buckets.media_items(bucket, &keys).await?
+        };
+        Ok(Listing {
+            objects,
+            prefixes: page.prefixes,
+            next: page.next,
+        })
     }
 }
 

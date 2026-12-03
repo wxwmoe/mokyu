@@ -163,7 +163,7 @@ pub(in super::super) async fn node_catalog_objects(
         return Ok(rows);
     }
     let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "SELECT CAST(o.object_key AS CHAR CHARACTER SET utf8mb4) AS `key`,s.size,s.etag,s.touched_at AS modified_at FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=",
+        "SELECT CAST(o.object_key AS CHAR CHARACTER SET utf8mb4) AS `key`,s.size,s.etag,s.touched_at AS modified_at FROM objects o FORCE INDEX (PRIMARY) STRAIGHT_JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=",
     );
     query
         .push_bind(bucket)

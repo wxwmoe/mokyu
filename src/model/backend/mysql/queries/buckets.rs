@@ -323,21 +323,23 @@ impl BucketStore for Backend {
         .await
     }
 
-    async fn list_objects(
+    async fn media_items(
         &self,
         bucket: Uuid,
-        prefix: &str,
-        key: &str,
-        inclusive: bool,
-    ) -> Result<Vec<StoredStream>> {
-        let pattern = format!(
-            "{}%",
-            prefix
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
+        keys: &[String],
+    ) -> Result<Vec<crate::model::object::MediaItem>> {
+        let mut query = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT s.id,o.object_key,CAST(s.size AS CHAR) AS size,s.created_at AS modified_at,s.public_read,
+                    CASE WHEN CAST(JSON_TYPE(JSON_EXTRACT(s.metadata,'$.content_type')) AS BINARY)=_binary'STRING' THEN JSON_UNQUOTE(JSON_EXTRACT(s.metadata,'$.content_type')) ELSE 'application/octet-stream' END AS content_type
+             FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=",
         );
-        Ok(sqlx::query_as("SELECT s.* FROM objects o JOIN streams s ON s.id=o.stream_id WHERE o.bucket_id=? AND o.object_key LIKE ? AND (o.object_key>? OR (? AND o.object_key=?)) ORDER BY o.object_key LIMIT 64").bind(bucket).bind(pattern.as_bytes()).bind(key.as_bytes()).bind(inclusive).bind(key.as_bytes()).fetch_all(&self.pool).await?)
+        query.push_bind(bucket).push(" AND o.object_key IN (");
+        let mut values = query.separated(",");
+        for key in keys {
+            values.push_bind(key.as_bytes());
+        }
+        query.push(") ORDER BY o.object_key");
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
     }
     async fn create(&self, principal: &Principal, input: CreateBucket) -> Result<Bucket> {
         transactions::create_bucket(&self.pool, principal, input).await

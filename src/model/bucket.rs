@@ -1,4 +1,4 @@
-use crate::app::{Bucket, StoredStream};
+use crate::app::Bucket;
 use crate::authorization::Principal;
 use crate::model::task::Execution;
 use anyhow::Result;
@@ -178,13 +178,11 @@ pub(crate) trait BucketStore: Send + Sync {
         admin: bool,
         token: Option<Uuid>,
     ) -> Result<Vec<BucketView>>;
-    async fn list_objects(
+    async fn media_items(
         &self,
         bucket: Uuid,
-        prefix: &str,
-        key: &str,
-        inclusive: bool,
-    ) -> Result<Vec<StoredStream>>;
+        keys: &[String],
+    ) -> Result<Vec<crate::model::object::MediaItem>>;
     async fn list_s3_objects(
         &self,
         bucket: Uuid,

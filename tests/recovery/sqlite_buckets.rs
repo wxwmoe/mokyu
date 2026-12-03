@@ -317,29 +317,32 @@ async fn sqlite_bucket_contract() -> Result<()> {
     backend.finish(stream, 32, "etag", json!({})).await?;
     assert!(backend.publish(stream, None, None, None).await?);
     assert_eq!(
-        backend.list_objects(bucket.id, key, "", true).await?[0].id,
+        backend.media_items(bucket.id, &[key.to_owned()]).await?[0].id,
         stream
     );
     assert!(
         backend
-            .list_objects(bucket.id, "Literal", "", true)
+            .list_s3_objects(bucket.id, "Literal", "", true, 64, "")
             .await?
             .is_empty()
     );
     assert_eq!(
         backend
-            .list_objects(bucket.id, "literal%_", "", true)
+            .list_s3_objects(bucket.id, "literal%_", "", true, 64, "")
             .await?[0]
-            .id,
-        stream
+            .key,
+        key
     );
     assert_eq!(
-        backend.list_objects(bucket.id, "", "", true).await?[0].id,
-        stream
+        backend
+            .list_s3_objects(bucket.id, "", "", true, 64, "")
+            .await?[0]
+            .key,
+        key
     );
     assert!(
         backend
-            .list_objects(bucket.id, key, key, false)
+            .list_s3_objects(bucket.id, key, key, false, 64, "")
             .await?
             .is_empty()
     );
