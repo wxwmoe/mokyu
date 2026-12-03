@@ -5,7 +5,7 @@
 ## 通用约定
 
 - 认证使用 `mokyu_session` Cookie 或 `Authorization: Bearer TOKEN`，不能混用，令牌不能放入 URL。Cookie 为 HttpOnly、SameSite=Strict，Secure 和固定寿命见[配置](configuration.md#runtime-设置)。
-- Cookie 写请求要求 `Origin` 精确匹配 `control.origin`，并提交 `X-CSRF-Token`；登录、安装引导要求 Origin。`GET /api/v1/auth/session` 返回 CSRF token。Bearer 不使用 CSRF，桶 CORS 不作用于管理接口。
+- Cookie 写请求要求 `Origin` 精确匹配 `web.origin`，并提交 `X-CSRF-Token`；登录、安装引导要求 Origin。`GET /api/v1/auth/session` 返回 CSRF token。Bearer 不使用 CSRF，桶 CORS 不作用于管理接口。
 - 登录、首次安装状态、安装提交、info 和 OpenAPI 无需已有会话，其余入口默认拒绝未认证请求。账户与 Token 自助管理仅接受 Cookie；管理员明确签发的 system Token 可调用实例管理入口。
 - 部分敏感管理写操作要求最近五分钟内验证过密码。收到 `403 ReauthenticationRequired` 时，管理页面会弹窗输入当前密码。API 客户端应在 `POST /api/v1/account/reauth` 成功后重试原请求。自动续期只延长会话。system Token 使用自身凭据调用允许的管理入口。
 - JSON 默认上限 16 KiB；桶设置 128 KiB、授权与密钥 512 KiB、对象批量操作和上传完成 2 MiB。UploadPart 按预期分片大小校验。

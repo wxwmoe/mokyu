@@ -6,7 +6,7 @@ Run builds and tests in isolated Docker containers. Give each database contract 
 | --- | --- | --- |
 | [Database and recovery](recovery/README.md) | Bootstrap, native contracts, process restart; dedicated database or stopped service | Creates databases, injects faults, kills test processes |
 | [Storage](storage/README.md) | Raw/chunks/packs, quarantine, repair and replication; disposable local/S3 backend | Writes, corrupts and reclaims fixture data |
-| [RPC and cluster](rpc/README.md) | Separate control/node identities, PostgreSQL, TLS, optional shared S3 | Rotates credentials, disconnects nodes, pauses replica replay |
+| [RPC and cluster](rpc/README.md) | Separate control/node identities, management and node ports, PostgreSQL. Some tests also use an S3 backend or an HTTPS proxy | Rotates credentials, disconnects nodes, pauses replica replay |
 | [S3 and public HTTP](s3/README.md) | Dedicated public bucket/credentials and optional proxy | Creates objects and changes access |
 | [Control and Web](control/README.md) | Management API/CLI, isolated admin and Playwright | Changes fixture settings and accounts |
 | [Image processing](images/README.md) | Image helper, isolated image directory and bucket | Produces files, styles and derivatives |

@@ -1,8 +1,8 @@
 # 部署、升级与恢复
 
-默认部署运行一个单容器模式实例，同时提供管理、S3 和公共读，独占一个数据库、data 目录和存储范围。拆分职责或增加数据入口时，可按[群集部署](cluster-deployment.md)配置节点。单主控群集由主容器连接所选元数据库，多控制节点群集由各 control 连接 PostgreSQL。部署密钥由控制面持有，data/worker/node 通过 control 的 HTTPS API 通信，各进程使用独立 data 目录。以下单容器部署命令在源码根目录执行。
+默认部署运行一个单容器模式实例，同时提供管理、S3 和公共读，独占一个数据库、data 目录和存储范围。拆分职责或增加数据入口时，可按[群集部署](cluster-deployment.md)配置节点。单主控群集由主容器连接所选元数据库，多控制节点群集由各 control 连接 PostgreSQL。部署密钥由主控持有，各进程使用独立 data 目录。远端节点首次通过管理端口（默认 9002）读取签名宣告，随后通过宣告的节点端口（默认 TCP 9003）建立双向认证连接。以下单容器部署命令在源码根目录执行。
 
-单容器使用进程内任务调度、活动读写保护和存储并发限制，不创建群集节点或子任务，也不维护分布式租约或共享 staging。任务、配额、上传确认和恢复状态仍持久化在数据库中。
+单容器在进程内调度任务、保护活动读写并限制存储并发。任务、配额、上传确认和恢复状态持久化在数据库中。
 
 ## 构建镜像
 
@@ -105,7 +105,7 @@ docker exec mokyu mokyu cli cred create media
 
 S3 客户端使用网关 endpoint、逻辑桶和生成的凭据，签名 region 与 runtime `requests.s3_region` 一致。寻址、ACL 和上传限制见[S3 兼容性](s3-compatibility.md)。反代配置见[Nginx 示例](../nginx.example.conf)，需替换域名、证书和上游。
 
-示例禁用 nginx gzip，并将 `Accept-Encoding` 传给 Mokyu；`Content-Encoding`、`Vary`、`ETag` 和 `Cache-Control` 随响应透传。额外安装的 Brotli、Zstandard 或 gunzip 过滤器也应在这些入口关闭，避免二次转换。TLS 和 HTTP/3 由反向代理终止；Mokyu 监听器同时支持 HTTP/1.1 与明文 HTTP/2（h2c prior knowledge）。示例使用 `proxy_http_version 2` 回源，节点运行 RPC 直接连接宣告地址。使用包含 HTTP/2 模块的 Nginx 1.30.6+ 或 1.31.7+，并持续安装对应分支的安全补丁。[HTTP/2 回源](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)、[安全公告](https://nginx.org/en/security_advisories.html)
+示例禁用 Nginx gzip，并将 `Accept-Encoding` 传给 Mokyu。`Content-Encoding`、`Vary`、`ETag` 和 `Cache-Control` 随响应透传。额外安装的 Brotli、Zstandard 或 gunzip 过滤器也应在这些入口关闭，避免二次转换。客户端的 TLS 和 HTTP/3 由反向代理终止。Mokyu 的 S3、公共读和管理入口（默认 9000–9002）支持 HTTP/1.1 与明文 HTTP/2（h2c prior knowledge），示例使用 `proxy_http_version 2` 回源。节点运行 RPC 通过 TCP 直连宣告的节点地址。使用包含 HTTP/2 模块的 Nginx 1.30.6+ 或 1.31.7+，并持续安装对应分支的安全补丁。[HTTP/2 回源](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_http_version)、[安全公告](https://nginx.org/en/security_advisories.html)
 
 本地 raw 的匿名 S3/Web GET 可交给 Nginx 或 Apache 读取只读目录，完整初始化和回退配置见[SQLite 与本地代理交付](local-nginx-deployment.md)。通用 Nginx 示例中的 `mokyu_control` 还提供可选的有界面板资源缓存，只缓存哈希资源的公开 immutable 成功响应；启用时取消两个标记块的注释并准备可写缓存目录。页面、管理 API、固定文件名和缺失资源不缓存，压缩变体继续按 Vary 区分。
 
@@ -119,7 +119,7 @@ docker exec mokyu mokyu cli cleanup status
 docker exec mokyu mokyu cli task list
 ```
 
-远端 GC、上传过期和数据库历史清理由服务调度，无需 crontab。管理页可查看容量、清理结果及到期积压；保留期见[清理配置](configuration.md#回收与历史清理)。历史记录保留期不延长远端区块保留或数据库恢复窗口。
+服务会定期回收远端载荷、取消过期上传并清理数据库历史。管理页可查看容量、清理结果及到期积压。`mokyu cli cleanup status` 显示当前历史保留期，任务和审计记录的保留策略可在 `maintenance` 分组中调整。远端区块保留期和数据库恢复窗口各自配置。[运行设置](configuration.md#runtime-设置)
 
 保持 PostgreSQL autovacuum/ANALYZE 启用。普通 DELETE/VACUUM 释放的空间通常供数据库复用，不会立即缩小磁盘文件；项目不自动执行 `VACUUM FULL`。
 

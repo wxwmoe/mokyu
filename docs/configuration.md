@@ -123,9 +123,11 @@ storage 必须配置 `storage_group`，`storage_purpose` 默认为 `primary`。�
 
 省略 `request_connections` 和三个 `storage_*_slots` 时，服务按 CPU、内存、文件描述符和连接池自动计算保守但偏宽的本机预算。它们只限制本机；storage profile 则限制每个 storage 的总并发，单容器使用进程内队列，群集由控制面在元数据库中维护共享许可，节点通过 RPC 取得并续租。profile 热更新保留正在执行和排队的操作；降低上限后等待现有操作排空，提高上限则放行等待者。显式修改 instance 预算需要重启。
 
+单容器模式下，普通 PUT 返回 `503 SlowDown` 时，可在请求高峰运行 `mokyu cli status` 查看 `upload_slots_available` 和 `data_slots_available`。写入名额取决于可用 CPU 和 `instance.stream_memory_budget` 能容纳的数据槽位数。使用 MariaDB 或 MySQL 时，可同时查看 `db_pool_idle` 和 InnoDB 行锁等待，区分连接紧张和写事务等待。
+
 对象响应缓存显式启用后，从原有 pack 内存与工作区预算中划出，不额外增加总预算；control/worker 不启用正文缓存。额度不能超过进程内存的四分之一，并保留流式读写及默认 pack 所需空间。启用或增大前需确认剩余 pack 额度可容纳现有最大 pack 及各 storage profile；历史 pack 可能大于当前创建策略，因此默认不自动缩减它们的读取预算。每个正文的原始与编码长度均不超过总额度的 1/16 或 8 MiB，构建峰值最多占总额度的四分之一；索引、历史与构建元数据从 1 MiB 起计费，条目增多时从同一总额度按需扩充。完整读取重复访问后才尝试准入；命中过的正文在淘汰时再保留一轮，持续未使用的条目仍会被回收，各编码表示独立计费。目标编码未命中时可复用符合当前校验策略的原始正文进行编码，不必重新读取来源；仍使用既有编码并发和内存额度。淘汰后仍被发送响应引用的正文继续占额度；填充只做有界淘汰，无法释放足够额度时放弃本次填充，继续正常读取。
 
-示例配置配合 Compose 的 Mokyu 容器 `1GiB` 内存限制，显式设置 `stream_memory_budget = "256MiB"`、`response_cache_size = "64MiB"` 和 `write_memory_size = "64MiB"`；PostgreSQL 容器内存另计。省略响应缓存或写入内存字段的配置仍关闭对应内存用途。默认压缩参数下，流式预算可提供 5 个数据槽位，实际预留约 `216MiB`，runtime/OS 预留 `256MiB`，pack 读取与工作区各自动分得约 `212MiB`。S3 storage 的默认 `pack_max_size = "32MiB"` 每个 pack 需约 `140MiB` 额度；local storage 不创建 pack。pack 大小在 storage profile 中配置，节点 pack 内存无需单独填写；更改容器限制、压缩参数或 pack 大小时应一起核对这些预算。
+示例配置配合 Compose 的 Mokyu 容器 `1GiB` 内存限制，显式设置 `stream_memory_budget = "256MiB"`、`response_cache_size = "64MiB"` 和 `write_memory_size = "64MiB"`；PostgreSQL 容器内存另计。省略响应缓存或写入内存字段的配置仍关闭对应内存用途。默认压缩参数下，流式预算可提供 5 个数据槽位，实际预留约 `216MiB`，runtime/OS 预留 `256MiB`，pack 读取与工作区各自动分得约 `212MiB`。本地和 S3 后端的 `pack_max_size` 默认都是 `32MiB`，可在各自的存储配置中调整。节点根据区块大小、压缩工作区和输出缓冲计算所需内存。调整容器内存或组包大小时，应一并核对这些预算。
 
 远端 `mokyu data` 和 `mokyu node` 省略 `instance.stream_memory_budget` 时，先按有效内存的四分之一计算。低于 512 MiB 时，会利用剩余空间提高到最多 512 MiB，同时给系统、写入内存、响应缓存和区块包保留额度，流式预算最多占有效内存的一半。流式预算越大，可同时处理的上传通常越多，实际并发还受 CPU 数量限制。单容器、单主控和独立 worker 默认仍取有效内存的四分之一。需要固定上传并发所用的内存时，可显式指定这个参数。
 
@@ -192,7 +194,7 @@ profile 是类型化字段，不是任意 JSON。字段包括：
 - local 的 `min_free_space`：目标后端文件系统的最低可用空间，默认 `1GiB`；S3 不提供此项；
 - cache 开关、大小和条目由 S3 的 chunks/raw 磁盘读缓存共用。S3 raw 可启用 `upload_cache`，文件同步到节点缓存、对象映射提交后响应，随后去重及上传；群集使用同样的节点本地缓存合同，跨节点未就绪读取短等后返回可重试错误。本地 storage 不使用磁盘读写缓存。实例待上传总额与后端局部限额同时生效。`upload_cache_overflow` 默认 `fallback`，缓存不可用时回退同步处理；设为 `reject` 则返回 `503 SlowDown`，请客户端稍后重试。关闭缓存时该选项不生效，关闭缓存或缩小额度不会丢弃既有待上传唯一副本；
 - compression 的 `never`、`always`、`sample`、等级、采样等级和最小节省阈值；
-- pack 开关、大小、刷新/复用/回收/合包/Range 参数；local storage 不创建新区块包，Web 会固定关闭该选项；
+- 开启 CDC 的本地和 S3 后端默认组包。每个后端可单独设置 `pack_enabled`、包大小和刷新、回收、合包及 Range 读取策略。关闭组包后，已有区块包仍可读取。
 - `pack_concurrency`、`integrity_concurrency`、`integrity_rps`、`integrity_bandwidth`、`integrity_batch_timeout`；
 - storage 级 read/upload/control、pack、integrity、maintenance、migration 并发和字节预算。
 

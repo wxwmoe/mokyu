@@ -4,9 +4,9 @@ Mokyu 可部署一个主容器，或在 PostgreSQL 上部署多个平等的 cont
 
 ## 单主控群集
 
-没有桶、对象或 local/S3 后端的空部署，可以保持维护状态进入群集模式，先完成 [storage 登记与群集配置](storage-clusters.md)。启用原生后端并通过写入和读回检查后即可退出维护。跨节点 Multipart 默认把暂存数据写到桶的后端。
+没有桶、对象或 local/S3 后端的空部署，可以保持维护状态进入群集模式，先完成 [storage 登记与群集配置](storage-clusters.md)。启用原生后端并通过写入和读回检查后即可退出维护。
 
-`single_control` 的英文名称是 **Single Control Cluster**。一个主容器运行 `mokyu`，负责管理、S3、公共读和元数据。PostgreSQL、MySQL、MariaDB 或 SQLite 均可作为元数据库。主容器以独占运行权访问它，远端 data、worker 和 node 使用`control_url` 发现控制面，通过节点端口通信，使用 S3 或 Mokyu 存储群集。
+`single_control` 的英文名称是 **Single Control Cluster**。一个主容器运行 `mokyu`，负责管理、S3、公共读和元数据。PostgreSQL、MySQL、MariaDB 或 SQLite 均可作为元数据库，由主容器以独占运行权访问。远端 data、worker 和 node 通过 `control_url` 发现控制面，随后连接宣告的节点端口。数据存储可使用 S3 或 Mokyu 存储群集。
 
 | 已接入的远端角色 | 接受数据流量 | 处理共享后台任务 |
 | --- | --- | --- |
@@ -20,9 +20,9 @@ Mokyu 可部署一个主容器，或在 PostgreSQL 上部署多个平等的 cont
 
 ### 切入与回切
 
-1. 将本地正式存储上的对象迁到可用的共享后端。移除所有 local 后端定义，包括已停用的定义。排空活动读写、分片和未完成任务。新建的 Multipart 上传使用目标桶绑定的后端转存尾块。
+1. 将本地正式存储上的对象迁到可用的共享后端。移除所有 local 后端定义，包括已停用的定义。排空活动读写、分片和未完成任务。切换后，新建 Multipart 会话按 [Multipart 暂存策略](configuration.md#multipart-暂存)保留尾块，需要转存时写入该会话创建时绑定的桶后端。
 2. 在主容器通过本机 CLI 执行 `mokyu cli maintenance enable` 和 `mokyu cli cluster mode single_control`。随后重启同一个 `mokyu` 主容器，保留数据库、持久目录和部署密钥。用 `mokyu cli status` 核对模式和修订，再执行 `mokyu cli maintenance disable`。
-3. 通过本机 CLI 执行 `mokyu cli cluster create worker-1 worker`，将输出仅保存到该节点的 `node.json`。配置 `instance.control_url` 后启动 `mokyu worker`。data 与 node 使用对应角色。Web 服务页可查看主容器职责、远端登记数、就绪能力和最近报告。`cluster status`、`cluster nodes` 提供相同部署的命令行视图。
+3. 通过本机 CLI 执行 `mokyu cli cluster create worker-1 worker`，将输出仅保存到该节点的 `node.json`。配置 `instance.control_url` 后启动 `mokyu worker`。接入 data 或 node 时，以对应角色创建身份，并配置 `instance.listen_node` 和 `instance.node_url`，让其他节点能直接连接它。Web 服务页可查看主容器职责、远端登记数、就绪能力和最近报告。`cluster status`、`cluster nodes` 提供相同部署的命令行视图。
 4. 退役节点时先转移流量并排空唯一文件、写入及受保护读取，停止节点，执行 `mokyu cli cluster release worker-1 --confirm`。离线时若仍有唯一副本，恢复原身份和目录以完成排空。回切时先释放全部远端，开启维护，执行 `mokyu cli cluster mode single`，重启主容器，退出维护并读回已有对象。
 
 PostgreSQL 还支持多控制节点的 `cluster`。两种群集之间切换时，先安全退役不再使用的远端身份与额外 control，停掉会持有控制权的其他进程，根据目标模式选用 `mokyu` 或 `mokyu control` 启动。部署模式只通过本机 CLI 切换。
