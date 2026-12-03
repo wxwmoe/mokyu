@@ -369,7 +369,7 @@ impl Builder<'_> {
         self.save(bucket, family, &parts, &group.members).await?;
         Ok(())
     }
-    async fn item(&mut self, bucket: Uuid, item: Item, family: &mut u32) -> Result<()> {
+    async fn item(&mut self, bucket: Uuid, mut item: Item, family: &mut u32) -> Result<()> {
         let cap = usize::try_from(self.job.page_limit)?;
         if item.deleted {
             self.group.append(Row::Delete {
@@ -386,7 +386,10 @@ impl Builder<'_> {
             let mut size = 0i64;
             let mut large = false;
             loop {
-                let rows = self.db.snapshot_input(bucket, item.seq, page).await?;
+                let rows = match item.input.take() {
+                    Some(bytes) => vec![(0, bytes)],
+                    None => self.db.snapshot_input(bucket, item.seq, page).await?,
+                };
                 ensure!(
                     !rows.is_empty(),
                     "published object has no retained metadata"
@@ -518,9 +521,7 @@ async fn build(app: &App, job: &Job, token: Uuid, remote: &Target) -> Result<()>
         let mut after = None;
         let mut family = builder.page;
         loop {
-            let items = db
-                .snapshot_items(job.id, bucket, after.as_deref(), 128)
-                .await?;
+            let items = db.snapshot_items(job.id, bucket, after.as_deref()).await?;
             if items.is_empty() {
                 break;
             }
@@ -838,17 +839,21 @@ async fn store(app: &App, storage: Uuid) -> Result<()> {
     if !app.journal.snapshot_claim(storage, token).await? {
         return Ok(());
     }
-    let result = {
-        let work = step(app, storage, token);
-        tokio::pin!(work);
+    let renew = async {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
         ticker.tick().await;
         loop {
-            tokio::select! {
-                result=&mut work=>break result,
-                _=ticker.tick()=>ensure!(app.journal.snapshot_renew(storage,token).await?,"snapshot lease lost"),
-            }
+            ticker.tick().await;
+            ensure!(
+                app.journal.snapshot_renew(storage, token).await?,
+                "snapshot lease lost"
+            );
         }
+    };
+    // Renewal can wait for a page transaction's fence while the transaction commits.
+    let result = tokio::select! {
+        result = step(app, storage, token) => result,
+        result = renew => result,
     };
     app.journal.snapshot_release(storage, token).await?;
     result

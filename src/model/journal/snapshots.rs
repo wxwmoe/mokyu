@@ -69,6 +69,7 @@ pub(crate) struct Item {
     pub seq: i64,
     pub object_key: String,
     pub deleted: bool,
+    pub input: Option<Vec<u8>>,
 }
 pub(crate) struct Member {
     pub item: Item,
@@ -132,7 +133,6 @@ pub(crate) trait SnapshotStore: Send + Sync {
         job: Uuid,
         bucket: Uuid,
         after: Option<&str>,
-        limit: i64,
     ) -> Result<Vec<Item>>;
     async fn snapshot_input(
         &self,

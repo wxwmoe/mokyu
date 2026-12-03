@@ -186,6 +186,8 @@ pub(super) mod replication_remote;
 pub(super) mod sources;
 pub(super) use sources::{NodeReadChunk, NodeReadFragment, NodeReadRaw};
 pub(super) mod journal;
+#[path = "../../../shared/journal_members.rs"]
+pub(super) mod journal_members;
 pub(super) mod journal_restore;
 pub(super) mod journal_snapshots;
 pub(super) mod tier;

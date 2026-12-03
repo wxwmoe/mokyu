@@ -203,10 +203,29 @@ pub(in super::super) fn items<'a>(
     job: Uuid,
     bucket: Uuid,
     after: Option<&'a str>,
-    again: Option<&'a str>,
-    lim: i64,
+    limit: i64,
+    frame_limit: i64,
 ) -> Rows<'a, Item> {
-    sqlx::query_as("SELECT bucket_id,generation,seq,CAST(object_key AS text) AS object_key,deleted FROM journal_snapshot_work WHERE snapshot_id=$1 AND bucket_id=$2 AND ($3::text IS NULL OR object_key>$4) AND output_row ORDER BY object_key LIMIT $5").bind(job).bind(bucket).bind(after).bind(again).bind(lim)
+    sqlx::query_as(
+        "SELECT w.bucket_id,w.generation,w.seq,CAST(w.object_key AS text) AS object_key,w.deleted,
+                CASE WHEN octet_length(COALESCE(d.encrypted,i.encrypted))<=$6
+                  AND NOT EXISTS(SELECT 1 FROM journal_drafts x WHERE x.bucket_id=w.bucket_id AND x.seq=w.seq AND x.page>0)
+                  AND NOT EXISTS(SELECT 1 FROM journal_snapshot_inputs x WHERE x.bucket_id=w.bucket_id AND x.seq=w.seq AND x.page>0)
+                  THEN COALESCE(d.encrypted,i.encrypted) END AS input
+         FROM (SELECT w.bucket_id,w.generation,w.seq,w.object_key,w.deleted FROM journal_snapshot_work w
+                WHERE w.snapshot_id=$1 AND w.bucket_id=$2 AND w.object_key>=$3
+                  AND ($4 OR w.object_key>$3) AND w.output_row
+                ORDER BY w.object_key LIMIT $5) w
+         LEFT JOIN journal_drafts d ON NOT w.deleted AND d.bucket_id=w.bucket_id AND d.seq=w.seq AND d.page=0
+         LEFT JOIN journal_snapshot_inputs i ON NOT w.deleted AND d.page IS NULL AND i.bucket_id=w.bucket_id AND i.seq=w.seq AND i.page=0
+         ORDER BY w.object_key",
+    )
+    .bind(job)
+    .bind(bucket)
+    .bind(after.unwrap_or_default())
+    .bind(after.is_none())
+    .bind(limit)
+    .bind(frame_limit)
 }
 
 pub(in super::super) fn inputs(
@@ -232,25 +251,22 @@ pub(in super::super) fn page<'a>(
     sqlx::query("INSERT INTO journal_snapshot_pages(owner,page_no,family,bucket_id,description,encrypted,byte_count) VALUES($1,$2,$3,$4,$5,$6,$7)").bind(owner).bind(number).bind(family).bind(bucket).bind(Json(desc)).bind(bytes).bind(size)
 }
 
-pub(in super::super) fn member<'a>(
-    owner: Uuid,
-    family: i64,
-    bucket: Uuid,
-    generation: i64,
-    seq: i64,
-    key: &'a str,
-    del: bool,
-    size: i64,
-) -> Statement<'a> {
-    sqlx::query("INSERT INTO journal_snapshot_members(owner,family,bucket_id,generation,seq,object_key,deleted,encoded_bytes) VALUES($1,$2,$3,$4,$5,$6,$7,$8)").bind(owner).bind(family).bind(bucket).bind(generation).bind(seq).bind(key).bind(del).bind(size)
+pub(in super::super) fn members() -> sqlx::QueryBuilder<sqlx::Postgres> {
+    sqlx::QueryBuilder::new(
+        "INSERT INTO journal_snapshot_members(owner,family,bucket_id,generation,seq,object_key,deleted,encoded_bytes) ",
+    )
 }
 
-pub(in super::super) fn archive(bucket: Uuid, seq: i64) -> Statement<'static> {
-    sqlx::query("INSERT INTO journal_snapshot_inputs(bucket_id,seq,page,encrypted) SELECT bucket_id,seq,page,encrypted FROM journal_drafts WHERE bucket_id=$1 AND seq=$2 ON CONFLICT DO NOTHING").bind(bucket).bind(seq)
+pub(in super::super) fn member_key(key: &str) -> &str {
+    key
 }
 
-pub(in super::super) fn hold(bucket: Uuid, seq: i64) -> Statement<'static> {
-    sqlx::query("INSERT INTO journal_snapshot_holds(bucket_id,seq,storage_id,unit,address,block_key) SELECT bucket_id,seq,storage_id,unit,address,block_key FROM journal_holds WHERE bucket_id=$1 AND seq=$2 ON CONFLICT DO NOTHING").bind(bucket).bind(seq)
+pub(in super::super) fn archive(bucket: Uuid, seqs: &[i64]) -> Statement<'_> {
+    sqlx::query("INSERT INTO journal_snapshot_inputs(bucket_id,seq,page,encrypted) SELECT bucket_id,seq,page,encrypted FROM journal_drafts WHERE bucket_id=$1 AND seq=ANY($2) ON CONFLICT DO NOTHING").bind(bucket).bind(seqs)
+}
+
+pub(in super::super) fn hold(bucket: Uuid, seqs: &[i64]) -> Statement<'_> {
+    sqlx::query("INSERT INTO journal_snapshot_holds(bucket_id,seq,storage_id,unit,address,block_key) SELECT bucket_id,seq,storage_id,unit,address,block_key FROM journal_holds WHERE bucket_id=$1 AND seq=ANY($2) ON CONFLICT DO NOTHING").bind(bucket).bind(seqs)
 }
 
 pub(in super::super) fn seal<'a>(

@@ -210,10 +210,30 @@ pub(in super::super) fn items<'a>(
     job: Uuid,
     bucket: Uuid,
     after: Option<&'a str>,
-    again: Option<&'a str>,
-    lim: i64,
+    limit: i64,
+    frame_limit: i64,
 ) -> Rows<'a, Item> {
-    sqlx::query_as("SELECT bucket_id,generation,seq,CAST(object_key AS CHAR) AS object_key,deleted FROM journal_snapshot_work WHERE snapshot_id=? AND bucket_id=? AND (? IS NULL OR object_key>?) AND output_row ORDER BY object_key LIMIT ?").bind(job).bind(bucket).bind(after.map(str::as_bytes)).bind(again.map(str::as_bytes)).bind(lim)
+    sqlx::query_as(
+        "SELECT w.bucket_id,w.generation,w.seq,CAST(w.object_key AS CHAR) AS object_key,w.deleted,
+                CASE WHEN length(COALESCE(d.encrypted,i.encrypted))<=?
+                  AND NOT EXISTS(SELECT 1 FROM journal_drafts x WHERE x.bucket_id=w.bucket_id AND x.seq=w.seq AND x.page>0)
+                  AND NOT EXISTS(SELECT 1 FROM journal_snapshot_inputs x WHERE x.bucket_id=w.bucket_id AND x.seq=w.seq AND x.page>0)
+                  THEN COALESCE(d.encrypted,i.encrypted) END AS input
+         FROM (SELECT w.bucket_id,w.generation,w.seq,w.object_key,w.deleted FROM journal_snapshot_work w
+                WHERE w.snapshot_id=? AND w.bucket_id=? AND w.object_key>=?
+                  AND (? OR w.object_key>?) AND w.output_row
+                ORDER BY w.object_key LIMIT ?) w
+         LEFT JOIN journal_drafts d ON NOT w.deleted AND d.bucket_id=w.bucket_id AND d.seq=w.seq AND d.page=0
+         LEFT JOIN journal_snapshot_inputs i ON NOT w.deleted AND d.page IS NULL AND i.bucket_id=w.bucket_id AND i.seq=w.seq AND i.page=0
+         ORDER BY w.object_key",
+    )
+    .bind(frame_limit)
+    .bind(job)
+    .bind(bucket)
+    .bind(after.unwrap_or_default().as_bytes())
+    .bind(after.is_none())
+    .bind(after.unwrap_or_default().as_bytes())
+    .bind(limit)
 }
 
 pub(in super::super) fn inputs(
@@ -239,25 +259,22 @@ pub(in super::super) fn page<'a>(
     sqlx::query("INSERT INTO journal_snapshot_pages(owner,page_no,family,bucket_id,description,encrypted,byte_count) VALUES(?,?,?,?,?,?,?)").bind(owner).bind(number).bind(family).bind(bucket).bind(Json(desc)).bind(bytes).bind(size)
 }
 
-pub(in super::super) fn member<'a>(
-    owner: Uuid,
-    family: i64,
-    bucket: Uuid,
-    generation: i64,
-    seq: i64,
-    key: &'a str,
-    del: bool,
-    size: i64,
-) -> Statement<'a> {
-    sqlx::query("INSERT INTO journal_snapshot_members(owner,family,bucket_id,generation,seq,object_key,deleted,encoded_bytes) VALUES(?,?,?,?,?,?,?,?)").bind(owner).bind(family).bind(bucket).bind(generation).bind(seq).bind(key.as_bytes()).bind(del).bind(size)
+pub(in super::super) fn members() -> sqlx::QueryBuilder<sqlx::MySql> {
+    sqlx::QueryBuilder::new(
+        "INSERT INTO journal_snapshot_members(owner,family,bucket_id,generation,seq,object_key,deleted,encoded_bytes) ",
+    )
 }
 
-pub(in super::super) fn archive(bucket: Uuid, seq: i64) -> Statement<'static> {
-    sqlx::query("INSERT INTO journal_snapshot_inputs(bucket_id,seq,page,encrypted) SELECT bucket_id,seq,page,encrypted FROM journal_drafts WHERE bucket_id=? AND seq=? ON DUPLICATE KEY UPDATE bucket_id=VALUES(bucket_id)").bind(bucket).bind(seq)
+pub(in super::super) fn member_key(key: &str) -> &[u8] {
+    key.as_bytes()
 }
 
-pub(in super::super) fn hold(bucket: Uuid, seq: i64) -> Statement<'static> {
-    sqlx::query("INSERT INTO journal_snapshot_holds(bucket_id,seq,storage_id,unit,address,block_key) SELECT bucket_id,seq,storage_id,unit,address,block_key FROM journal_holds WHERE bucket_id=? AND seq=? ON DUPLICATE KEY UPDATE bucket_id=VALUES(bucket_id)").bind(bucket).bind(seq)
+pub(in super::super) fn archive(bucket: Uuid, seqs: &[i64]) -> Statement<'_> {
+    sqlx::query("INSERT INTO journal_snapshot_inputs(bucket_id,seq,page,encrypted) SELECT bucket_id,seq,page,encrypted FROM journal_drafts WHERE bucket_id=? AND seq IN (SELECT n FROM JSON_TABLE(?, '$[*]' COLUMNS(n BIGINT PATH '$')) AS ids) ON DUPLICATE KEY UPDATE bucket_id=VALUES(bucket_id)").bind(bucket).bind(Json(seqs))
+}
+
+pub(in super::super) fn hold(bucket: Uuid, seqs: &[i64]) -> Statement<'_> {
+    sqlx::query("INSERT INTO journal_snapshot_holds(bucket_id,seq,storage_id,unit,address,block_key) SELECT bucket_id,seq,storage_id,unit,address,block_key FROM journal_holds WHERE bucket_id=? AND seq IN (SELECT n FROM JSON_TABLE(?, '$[*]' COLUMNS(n BIGINT PATH '$')) AS ids) ON DUPLICATE KEY UPDATE bucket_id=VALUES(bucket_id)").bind(bucket).bind(Json(seqs))
 }
 
 pub(in super::super) fn seal<'a>(

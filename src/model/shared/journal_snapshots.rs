@@ -201,9 +201,9 @@ impl SnapshotStore for Backend {
         id: Uuid,
         bucket: Uuid,
         after: Option<&str>,
-        limit: i64,
     ) -> Result<Vec<Item>> {
-        Ok(q::items(id, bucket, after, after, limit)
+        // A key page carries at most 4 MiB of draft frames. Larger objects use paged input.
+        Ok(q::items(id, bucket, after, 128, 32 * 1024)
             .fetch_all(q::read(self))
             .await?)
     }
@@ -254,25 +254,7 @@ impl SnapshotStore for Backend {
             .execute(&mut *tx)
             .await?;
         }
-        for member in members {
-            let item = &member.item;
-            q::member(
-                job.id,
-                family,
-                bucket,
-                item.generation,
-                item.seq,
-                &item.object_key,
-                item.deleted,
-                member.bytes,
-            )
-            .execute(&mut *tx)
-            .await?;
-            if !item.deleted {
-                q::archive(bucket, item.seq).execute(&mut *tx).await?;
-                q::hold(bucket, item.seq).execute(&mut *tx).await?;
-            }
-        }
+        super::queries::journal_members::save(&mut tx, job.id, family, bucket, members).await?;
         tx.commit().await?;
         Ok(())
     }

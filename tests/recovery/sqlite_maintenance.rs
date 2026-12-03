@@ -15,6 +15,100 @@ use serde_json::json;
 use sqlx::Connection;
 use uuid::Uuid;
 
+#[tokio::test]
+async fn snapshot_pages_keep_only_the_requested_bucket_and_sequences() -> Result<()> {
+    use crate::model::journal::snapshots::{Item, Member};
+
+    let mut db = sqlx::SqliteConnection::connect("sqlite::memory:").await?;
+    super::migration::run(&mut db).await?;
+    let mut tx = db.begin().await?;
+    sqlx::query("PRAGMA defer_foreign_keys=ON")
+        .execute(&mut *tx)
+        .await?;
+    let storage = Uuid::new_v4();
+    let bucket = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    for (id, backend) in [(bucket, storage), (other, Uuid::new_v4())] {
+        sqlx::query(
+            "INSERT INTO journal_buckets(bucket_id,storage_id,bucket_name) VALUES(?,?,'test')",
+        )
+        .bind(id)
+        .bind(backend)
+        .execute(&mut *tx)
+        .await?;
+        for seq in [255_i64, 256, 257, 258] {
+            sqlx::query("INSERT INTO journal_drafts(bucket_id,seq,page,end_offset,range_count,range_digest,final_page,encrypted)
+                         SELECT ?,?,column1,0,0,X'',column1=1,X'AA' FROM (VALUES(0),(1))")
+                .bind(id).bind(seq).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO journal_holds(bucket_id,seq,storage_id,unit,address) VALUES(?,?,?,'raw',X'01')")
+                .bind(id).bind(seq).bind(backend).execute(&mut *tx).await?;
+        }
+        sqlx::query("INSERT INTO journal_snapshot_inputs VALUES(?,258,0,X'CC')")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO journal_snapshot_holds VALUES(?,258,?,'raw',X'02',NULL)")
+            .bind(id)
+            .bind(backend)
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("INSERT INTO journal_snapshot_inputs VALUES(?,255,0,X'BB')")
+        .bind(bucket)
+        .execute(&mut *tx)
+        .await?;
+
+    let members: Vec<_> = (1..=257)
+        .map(|seq| Member {
+            item: Item {
+                bucket_id: bucket,
+                generation: 1,
+                seq,
+                object_key: format!("key-{seq}"),
+                deleted: seq == 256,
+                input: None,
+            },
+            bytes: seq + 10,
+        })
+        .collect();
+    queries::journal_members::save(&mut tx, Uuid::new_v4(), 0, bucket, &members).await?;
+    let stored: (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*),SUM(deleted),SUM(encoded_bytes) FROM journal_snapshot_members",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert_eq!(stored, (257, 1, members.iter().map(|m| m.bytes).sum()));
+    queries::journal_snapshots::drop_inputs(storage)
+        .execute(&mut *tx)
+        .await?;
+    queries::journal_snapshots::drop_snap_holds(storage)
+        .execute(&mut *tx)
+        .await?;
+    let kept: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT seq,page,hex(encrypted) FROM journal_snapshot_inputs WHERE bucket_id=? ORDER BY seq,page",
+    ).bind(bucket).fetch_all(&mut *tx).await?;
+    assert_eq!(
+        kept,
+        [
+            (255, 0, "BB".into()),
+            (255, 1, "AA".into()),
+            (257, 0, "AA".into()),
+            (257, 1, "AA".into())
+        ]
+    );
+    let holds: Vec<i64> =
+        sqlx::query_scalar("SELECT seq FROM journal_snapshot_holds WHERE bucket_id=? ORDER BY seq")
+            .bind(bucket)
+            .fetch_all(&mut *tx)
+            .await?;
+    assert_eq!(holds, [255, 257]);
+    let external: (i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM journal_snapshot_inputs WHERE bucket_id=?),(SELECT COUNT(*) FROM journal_snapshot_holds WHERE bucket_id=?)")
+        .bind(other).bind(other).fetch_one(&mut *tx).await?;
+    assert_eq!(external, (1, 1));
+    tx.rollback().await?;
+    Ok(())
+}
+
 async fn history(backend: &Backend, section: &str, batch: i64) -> Result<u64> {
     // SQLite timestamps must advance before the strict zero-age history cutoff.
     tokio::time::sleep(std::time::Duration::from_millis(2)).await;
