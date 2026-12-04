@@ -165,7 +165,7 @@ fn request<T>(input: T) -> S3Request<T> {
     }
 }
 
-#[utoipa::path(post,operation_id="create_web_upload",path="/api/v1/buckets/{bucket}/uploads",params(("bucket"=Uuid,Path)),request_body=UploadInput,responses((status=201,body=Transfer)))]
+#[utoipa::path(post,operation_id="create_web_upload",path="/api/v1/buckets/{bucket}/uploads",params(("bucket"=Uuid,Path)),request_body=UploadInput,responses((status=201,description="New upload",body=Transfer),(status=200,description="Existing upload",body=Transfer)))]
 pub(super) async fn create(
     State(app): State<Arc<App>>,
     Extension(actor): Extension<Identity>,
@@ -204,7 +204,7 @@ pub(super) async fn create(
         modified_at: input.modified_at,
         overwrite: input.overwrite,
     };
-    let response = app
+    let (response, existing) = app
         .create_multipart(
             request(CreateMultipartUploadInput {
                 bucket: name,
@@ -234,7 +234,12 @@ pub(super) async fn create(
             .as_deref()
             .context("missing upload id")?,
     )?;
-    Ok((StatusCode::CREATED, Json(detail(&app, &actor, id).await?)))
+    let status = if existing {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(detail(&app, &actor, id).await?)))
 }
 #[utoipa::path(get,operation_id="list_uploads",path="/api/v1/uploads",params(Filter),responses((status=200,body=TransferPage)))]
 pub(super) async fn list(

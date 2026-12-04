@@ -107,7 +107,7 @@ impl App {
         req: S3Request<CreateMultipartUploadInput>,
         principal: Option<&Principal>,
         web: Option<WebUpload>,
-    ) -> Result<S3Response<CreateMultipartUploadOutput>> {
+    ) -> Result<(S3Response<CreateMultipartUploadOutput>, bool)> {
         reject_features(&req.headers)?;
         let i = req.input;
         let bucket = self.bucket(&i.bucket, true).await?;
@@ -151,22 +151,17 @@ impl App {
                 max_active: self.config.uploads.max_active_uploads,
             })
             .await?;
-        if existing {
-            return Ok(S3Response::new(CreateMultipartUploadOutput {
-                bucket: Some(i.bucket),
-                key: Some(i.key),
-                upload_id: Some(id.to_string()),
-                ..Default::default()
-            }));
-        }
-        Ok(S3Response::new(CreateMultipartUploadOutput {
+        let mut output = CreateMultipartUploadOutput {
             bucket: Some(i.bucket),
             key: Some(i.key),
             upload_id: Some(id.to_string()),
-            checksum_algorithm: i.checksum_algorithm,
-            checksum_type: checksum_type.map(ChecksumType::from),
             ..Default::default()
-        }))
+        };
+        if !existing {
+            output.checksum_algorithm = i.checksum_algorithm;
+            output.checksum_type = checksum_type.map(ChecksumType::from);
+        }
+        Ok((S3Response::new(output), existing))
     }
     pub async fn upload_part(
         &self,

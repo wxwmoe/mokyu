@@ -13,34 +13,38 @@ export interface UploadJob {
   controller: AbortController; running: boolean; paused: boolean; checkCompletion?: boolean
 }
 export const uploads = reactive<UploadJob[]>([])
-let worker: Worker | undefined, sequence = 0
-const hashes = new Map<number, { resolve: (value: string) => void; reject: (error: unknown) => void; cleanup: () => void }>()
-function hash(blob: Blob, signal: AbortSignal): Promise<string> {
+type HashTask = { resolve: (value: string) => void; reject: (error: unknown) => void; cleanup: () => void }
+const workers: { worker: Worker; tasks: Map<number, HashTask> }[] = []
+let sequence = 0
+function hash(blob: Blob, signal: AbortSignal, lane = 0): Promise<string> {
   signal.throwIfAborted()
-  if (!worker) {
-    worker = new Worker(new URL('./upload-hash.worker.ts', import.meta.url), { type: 'module' })
+  if (!workers[lane]) {
+    const worker = new Worker(new URL('./upload-hash.worker.ts', import.meta.url), { type: 'module' })
+    const tasks = new Map<number, HashTask>()
+    workers[lane] = { worker, tasks }
     worker.onmessage = ({ data }) => {
-      const task = hashes.get(data.id); if (!task) return
-      hashes.delete(data.id); task.cleanup()
+      const task = tasks.get(data.id); if (!task) return
+      tasks.delete(data.id); task.cleanup()
       if (data.error) task.reject(new ApiError(0, 'FileReadFailed')); else task.resolve(data.hash)
     }
     worker.onerror = () => {
-      for (const task of hashes.values()) { task.cleanup(); task.reject(new ApiError(0, 'FileReadFailed')) }
-      hashes.clear(); worker?.terminate(); worker = undefined
+      for (const task of tasks.values()) { task.cleanup(); task.reject(new ApiError(0, 'FileReadFailed')) }
+      tasks.clear(); worker.terminate(); delete workers[lane]
     }
   }
+  const { worker, tasks } = workers[lane]!
   return new Promise((resolve, reject) => {
     const id = ++sequence
-    const abort = () => { hashes.delete(id); worker?.postMessage({ id, cancel: true }); reject(signal.reason) }
+    const abort = () => { tasks.delete(id); worker.postMessage({ id, cancel: true }); reject(signal.reason) }
     signal.addEventListener('abort', abort, { once: true })
-    hashes.set(id, { resolve, reject, cleanup: () => signal.removeEventListener('abort', abort) })
-    worker!.postMessage({ id, blob })
+    tasks.set(id, { resolve, reject, cleanup: () => signal.removeEventListener('abort', abort) })
+    worker.postMessage({ id, blob })
   })
 }
 function valid(job: UploadJob) { job.controller.signal.throwIfAborted(); if (session.value?.id !== job.owner) throw new ApiError(401, 'Unauthorized') }
-function json<T>(job: UploadJob, path: string, body: unknown): Promise<T> {
+function json<T>(job: UploadJob, path: string, body: unknown, format: 'json' | 'response' = 'json'): Promise<T> {
   valid(job)
-  return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: job.controller.signal })
+  return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: job.controller.signal }, format)
 }
 async function send(job: UploadJob, part: number, blob: Blob, digest: string): Promise<Part> {
   await ensureAuth()
@@ -93,7 +97,19 @@ async function receiptList(job: UploadJob) {
   } while (after)
   return parts
 }
-function refresh() { queries.invalidateQueries({ queryKey: ['transfers'] }); queries.invalidateQueries({ queryKey: ['objects'] }); queries.invalidateQueries({ queryKey: ['quota'] }) }
+let refreshTimer: number | undefined
+function refresh() {
+  function invalidate() {
+    refreshTimer = undefined
+    for (const key of ['transfers', 'objects', 'quota']) queries.invalidateQueries({ queryKey: [key] })
+  }
+  if (uploads.some(job => job.running)) {
+    refreshTimer ??= window.setTimeout(invalidate, 1000)
+  } else {
+    window.clearTimeout(refreshTimer)
+    invalidate()
+  }
+}
 
 function applyTerminal(job: UploadJob, transfer: Transfer) {
   if (transfer.status !== 'completed' && transfer.status !== 'aborted') return false
@@ -107,7 +123,7 @@ function applyTerminal(job: UploadJob, transfer: Transfer) {
   return true
 }
 
-async function checkCompletion(job: UploadJob) {
+async function checkCompletion(job: UploadJob, retry = false) {
   if (!job.checkCompletion || !job.transfer) return
   const id = job.transfer.id, controller = job.controller
   const current = () => job.checkCompletion && job.controller === controller && !controller.signal.aborted && session.value?.id === job.owner
@@ -117,7 +133,7 @@ async function checkCompletion(job: UploadJob) {
       queryFn: () => api<Transfer>(`/api/v1/uploads/${id}`, { signal: controller.signal }),
     })
     if (!current()) return
-    if (applyTerminal(job, transfer)) { refresh(); return }
+    if (applyTerminal(job, transfer)) { pump(); refresh(); return }
     job.transfer = transfer
     job.state = transfer.status === 'completing' ? 'completing' : 'failed'
   } catch (error) {
@@ -125,15 +141,24 @@ async function checkCompletion(job: UploadJob) {
       job.checkCompletion = false; job.state = 'failed'; job.error = error
     }
   }
+  if (retry && current() && job.state === 'completing') {
+    window.setTimeout(() => { if (current()) void checkCompletion(job, true) }, 5000)
+  }
 }
 
 export function syncTransfers(transfers: Transfer[]) {
   const rows = new Map(transfers.map(transfer => [transfer.id, transfer]))
+  let finished = false
   for (const job of uploads) {
     const remote = job.transfer && rows.get(job.transfer.id)
-    if (remote && applyTerminal(job, remote)) continue
-    if (job.checkCompletion && (!remote || remote.status === 'completing' || job.state === 'completing')) void checkCompletion(job)
+    const previous = job.state
+    if (remote && applyTerminal(job, remote)) {
+      if (previous !== job.state) finished = true
+      continue
+    }
+    if (job.checkCompletion && job.state !== 'completing' && (!remote || remote.status === 'completing')) void checkCompletion(job)
   }
+  if (finished) pump()
 }
 
 function measureUpload(job: UploadJob, size: number) {
@@ -152,27 +177,45 @@ function measureUpload(job: UploadJob, size: number) {
   }, 1000)
 }
 
-// One file at a time, with two bounded part workers shared by the whole page.
-async function run(job: UploadJob) {
+function slotsFor(job: UploadJob) { return Number(job.input.size) <= 1024 * 1024 ? 1 : 2 }
+
+async function run(job: UploadJob, slots: number) {
   job.running = true; job.checkCompletion = false; job.error = undefined; job.controller = markRaw(new AbortController())
   try {
     valid(job)
-    if (!job.transfer) job.transfer = await json<Transfer>(job, `/api/v1/buckets/${job.bucket}/uploads`, job.input)
-    const transfer = await api<Transfer>(`/api/v1/uploads/${job.transfer.id}`, { signal: job.controller.signal })
+    let transfer: Transfer, created = false
+    if (job.transfer) {
+      transfer = await api<Transfer>(`/api/v1/uploads/${job.transfer.id}`, { signal: job.controller.signal })
+    } else {
+      const response = await json<Response>(job, `/api/v1/buckets/${job.bucket}/uploads`, job.input, 'response')
+      transfer = await response.json() as Transfer
+      created = response.status === 201 && transfer.parts === 0
+    }
     job.transfer = transfer
     if (applyTerminal(job, transfer)) return
     if (transfer.status === 'completing') { job.state = 'completing'; job.checkCompletion = true; return }
     if (transfer.status !== 'active') throw new ApiError(409, 'OperationAborted')
     const file = job.file!, size = Number(transfer.part_size), total = Math.max(1, Math.ceil(file.size / size))
-    const received = await receiptList(job), receipts = new Map<number, Part>()
+    const received = created ? [] : await receiptList(job), receipts = new Map<number, Part>()
     job.accepted = 0; job.verified = 0; job.state = 'checking'
-    for (const part of received) {
-      if (job.paused) break
-      valid(job)
-      const blob = file.slice((part.number - 1) * size, part.number * size)
-      if (blob.size !== Number(part.size) || !part.sha256 || await hash(blob, job.controller.signal) !== part.sha256) throw new ApiError(409, 'ResumeMismatch')
-      receipts.set(part.number, { number: part.number, etag: part.etag, sha256: part.sha256 }); job.accepted += blob.size; job.verified++
+    let cursor = 0, mismatch: unknown
+    async function verify(lane: number) {
+      try {
+        while (!job.paused && !mismatch && cursor < received.length) {
+          valid(job)
+          const part = received[cursor++]!
+          const blob = file.slice((part.number - 1) * size, part.number * size)
+          if (blob.size !== Number(part.size) || !part.sha256 || await hash(blob, job.controller.signal, lane) !== part.sha256) throw new ApiError(409, 'ResumeMismatch')
+          receipts.set(part.number, { number: part.number, etag: part.etag, sha256: part.sha256 }); job.accepted += blob.size; job.verified++
+        }
+      } catch (error) { mismatch ??= error }
     }
+    if (slots === 2 && received.length > 1 && navigator.hardwareConcurrency > 1) {
+      const checks = [verify(0), verify(1)], secondary = workers[1]
+      try { await Promise.all(checks) }
+      finally { if (secondary && workers[1] === secondary) { secondary.worker.terminate(); delete workers[1] } }
+    } else await verify(0)
+    if (mismatch) throw mismatch
     if (job.paused) { job.state = 'paused'; return }
     job.state = 'uploading'
     let next = 1, failure: unknown
@@ -194,7 +237,7 @@ async function run(job: UploadJob) {
       }
     }
     const meter = measureUpload(job, file.size)
-    try { await Promise.all([partWorker(), partWorker()]) }
+    try { if (slots === 1) await partWorker(); else await Promise.all([partWorker(), partWorker()]) }
     finally { window.clearInterval(meter) }
     if (failure) throw failure
     if (job.paused) { job.state = 'paused'; return }
@@ -206,14 +249,27 @@ async function run(job: UploadJob) {
     else if (job.state !== 'aborted' && job.state !== 'completed') { job.state = job.paused ? 'paused' : 'failed'; job.error = error }
   } finally {
     job.running = false
-    if (job.checkCompletion) void checkCompletion(job)
-    refresh(); pump()
+    if (job.checkCompletion) void checkCompletion(job, true)
+    pump(); refresh()
   }
 }
 function pump() {
-  if (uploads.some(job => job.running)) return
-  const job = uploads.find(job => job.state === 'queued' && job.file && !job.paused)
-  if (job) void run(job)
+  let free = 2
+  for (const job of uploads) if (job.running) free -= slotsFor(job)
+  if (!free) return
+  const pending = new Set<string>()
+  for (const job of uploads) {
+    if (!job.running && (job.state === 'completed' || job.state === 'aborted')) continue
+    const key = job.bucket + '/' + job.input.key
+    if (pending.has(key)) continue
+    pending.add(key)
+    if (job.running || job.state !== 'queued' || !job.file || job.paused) continue
+    const slots = slotsFor(job)
+    if (slots > free) break
+    void run(job, slots)
+    free -= slots
+    if (!free) break
+  }
 }
 export function enqueue(files: File[], bucket: string, prefix: string, publicRead: boolean, overwrite: boolean) {
   if (!session.value) return
@@ -225,7 +281,7 @@ export function enqueue(files: File[], bucket: string, prefix: string, publicRea
   }
   pump()
 }
-export function pause(job: UploadJob) { job.paused = true; if (!job.running) job.state = 'paused' }
+export function pause(job: UploadJob) { job.paused = true; if (!job.running) { job.state = 'paused'; pump() } }
 export function resume(job: UploadJob) { if (job.running || !job.file) return; job.paused = false; job.state = 'queued'; pump() }
 export function reselect(transfer: Transfer, file: File) {
   if (file.size !== Number(transfer.expected_size) || file.name !== transfer.file_name) throw new ApiError(409, 'ResumeMismatch')
@@ -247,11 +303,12 @@ export async function cancel(job?: UploadJob, transfer?: Transfer) {
   const id = transfer?.id || job?.transfer?.id
   try { if (id) await api(`/api/v1/uploads/${id}`, { method: 'DELETE' }); if (job) job.file = undefined }
   catch (error) { if (job) { job.state = 'failed'; job.error = error }; throw error }
-  finally { refresh(); pump() }
+  finally { pump(); refresh() }
 }
 watch(() => session.value?.id, (owner, previous) => {
   if (owner === previous) return
+  window.clearTimeout(refreshTimer); refreshTimer = undefined
   for (const job of uploads) { job.paused = true; job.state = 'aborted'; job.controller.abort(); job.file = undefined }
-  uploads.splice(0); worker?.terminate(); worker = undefined
+  uploads.splice(0); for (const lane of workers) lane?.worker.terminate(); workers.length = 0
 })
 window.addEventListener('beforeunload', event => { if (uploads.some(job => job.running)) { event.preventDefault(); event.returnValue = '' } })

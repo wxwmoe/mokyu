@@ -7286,6 +7286,16 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Existing upload */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Transfer"];
+                };
+            };
+            /** @description New upload */
             201: {
                 headers: {
                     [name: string]: unknown;

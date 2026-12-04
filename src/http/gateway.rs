@@ -387,6 +387,7 @@ impl S3 for Gateway {
         self.0
             .create_multipart(req, None, None)
             .await
+            .map(|(response, _)| response)
             .map_err(internal)
     }
     async fn upload_part(

@@ -310,7 +310,7 @@ S3 源使用 `{type:"s3",external_id,prefix?}`，引用同项目内有读取授�
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `POST /api/v1/buckets/{bucket}/uploads` | client_id、key、file_name、size、content_type、可选 modified_at/public_read/overwrite；幂等创建 |
+| `POST /api/v1/buckets/{bucket}/uploads` | 按 client_id 幂等创建。新任务返回 201，重复请求返回 200，两者都带任务详情。参数为 key、file_name、size、content_type，可选 modified_at、public_read、overwrite |
 | `GET /api/v1/uploads`、`GET /api/v1/uploads/{id}` | 分页目录 / 详情及存储落盘状态 |
 | `GET /api/v1/uploads/{id}/parts` | 已接收分片及 SHA-256，每页最多 1000 |
 | `PUT /api/v1/uploads/{id}/parts/{number}` | 原始字节和 Base64 `X-Content-SHA256` |

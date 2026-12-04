@@ -79,12 +79,15 @@ try:
     tail = b'end'
     upload, body = start('folder/a +%.bin', len(first) + len(tail))
     repeat = admin.post(url + '/api/v1/buckets/' + bucket['id'] + '/uploads', json=body)
-    assert repeat.status_code == 201 and repeat.json()['id'] == upload['id']
+    assert repeat.status_code == 200 and repeat.json()['id'] == upload['id']
     changed = admin.post(url + '/api/v1/buckets/' + bucket['id'] + '/uploads', json={**body, 'size': '1'})
     assert changed.status_code == 400
     wrong = admin.put(url + '/api/v1/uploads/' + upload['id'] + '/parts/2', headers={'X-Content-SHA256': base64.b64encode(bytes(32)).decode()}, data=tail)
     assert wrong.status_code == 400 and wrong.json()['code'] == 'BadDigest', wrong.text
     last = part(upload['id'], 2, tail)
+    replay = admin.post(url + '/api/v1/buckets/' + bucket['id'] + '/uploads', json=body)
+    assert replay.status_code == 200 and replay.json()['parts'] == 1
+    assert replay.json()['received_bytes'] == str(len(tail))
     head = part(upload['id'], 1, first)
     listing = admin.get(url + '/api/v1/uploads/' + upload['id'] + '/parts').json()
     assert [p['number'] for p in listing['parts']] == [1, 2]
