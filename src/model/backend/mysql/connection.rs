@@ -256,6 +256,16 @@ pub(super) async fn open(
     } else {
         None
     };
+    let options = if server == Server::MariaDb {
+        // Budget pooled statement caches against half of the server-wide limit.
+        let limit = queries::prepared_statement_limit()
+            .fetch_one(&mut owner)
+            .await?;
+        let connections = u64::from(budget.database_connections) + 1;
+        options.statement_cache_capacity((limit / 2 / connections).min(256) as usize)
+    } else {
+        options
+    };
     let pool = MySqlPoolOptions::new()
         .min_connections(0)
         .max_connections(budget.database_connections)

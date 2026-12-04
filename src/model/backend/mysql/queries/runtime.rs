@@ -209,6 +209,10 @@ pub(in super::super) fn claim_runtime() -> Scalar<'static, Option<i32>> {
     sqlx::query_scalar("SELECT GET_LOCK(SHA2(CONCAT('mokyu:runtime:',DATABASE()),256),0)")
 }
 
+pub(in super::super) fn prepared_statement_limit() -> Scalar<'static, u64> {
+    sqlx::query_scalar("SELECT CAST(@@GLOBAL.max_prepared_stmt_count AS UNSIGNED)")
+}
+
 pub(in super::super) fn owns_runtime() -> Scalar<'static, bool> {
     sqlx::query_scalar(
         "SELECT COALESCE(IS_USED_LOCK(SHA2(CONCAT('mokyu:runtime:',DATABASE()),256))=CONNECTION_ID(),FALSE)",
