@@ -126,6 +126,7 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
             "MOKYU_DUMP_DB must be outside the read-only source"
         );
     }
+    let mut checked = String::new();
     let (total, bytes) = sel.visit(&db, |item| {
         if let Some(d) = &dest {
             super::multipart::part_width(item.size.try_into()?, d.part)?;
@@ -147,7 +148,7 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
             );
         }
         if matches!(target, Target::Local(_)) {
-            sel.check_collision(&db, &item.key)?;
+            sel.check_collision(&db, &item.key, &mut checked)?;
         }
         if let (Some(d), Some(src)) = (&dest, &id.location.endpoint)
             && endpoint(src)? == d.endpoint
@@ -232,6 +233,7 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
                                         d.part,
                                     )
                                     .await
+                                    .map(|outcome| (outcome, None))
                             }
                             None => {
                                 let _slot = schedule.slots.acquire().await?;
@@ -240,7 +242,7 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
                         }
                     }
                     .await;
-                    if matches!(result, Ok(Outcome::Verified | Outcome::Skipped)) {
+                    if matches!(result, Ok((Outcome::Verified | Outcome::Skipped, _))) {
                         object_progress.finish(item.size as u64);
                     }
                     (item, result)
@@ -248,7 +250,12 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
             })
             .buffer_unordered(count);
         futures_util::pin_mut!(jobs);
+        let mut completed_files = Vec::new();
         while let Some((item, outcome)) = jobs.next().await {
+            let outcome = outcome.map(|(outcome, task)| {
+                completed_files.extend(task);
+                outcome
+            });
             match outcome {
                 Ok(Outcome::Published) => {
                     published += 1;
@@ -275,6 +282,15 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
                 }
             }
             progress.done();
+        }
+        if !completed_files.is_empty() {
+            let tx = db.unchecked_transaction()?;
+            let mut delete = tx.prepare_cached("DELETE FROM dump_files WHERE task=?")?;
+            for task in completed_files {
+                delete.execute([task])?;
+            }
+            drop(delete);
+            tx.commit()?;
         }
     }
     progress.print(true);

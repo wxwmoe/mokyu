@@ -24,6 +24,7 @@ pub(super) struct Item {
     pub seq: i64,
 }
 const QUERY: &str = "SELECT key,size,seq FROM objects WHERE bucket=?1 AND generation=?2 AND key>=coalesce(?6,?3) AND (?4 IS NULL OR key<?4) AND (?5 OR key=?3) AND (?6 IS NULL OR key>?6) ORDER BY key LIMIT ?7";
+const PAGE_SIZE: i64 = 128;
 
 impl Selection {
     pub fn parse(db: &Connection, uri: &str) -> Result<Self> {
@@ -84,7 +85,7 @@ impl Selection {
         let mut n = 0u64;
         let mut bytes = 0u64;
         loop {
-            let page = self.page(db, after.as_deref(), 128)?;
+            let page = self.page(db, after.as_deref(), PAGE_SIZE)?;
             let Some(last) = page.last() else { break };
             after = Some(last.key.clone());
             for item in page {
@@ -104,37 +105,73 @@ impl Selection {
         Ok((n, bytes))
     }
     pub fn list(&self, db: &Connection, mut out: impl Write) -> Result<()> {
+        if !self.recursive {
+            self.visit(db, |item| {
+                writeln!(out, "{}\t{} B", item.key.escape_debug(), item.size)?;
+                Ok(())
+            })?;
+            return Ok(());
+        }
+        let mut stmt = db.prepare(
+            "SELECT key,size FROM objects WHERE bucket=?1 AND generation=?2 AND key>=?3 ORDER BY key",
+        )?;
+        let mut lower = self.prefix.clone();
         let mut previous = String::new();
-        self.visit(db, |item| {
-            let relative = if self.recursive {
-                &item.key[self.prefix.len()..]
-            } else {
-                &item.key
-            };
-            if self.recursive
-                && let Some((dir, _)) = relative.split_once('/')
-            {
-                let dir = format!("{dir}/");
-                if previous != dir {
+        let mut children = 0;
+        loop {
+            let mut rows = stmt.query(params![self.bucket, self.generation, lower])?;
+            loop {
+                let Some(row) = rows.next()? else {
+                    return Ok(());
+                };
+                let key = row.get_ref(0)?.as_str()?;
+                let Some(relative) = key.strip_prefix(&self.prefix) else {
+                    return Ok(());
+                };
+                if let Some(i) = relative.find('/') {
+                    let dir = &relative[..=i];
+                    if previous == dir {
+                        children += 1;
+                        // Keep scanning small sibling directories without restarting the query.
+                        if children < PAGE_SIZE {
+                            continue;
+                        }
+                        // In binary key order, replacing the final '/' with '0' skips its subtree.
+                        lower.truncate(self.prefix.len());
+                        lower.push_str(&relative[..i]);
+                        lower.push('0');
+                        break;
+                    }
                     writeln!(out, "{}", dir.escape_debug())?;
-                    previous = dir;
+                    previous.clear();
+                    previous.push_str(dir);
+                    children = 1;
+                } else {
+                    let size = u64::try_from(row.get::<_, i64>(1)?)?;
+                    writeln!(out, "{}\t{} B", relative.escape_debug(), size)?;
                 }
-            } else {
-                writeln!(out, "{}\t{} B", relative.escape_debug(), item.size)?;
             }
-            Ok(())
-        })?;
-        Ok(())
+        }
     }
-    pub fn check_collision(&self, db: &Connection, key: &str) -> Result<()> {
-        if self.recursive {
-            let relative = key
-                .strip_prefix(&self.prefix)
-                .context("invalid selection")?;
+    pub fn check_collision(&self, db: &Connection, key: &str, checked: &mut String) -> Result<()> {
+        if !self.recursive {
+            return Ok(());
+        }
+        let relative = key
+            .strip_prefix(&self.prefix)
+            .context("invalid selection")?;
+        let Some(last) = relative.rfind('/') else {
+            return Ok(());
+        };
+        let directory = &relative[..=last];
+        if !checked.starts_with(directory) {
             let mut stmt = db.prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM objects WHERE bucket=? AND generation=? AND key=?)",
             )?;
-            for (i, _) in relative.match_indices('/') {
+            for (i, _) in directory.match_indices('/') {
+                if checked.starts_with(&directory[..=i]) {
+                    continue;
+                }
                 let parent = &key[..self.prefix.len() + i];
                 ensure!(
                     !stmt.query_row(params![self.bucket, self.generation, parent], |r| r
@@ -142,6 +179,8 @@ impl Selection {
                     "local file and directory collide at {parent}"
                 );
             }
+            checked.clear();
+            checked.push_str(directory);
         }
         Ok(())
     }
@@ -280,10 +319,11 @@ pub(super) fn preview(
     target: &Target,
 ) -> Result<()> {
     let mut sample = Vec::new();
+    let mut checked = String::new();
     let (count, bytes) = sel.visit(db, |item| {
         let out = target.mapped(sel, &item.key)?;
         if matches!(target, Target::Local(_)) {
-            sel.check_collision(db, &item.key)?;
+            sel.check_collision(db, &item.key, &mut checked)?;
             target.protect_local(&out, identity, db_path)?;
         }
         if sample.len() < 10 {
@@ -309,20 +349,68 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shared_directories_preserve_collision_checks() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(crate::storage::journal::catalog::Catalog::SCHEMA)?;
+        let bucket = Uuid::new_v4();
+        db.execute("INSERT INTO buckets VALUES(?,1,'media',3,0,1)", [bucket])?;
+        db.execute(
+            "INSERT INTO objects VALUES(?,1,'photos/ab',1,0,NULL)",
+            [bucket],
+        )?;
+        let selection = Selection::parse(&db, "mokyu://media/photos/")?;
+        let mut checked = String::new();
+        for key in [
+            "photos/a/sub/1",
+            "photos/a/sub/2",
+            "photos/a/other/3",
+            "photos/ab-1",
+        ] {
+            selection.check_collision(&db, key, &mut checked)?;
+        }
+        assert!(
+            selection
+                .check_collision(&db, "photos/ab/file", &mut checked)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn list_distinguishes_exact_keys_from_prefixes() -> Result<()> {
         let db = Connection::open_in_memory()?;
         db.execute_batch(crate::storage::journal::catalog::Catalog::SCHEMA)?;
         let bucket = Uuid::new_v4();
         db.execute("INSERT INTO buckets VALUES(?,1,'media',3,0,1)", [bucket])?;
-        for (seq, key) in (1_i64..).zip(["photos/a", "photos/sub/b", "photos/sub/c"]) {
+        for (seq, key) in (1_i64..).zip([
+            "photos/a",
+            "photos/sub/b",
+            "photos/sub/c",
+            "photos/sub0",
+            "photos/\u{732b}/a",
+            "photos/\u{732b}/b",
+            "photos/\u{732b}0",
+            "photos0",
+        ]) {
             db.execute(
                 "INSERT INTO objects VALUES(?,1,?,?,4,NULL)",
                 params![bucket, key, seq],
             )?;
         }
+        for n in 0..PAGE_SIZE + 2 {
+            db.execute(
+                "INSERT INTO objects VALUES(?,1,?,?,4,NULL)",
+                params![bucket, format!("photos/sub/child-{n}"), n + 10],
+            )?;
+        }
         for (uri, expected) in [
             ("mokyu://media/photos/sub/b", "photos/sub/b\t4 B\n"),
-            ("mokyu://media/photos/", "a\t4 B\nsub/\n"),
+            (
+                "mokyu://media/photos/",
+                "a\t4 B\nsub/\nsub0\t4 B\n\u{732b}/\n\u{732b}0\t4 B\n",
+            ),
+            ("mokyu://media/", "photos/\nphotos0\t4 B\n"),
+            ("mokyu://media/empty/", ""),
         ] {
             let mut output = Vec::new();
             Selection::parse(&db, uri)?.list(&db, &mut output)?;

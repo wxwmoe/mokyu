@@ -351,8 +351,10 @@ impl Transfer<'_, '_> {
             headers.insert("x-amz-checksum-sha256", hash.parse()?);
         }
         let length = body.len() as u64;
+        headers.insert("content-length", length.to_string().parse()?);
+        let digest = hex::encode(STANDARD.decode(hash)?);
         let reply = c
-            .bytes(Method::PUT, Some(key), query, headers, body)
+            .request(Method::PUT, Some(key), query, headers, body.into(), &digest)
             .await?;
         let headers = c.empty(reply).await?;
         ensure!(

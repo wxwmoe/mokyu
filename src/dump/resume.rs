@@ -26,7 +26,7 @@ impl Transfer<'_, '_> {
         ))?);
         Ok(*h.finalize().as_bytes())
     }
-    pub async fn local(&self, path: &Path) -> Result<Outcome> {
+    pub async fn local(&self, path: &Path) -> Result<(Outcome, Option<[u8; 32]>)> {
         let dest = super::selection::absolute(path)?;
         let task = self.task(dest.to_str().context("local filename must be UTF-8")?)?;
         let db = self.reader.db;
@@ -64,7 +64,7 @@ impl Transfer<'_, '_> {
                 }
                 db.execute("DELETE FROM dump_files WHERE task=?", [task])?;
             }
-            return Ok(out);
+            return Ok((out, None));
         }
         let mut candidate = None;
         if let Some((token, dev, ino, confirmed, digest)) = record {
@@ -206,7 +206,6 @@ impl Transfer<'_, '_> {
             fs::remove_file(&part)?;
         }
         dir.sync_all()?;
-        db.execute("DELETE FROM dump_files WHERE task=?", [task])?;
-        Ok(outcome)
+        Ok((outcome, Some(task)))
     }
 }
