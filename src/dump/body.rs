@@ -1,4 +1,4 @@
-use super::{origin::Backend, selection::Item};
+use super::{chunk_cache, origin::Backend, selection::Item};
 use crate::{
     content::{
         codec, compression,
@@ -30,6 +30,7 @@ pub(super) struct Reader<'a> {
     key: codec::Key,
     layout: Layout,
     raw_checks: [tokio::sync::Mutex<()>; 16],
+    chunks: chunk_cache::ChunkCache,
 }
 struct Extent {
     offset: u64,
@@ -39,7 +40,11 @@ struct Extent {
     pack: Option<Pack>,
 }
 impl Reader<'_> {
-    pub fn new<'a>(db: &'a Connection, backend: &'a Backend) -> Result<Reader<'a>> {
+    pub fn new<'a>(
+        db: &'a Connection,
+        backend: &'a Backend,
+        cache_bytes: usize,
+    ) -> Result<Reader<'a>> {
         db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS raw_pages(id BLOB,offset INTEGER,digest BLOB,PRIMARY KEY(id,offset)); CREATE TEMP TABLE IF NOT EXISTS raw_ready(id BLOB PRIMARY KEY);")?;
         Ok(Reader {
             db,
@@ -47,6 +52,7 @@ impl Reader<'_> {
             pool: compression::Pool::new(Default::default(), 1)?,
             key: codec::Key::new("aes-256-gcm", backend.source.material)?,
             raw_checks: Default::default(),
+            chunks: chunk_cache::ChunkCache::new(cache_bytes),
             layout: Layout::for_local(backend.source.connection.r#type == "local"),
         })
     }
@@ -316,6 +322,9 @@ impl Reader<'_> {
         let mut members = Vec::new();
         for e in &extents {
             if let Some((id, entry)) = e.material.pack_member()? {
+                if self.chunks.ready(e.material.reference()) {
+                    continue;
+                }
                 let pack = e.pack.as_ref().context("missing member pack")?;
                 let size = u64::try_from(pack.stored_size.context("missing pack length")?)?;
                 sizes.insert(id, size);
@@ -331,9 +340,17 @@ impl Reader<'_> {
         pack_ranges::runs(members, |spans, range| groups.push((spans.to_vec(), range)));
         let mut encoded = BTreeMap::new();
         for (spans, range) in groups {
+            if spans.len() == 1 {
+                continue;
+            }
             let id = spans[0].0;
             let path = self.layout.pack(id);
-            let data = self.range(path.as_ref(), range.clone(), sizes[&id]).await?;
+            let data = self
+                .chunks
+                .pack_range(id, &range, || {
+                    self.range(path.as_ref(), range.clone(), sizes[&id])
+                })
+                .await?;
             for (_, start, end) in spans {
                 encoded.insert(
                     (id, start),
@@ -352,27 +369,59 @@ impl Reader<'_> {
                     ..
                 } => {
                     let (_, entry) = e.material.pack_member()?.context("missing pack member")?;
-                    frame::decode_entry(
-                        e.pack.as_ref().context("missing pack")?,
-                        &entry,
-                        encoded
-                            .get(&(*id, *offset))
-                            .context("missing member bytes")?
-                            .to_vec(),
-                        &self.keys(chunk.block_key_id)?,
-                        &self.pool,
-                        true,
-                    )?
+                    let pack = e.pack.as_ref().context("missing pack")?;
+                    self.chunks
+                        .read(
+                            e.material.reference(),
+                            usize::try_from(chunk.raw_size)?,
+                            || async {
+                                let data = match encoded.get(&(*id, *offset)) {
+                                    Some(bytes) => bytes.clone(),
+                                    None => {
+                                        let size = u64::try_from(
+                                            pack.stored_size.context("missing pack length")?,
+                                        )?;
+                                        let range = entry.position.range(
+                                            entry.raw_size,
+                                            size,
+                                            pack.member_count,
+                                        )?;
+                                        self.range(self.layout.pack(*id).as_ref(), range, size)
+                                            .await?
+                                    }
+                                };
+                                frame::decode_entry(
+                                    pack,
+                                    &entry,
+                                    data.to_vec(),
+                                    &self.keys(chunk.block_key_id)?,
+                                    &self.pool,
+                                    true,
+                                )
+                            },
+                        )
+                        .await?
                 }
                 Material::Chunk { chunk } => {
-                    let path = import::path(&e.material, true, self.layout)?;
-                    let body =
-                        journal::source::bytes(&*self.backend.store, &path, codec::MAX_FILE as u64)
-                            .await?
-                            .with_context(|| format!("missing {path}"))?;
-                    let keys = self.keys(chunk.block_key_id)?;
-                    codec::validate_metadata(chunk, &keys)?;
-                    codec::decode(chunk, body, &keys, 0, &self.pool)?.0
+                    self.chunks
+                        .read(
+                            e.material.reference(),
+                            usize::try_from(chunk.raw_size)?,
+                            || async {
+                                let path = import::path(&e.material, true, self.layout)?;
+                                let body = journal::source::bytes(
+                                    &*self.backend.store,
+                                    &path,
+                                    codec::MAX_FILE as u64,
+                                )
+                                .await?
+                                .with_context(|| format!("missing {path}"))?;
+                                let keys = self.keys(chunk.block_key_id)?;
+                                codec::validate_metadata(chunk, &keys)?;
+                                Ok(codec::decode(chunk, body, &keys, 0, &self.pool)?.0)
+                            },
+                        )
+                        .await?
                 }
                 Material::Raw { source } => {
                     source.validate()?;

@@ -172,7 +172,6 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
     let recovery = *blake3::hash(&serde_json::to_vec(id)?).as_bytes();
     let mut resumed = 0;
     let mut reused = 0u64;
-    let reader = Reader::new(&db, &backend)?;
     use futures_util::{StreamExt, stream};
     const M: u64 = 1024 * 1024;
     let available = memory - 8 * M;
@@ -181,7 +180,13 @@ pub(super) async fn run(path: &Path, id: &Identity, sel: Selection, target: Targ
     } else {
         requested.min((available / (48 * M)).clamp(1, 10000) as usize)
     };
-    let slot = available / count as u64;
+    let cache = if total > 1 {
+        available.saturating_sub(count as u64 * 48 * M).min(16 * M)
+    } else {
+        0
+    };
+    let reader = Reader::new(&db, &backend, cache as usize)?;
+    let slot = (available - cache) / count as u64;
     let buffer = slot / 3;
     let window = ((slot - buffer).saturating_sub(12 * M) / 3).clamp(M, 32 * M);
     let schedule = Schedule {

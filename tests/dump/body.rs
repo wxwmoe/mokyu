@@ -44,7 +44,7 @@ async fn raw_ranges_are_bound_to_the_verified_source() -> Result<()> {
     let origin = origin(store.clone())?;
     let id = Uuid::new_v4();
     let db = Connection::open_in_memory()?;
-    let reader = Reader::new(&db, &origin)?;
+    let reader = Reader::new(&db, &origin, 0)?;
     let path = "objects/test";
     let mut bytes = vec![42; RAW_WINDOW as usize + 100];
     let md5 = Md5::digest(&bytes);
@@ -75,7 +75,7 @@ async fn staged_raw_verifies_the_resumed_bytes_before_releasing_the_tail() -> Re
     let origin = origin(store.clone())?;
     let db = Connection::open_in_memory()?;
     db.execute_batch(include_str!("../../src/storage/journal/catalog.sql"))?;
-    let reader = Reader::new(&db, &origin)?;
+    let reader = Reader::new(&db, &origin, 0)?;
     let data = vec![17; RAW_WINDOW as usize + 123];
     let item = Item {
         key: "video".into(),
