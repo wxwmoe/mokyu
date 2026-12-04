@@ -602,7 +602,6 @@ impl App {
                 context.ranges=crate::storage::pack_ranges::Window::new(rows.iter().filter_map(|row| row.pack_range()));
                 let first_position=position;
                 let cutoff=rows.last().map(|r| r.extent.offset_bytes+i64::from(r.extent.length)).unwrap_or(end).min(end);
-                let savings=context.ranges.savings;
                 let multiple=context.ranges.multiple;
                 let mut all_origin=true;
                 let context=Arc::new(context);
@@ -631,7 +630,7 @@ impl App {
                     if let Some(source)=source { app.storage.access.demand(&mut demand,source,count,origin); }
                     all_origin &= origin;
                     if position==cutoff && multiple && all_origin {
-                        app.storage.access.pack_read(stream.id,first_position,position,savings);
+                        app.storage.access.pack_read(stream.id,first_position,position,context.ranges.savings());
                     }
                     yield data.slice(skip..skip+count);
                     if position==end {break;}

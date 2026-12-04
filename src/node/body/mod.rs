@@ -449,7 +449,14 @@ impl Reader {
                     .await
                 }
             };
-            let encoded = window.read(pack, span, size, &self.packs, fetch).await?;
+            let serial_s3 = || {
+                prepared.backend(storage).is_ok_and(|backend| {
+                    backend.store.native.is_none() && backend.profile.read_concurrency == Some(1)
+                })
+            };
+            let encoded = window
+                .read(pack, span, size, &self.packs, serial_s3, fetch)
+                .await?;
             let cpu = self.cpu.clone().acquire_owned().await?;
             let chunk = chunk.clone();
             let pool = self.pool.clone();
@@ -1161,7 +1168,7 @@ fn stream_once(
                     }
                     all_origin &= origin;
                     if begin+length as u64==batch_end && all_origin && window.multiple && !reads.reader.background && !current.verify {
-                        reads.node.access.pack_read(value.stream,batch_start as i64,batch_end as i64,window.savings);
+                        reads.node.access.pack_read(value.stream,batch_start as i64,batch_end as i64,window.savings());
                     }
                     yield bytes.slice(source_offset as usize..(source_offset + length) as usize);
                 }

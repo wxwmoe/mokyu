@@ -2562,7 +2562,18 @@ impl Storage {
             .await
         };
         match window {
-            Some(window) => window.read(pack, span, size, &self.pack_work, fetch).await,
+            Some(window) => {
+                let serial_s3 = || {
+                    self.store_backend(storage).is_ok_and(|target| {
+                        !target.is_local
+                            && target.native.is_none()
+                            && target.profile.read_concurrency == Some(1)
+                    })
+                };
+                window
+                    .read(pack, span, size, &self.pack_work, serial_s3, fetch)
+                    .await
+            }
             None => fetch(span).await,
         }
     }
