@@ -92,9 +92,10 @@ async fn native_snapshot_pages_keep_public_mappings_and_stream_rows() -> Result<
                 Ok(())
             })?;
             store
-                .put(&Path::from(part.path), bytes.clone().into())
+                .put(&Path::from(part.path.as_str()), bytes.clone().into())
                 .await?;
-            page(&store, &format, description, &mut decoder, &mut sink).await?;
+            let frames = Frames::open(&store, &part.path, None).await?;
+            page(frames, &format, description, &mut decoder, &mut sink).await?;
         }
         assert!(decoder.complete() && decoders.complete());
         assert_eq!(decoded_mappings, physical);

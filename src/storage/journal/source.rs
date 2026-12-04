@@ -15,7 +15,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
@@ -407,23 +407,38 @@ impl Source {
                 catalog.scope(&index.buckets, &index.excluded)?;
                 let mut decoder = Decoder::default();
                 let mut seen = std::collections::HashSet::new();
-                for page in manifest.pages {
-                    ensure!(
-                        seen.insert((page.owner, page.number))
-                            && page.bytes <= u64::from(MAX_LIMIT),
-                        "invalid snapshot page reference"
-                    );
-                    if let Some(selected) = buckets
-                        && page.first_bucket == page.last_bucket
-                        && page.first_bucket.is_some_and(|id| !selected.contains(&id))
-                    {
+                // Open S3 bodies ahead, but decode in order because a record may span pages.
+                let width = if self.connection.r#type == "s3" { 3 } else { 1 };
+                let pages = futures_util::stream::iter(manifest.pages)
+                    .map(|page| {
+                        let valid = page.bytes <= u64::from(MAX_LIMIT)
+                            && seen.insert((page.owner, page.number));
+                        async move {
+                            ensure!(valid, "invalid snapshot page reference");
+                            let skip = buckets.is_some_and(|selected| {
+                                page.first_bucket == page.last_bucket
+                                    && page.first_bucket.is_some_and(|id| !selected.contains(&id))
+                            });
+                            let frames = if skip {
+                                None
+                            } else {
+                                let path = snapshot::page_path(page.owner, page.number);
+                                Some(stream::Frames::open(store, &path, None).await?)
+                            };
+                            Ok::<_, anyhow::Error>((page, frames))
+                        }
+                    })
+                    .buffered(width);
+                futures_util::pin_mut!(pages);
+                while let Some((page, frames)) = pages.try_next().await? {
+                    let Some(frames) = frames else {
                         ensure!(
                             decoder.complete(),
                             "snapshot record crosses bucket boundary"
                         );
                         continue;
-                    }
-                    stream::page(store, &format, &page, &mut decoder, catalog).await?;
+                    };
+                    stream::page(frames, &format, &page, &mut decoder, catalog).await?;
                 }
                 ensure!(decoder.complete(), "incomplete snapshot record");
                 sequence = manifest.sequence;
@@ -431,8 +446,22 @@ impl Source {
             }
             let prefix = Path::from(format!("{ROOT}/changes/{}", epoch.simple()));
             let head = local.map(|l| l.head(&format)).transpose()?.flatten();
-            let mut listed = store.list(Some(&prefix));
-            while let Some(meta) = listed.try_next().await? {
+            let s3 = self.connection.r#type == "s3";
+            let after = (s3 && sequence > 0).then(|| Path::from(segment_path(epoch, sequence)));
+            let mut listed = match &after {
+                Some(offset) => store.list_with_offset(Some(&prefix), offset),
+                None => store.list(Some(&prefix)),
+            };
+            let mut allow_fallback = after.is_some();
+            loop {
+                let mut next = listed.try_next().await;
+                if allow_fallback && next.is_err() {
+                    // Some compatible backends support LIST but reject StartAfter.
+                    listed = store.list(Some(&prefix));
+                    next = listed.try_next().await;
+                }
+                allow_fallback = false;
+                let Some(meta) = next? else { break };
                 let name = meta.location.to_string();
                 let active = local.is_some() && name.ends_with(".part");
                 let logical = if active {
@@ -458,7 +487,29 @@ impl Source {
             }
             let mut decoder = Decoder::default();
             let mut salvaged = end.and_then(|p| p.salvaged.clone());
-            while let Some((first, physical)) = catalog.pop()? {
+            let mut pending = futures_util::stream::FuturesOrdered::new();
+            let width = if s3 { 3 } else { 1 };
+            loop {
+                while pending.len() < width {
+                    let Some((first, physical)) = catalog.pop()? else {
+                        break;
+                    };
+                    let prefix_len = end
+                        .and_then(|p| p.salvaged.as_ref())
+                        .filter(|p| p.first == first)
+                        .map(|p| p.bytes)
+                        .or_else(|| {
+                            head.filter(|h| h.first == first && !h.sealed)
+                                .map(|h| h.bytes)
+                        });
+                    pending.push_back(async move {
+                        let frames = stream::Frames::open(store, &physical, prefix_len).await;
+                        (first, prefix_len, frames)
+                    });
+                }
+                let Some((first, prefix_len, frames)) = pending.next().await else {
+                    break;
+                };
                 let path = segment_path(epoch, first);
                 ensure!(
                     sequence.checked_add(1) == Some(first),
@@ -466,15 +517,18 @@ impl Source {
                 );
                 let pinned = salvaged.as_ref().filter(|s| s.first == first);
                 let open = head.filter(|h| h.first == first && !h.sealed);
-                let prefix_len = pinned.map(|v| v.bytes).or_else(|| open.map(|h| h.bytes));
                 let segment = stream::Segment {
-                    physical: &physical,
                     first,
                     previous: tail,
                     prefix: prefix_len,
                 };
                 let (last, digest, bytes_hash) = segment
-                    .read(store, &format, &mut decoder, catalog)
+                    .read(
+                        frames.with_context(|| format!("cannot open {path}"))?,
+                        &format,
+                        &mut decoder,
+                        catalog,
+                    )
                     .await
                     .with_context(|| format!("cannot read {path}"))?;
                 if let Some(size) = prefix_len {

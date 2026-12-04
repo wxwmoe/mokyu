@@ -76,7 +76,11 @@ impl Frames {
             digest: blake3::Hasher::new(),
         })
     }
-    async fn open(store: &dyn ObjectStore, path: &str, prefix: Option<u64>) -> Result<Self> {
+    pub(super) async fn open(
+        store: &dyn ObjectStore,
+        path: &str,
+        prefix: Option<u64>,
+    ) -> Result<Self> {
         let options = GetOptions {
             range: prefix.map(|size| (0..size).into()),
             ..Default::default()
@@ -154,14 +158,13 @@ impl Frames {
 }
 
 pub(super) async fn page(
-    store: &dyn ObjectStore,
+    mut frames: Frames,
     f: &Format<'_>,
     page: &Page,
     decoder: &mut Decoder,
     sink: &mut impl Sink,
 ) -> Result<()> {
     let path = snapshot::page_path(page.owner, page.number);
-    let mut frames = Frames::open(store, &path, None).await?;
     ensure!(
         frames.remaining == page.bytes,
         "snapshot page size mismatch"
@@ -199,22 +202,20 @@ pub(super) async fn page(
     Ok(())
 }
 
-pub(super) struct Segment<'a> {
-    pub physical: &'a str,
+pub(super) struct Segment {
     pub first: u64,
     pub previous: [u8; 32],
     pub prefix: Option<u64>,
 }
-impl Segment<'_> {
+impl Segment {
     pub async fn read(
         &self,
-        store: &dyn ObjectStore,
+        mut frames: Frames,
         f: &Format<'_>,
         decoder: &mut Decoder,
         sink: &mut impl Sink,
     ) -> Result<(u64, [u8; 32], [u8; 32])> {
         let path = super::segment_path(f.epoch, self.first);
-        let mut frames = Frames::open(store, self.physical, self.prefix).await?;
         let mut sequence = self
             .first
             .checked_sub(1)
