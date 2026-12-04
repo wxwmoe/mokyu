@@ -731,9 +731,7 @@ async fn finish(
         .await?;
 
     if let Some(parent) = parent {
-        queries::update_parent_progress(parent)
-            .execute(&mut **db)
-            .await?;
+        transactions::refresh_parent_progress(db, parent).await?;
     }
     let wake = replication && !complete && error.is_none();
     if wake {
@@ -1359,9 +1357,7 @@ pub(crate) async fn exchange(
                         .execute(&mut *tx)
                         .await?;
                     if let Some(parent) = parent {
-                        queries::update_parent_progress(parent)
-                            .execute(&mut *tx)
-                            .await?;
+                        transactions::refresh_parent_progress(&mut tx, parent).await?;
                     }
                     break;
                 }
@@ -1762,9 +1758,7 @@ pub(crate) async fn exchange(
                 if assigned.is_none() {
                     q::release_permits(&permit_tokens).execute(&mut *tx).await?;
                     if let Some(parent) = parent {
-                        queries::update_parent_progress(parent)
-                            .execute(&mut *tx)
-                            .await?;
+                        transactions::refresh_parent_progress(&mut tx, parent).await?;
                     }
                 }
             } else {

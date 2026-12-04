@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(test)]
+#[path = "../../../../../tests/recovery/postgres_task_progress.rs"]
+mod progress_tests;
+
 pub(in super::super) async fn task_page(
     pool: &PgPool,
     principal: &Principal,
@@ -63,6 +67,23 @@ pub(in super::super) async fn maintenance_mode(pool: &PgPool, enabled: bool) -> 
     Ok(())
 }
 
+pub(in super::super) async fn refresh_parent_progress(
+    tx: &mut Transaction<'_, Postgres>,
+    parent: Uuid,
+) -> Result<()> {
+    // Take the count's snapshot after any other child finishing this batch has committed.
+    if queries::lock_parent_progress(parent)
+        .fetch_optional(&mut **tx)
+        .await?
+        .is_some()
+    {
+        queries::update_parent_progress(parent)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 pub(in super::super) async fn finish_task(
     pool: &PgPool,
     input: crate::model::TaskFinish,
@@ -122,9 +143,7 @@ pub(in super::super) async fn finish_task(
         if state == "completed"
             && let Some(parent) = parent
         {
-            queries::update_parent_progress(parent)
-                .execute(&mut *tx)
-                .await?;
+            refresh_parent_progress(&mut tx, parent).await?;
         }
     }
     tx.commit().await?;

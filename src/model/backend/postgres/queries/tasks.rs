@@ -123,8 +123,15 @@ pub(in super::super) fn fail_owned_task<'q>(
         .bind(token)
 }
 
+pub(in super::super) fn lock_parent_progress(id: Uuid) -> Scalar<'static, Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM tasks WHERE id=$1 AND state IN ('queued','running') FOR NO KEY UPDATE",
+    )
+    .bind(id)
+}
+
 pub(in super::super) fn update_parent_progress(id: Uuid) -> Statement<'static> {
-    sqlx::query("UPDATE tasks p SET batch_completed=(SELECT count(*) FROM tasks c WHERE c.parent_task_id=p.id AND c.state='completed'),processed=(SELECT count(*) FROM tasks c WHERE c.parent_task_id=p.id AND c.state='completed'),state=CASE WHEN (SELECT count(*) FROM tasks c WHERE c.parent_task_id=p.id AND c.state='completed')>=coalesce(p.batch_total,0) THEN 'completed' ELSE p.state END,updated_at=now() WHERE p.id=$1 AND p.state IN ('queued','running')")
+    sqlx::query("UPDATE tasks p SET batch_completed=c.done,processed=c.done,state=CASE WHEN c.done>=coalesce(p.batch_total,0) THEN 'completed' ELSE p.state END,updated_at=now() FROM (SELECT count(*) AS done FROM tasks WHERE parent_task_id=$1 AND state='completed') c WHERE p.id=$1 AND p.state IN ('queued','running')")
         .bind(id)
 }
 
