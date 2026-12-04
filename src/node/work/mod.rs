@@ -583,10 +583,56 @@ impl Worker {
                             backend.store.ensure_verified().await?;
                         }
                         let mut outcomes = Vec::with_capacity(items.len());
-                        for item in items {
+                        let mut items = items.into_iter().peekable();
+                        let check = || -> Result<()> {
                             snapshot.lease.check()?;
                             for grant in &grants {
                                 grant.check()?;
+                            }
+                            Ok(())
+                        };
+                        while let Some(item) = items.next() {
+                            check()?;
+                            let known_chunk_or_pack = |item: &work::Deletion| {
+                                !item.inspect_age
+                                    && matches!(
+                                        item.source,
+                                        work::Physical::Chunk | work::Physical::Pack
+                                    )
+                            };
+                            if let Some(remote) = &backend.store.streaming
+                                && known_chunk_or_pack(&item)
+                            {
+                                let path = |x: &work::Deletion| {
+                                    if x.source.packed() {
+                                        crate::storage::location::Layout::S3.pack(x.location)
+                                    } else {
+                                        crate::storage::location::Layout::S3.chunk(x.location)
+                                    }
+                                };
+                                let mut paths = vec![path(&item)];
+                                while paths.len() < crate::storage::DELETE_BATCH {
+                                    let Some(next) = items.next_if(&known_chunk_or_pack) else {
+                                        break;
+                                    };
+                                    paths.push(path(&next));
+                                }
+                                let mut operation = self.node.io.delete.begin();
+                                let results = remote.delete_files(&paths, &check).await.unwrap_or_else(|error| {
+                                    tracing::debug!(%error, "physical deletion will be retried");
+                                    vec![false; paths.len()]
+                                });
+                                operation.finish(results.contains(&false));
+                                for deleted in results {
+                                    if deleted {
+                                        #[cfg(feature = "fault-injection")]
+                                        crate::faults::point("node-reclaimed-storage").await;
+                                        outcomes.push(work::Outcome::Deleted { stored_at: None });
+                                    } else {
+                                        outcomes.push(work::Outcome::Retry);
+                                    }
+                                }
+                                continue;
                             }
                             if let work::Physical::Native { operation } = item.source {
                                 let native = backend
@@ -654,6 +700,25 @@ impl Worker {
                                             upload.as_deref(),
                                         )
                                         .await?;
+                                }
+                                if let Some(remote) = &backend.store.streaming
+                                    && matches!(
+                                        item.source,
+                                        work::Physical::Chunk | work::Physical::Pack
+                                    )
+                                {
+                                    let mut operation = self.node.io.delete.begin();
+                                    let result = remote
+                                        .delete_files(std::slice::from_ref(&path), &check)
+                                        .await;
+                                    let deleted = result.as_deref().is_ok_and(|a| a == [true]);
+                                    operation.finish(!deleted);
+                                    if !deleted {
+                                        return Ok(work::Outcome::Retry);
+                                    }
+                                    #[cfg(feature = "fault-injection")]
+                                    crate::faults::point("node-reclaimed-storage").await;
+                                    return Ok(work::Outcome::Deleted { stored_at });
                                 }
                                 match backend.store.backend.delete(&path).await {
                                     Ok(()) | Err(object_store::Error::NotFound { .. }) => {

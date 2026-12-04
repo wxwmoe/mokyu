@@ -554,63 +554,83 @@ impl App {
                 .maintenance_store
                 .physical_candidates(packed, grace, batch.max(1) as i64, minimum, storage_id)
                 .await?;
-            for (id, location_id, unknown_age) in rows {
-                let path = if packed {
-                    self.storage.pack_path_for(storage_id, location_id)?
-                } else {
-                    self.storage.path_for(storage_id, location_id)?
-                };
-                if minimum > 0.0 && unknown_age {
-                    match self.storage.head_path_for(storage_id, &path).await {
-                        Ok(meta) => {
-                            self.maintenance_store
-                                .physical_age(packed, id, meta.last_modified)
-                                .await?;
-                        }
-                        Err(e)
-                            if matches!(
-                                e.downcast_ref::<object_store::Error>(),
-                                Some(object_store::Error::NotFound { .. })
-                            ) => {}
-                        Err(e) => {
-                            self.statistics.gc_failures.fetch_add(1, Ordering::Relaxed);
-                            self.maintenance_store
-                                .defer_delete(GcFile::chunk_or_pack(packed, id))
-                                .await?;
-                            tracing::warn!(error=%e,packed,%id,"cannot determine remote age; physical deletion deferred");
-                            continue;
+            let width = if self.storage.store_backend(storage_id)?.streaming.is_some() {
+                crate::storage::DELETE_BATCH
+            } else {
+                1
+            };
+            for group in rows.chunks(width) {
+                let mut ids = Vec::new();
+                let mut paths = Vec::new();
+                for &(id, location_id, unknown_age) in group {
+                    let path = if packed {
+                        self.storage.pack_path_for(storage_id, location_id)?
+                    } else {
+                        self.storage.path_for(storage_id, location_id)?
+                    };
+                    if minimum > 0.0 && unknown_age {
+                        match self.storage.head_path_for(storage_id, &path).await {
+                            Ok(meta) => {
+                                self.maintenance_store
+                                    .physical_age(packed, id, meta.last_modified)
+                                    .await?;
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.downcast_ref::<object_store::Error>(),
+                                    Some(object_store::Error::NotFound { .. })
+                                ) => {}
+                            Err(e) => {
+                                self.statistics.gc_failures.fetch_add(1, Ordering::Relaxed);
+                                self.maintenance_store
+                                    .defer_delete(GcFile::chunk_or_pack(packed, id))
+                                    .await?;
+                                tracing::warn!(error=%e,packed,%id,"cannot determine remote age; physical deletion deferred");
+                                continue;
+                            }
                         }
                     }
+                    let coord = self.coord.lock().await;
+                    if self.maintenance.load(Ordering::Acquire) {
+                        return Ok(count);
+                    }
+                    let sources = self.storage.source_gate.write().await;
+                    if self.storage.physical_active(location_id) {
+                        continue;
+                    }
+                    let changed = self
+                        .maintenance_store
+                        .claim_physical(packed, id, grace, minimum)
+                        .await?;
+                    drop(sources);
+                    drop(coord);
+                    if !changed {
+                        continue;
+                    }
+                    ids.push(id);
+                    paths.push(path);
                 }
-                let coord = self.coord.lock().await;
-                if self.maintenance.load(Ordering::Acquire) {
-                    return Ok(count);
-                }
-                let sources = self.storage.source_gate.write().await;
-                if self.storage.physical_active(location_id) {
+                if ids.is_empty() {
                     continue;
                 }
-                let changed = self
-                    .maintenance_store
-                    .claim_physical(packed, id, grace, minimum)
-                    .await?;
-                drop(sources);
-                drop(coord);
-                if !changed {
-                    continue;
-                }
-                match self.storage.delete_path_for(storage_id, &path).await {
-                    Ok(()) => {
+                let results = self
+                    .storage
+                    .delete_claimed_paths(storage_id, &paths)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, %storage_id, "physical deletion will be retried");
+                        vec![false; ids.len()]
+                    });
+                for (id, deleted) in ids.into_iter().zip(results) {
+                    if deleted {
                         self.maintenance_store
                             .delete_physical(packed, id, retention)
                             .await?;
                         count += 1;
-                    }
-                    Err(e) => {
+                    } else {
                         self.maintenance_store
                             .defer_delete(GcFile::chunk_or_pack(packed, id))
                             .await?;
-                        tracing::warn!(error=%e,packed,%id,"physical deletion will be retried");
                         self.statistics.gc_failures.fetch_add(1, Ordering::Relaxed);
                     }
                 }

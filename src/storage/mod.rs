@@ -41,6 +41,7 @@ pub(crate) mod relay;
 pub(crate) mod resource_gate;
 pub(crate) mod resume;
 mod s3;
+pub(crate) use s3::delete::BATCH as DELETE_BATCH;
 mod sources;
 mod sync;
 pub(crate) mod target;
@@ -976,16 +977,15 @@ impl Storage {
         }
         Ok(page.into_values().collect())
     }
-    async fn ensure_storage_verified(&self, storage_id: Uuid) -> Result<()> {
+    async fn ensure_storage_verified(&self, storage_id: Uuid) -> Result<Arc<StoreBackend>> {
         let target = self.store_backend(storage_id)?;
-        if target.identity_ready.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _check = target.identity_check.lock().await;
         if !target.identity_ready.load(Ordering::Acquire) {
-            self.check_storage_inner(&target).await?;
+            let _check = target.identity_check.lock().await;
+            if !target.identity_ready.load(Ordering::Acquire) {
+                self.check_storage_inner(&target).await?;
+            }
         }
-        Ok(())
+        Ok(target)
     }
     pub async fn check_identity(&self, startup: bool) -> Result<()> {
         let ids = self.storage_ids();
@@ -2761,9 +2761,33 @@ impl Storage {
         self.backend_write_bytes.fetch_add(size, Ordering::Relaxed);
         Ok(())
     }
+    pub(crate) async fn delete_claimed_paths(
+        &self,
+        storage_id: Uuid,
+        paths: &[Path],
+    ) -> Result<Vec<bool>> {
+        let target = self.ensure_storage_verified(storage_id).await?;
+        if let Some(remote) = &target.streaming {
+            let _permit = target.controls.acquire().await?;
+            let mut operation = self.operations[2].begin();
+            self.backend_deletes
+                .fetch_add(paths.len() as u64, Ordering::Relaxed);
+            let result = remote
+                .delete_files(paths, || self.background_writable())
+                .await;
+            operation.finish(result.as_ref().map_or(true, |items| items.contains(&false)));
+            return result;
+        }
+        let mut results = Vec::with_capacity(paths.len());
+        for path in paths {
+            results.push(self.delete_path_for(storage_id, path).await.inspect_err(|error| {
+                tracing::warn!(%error,%storage_id,%path,"physical deletion will be retried");
+            }).is_ok());
+        }
+        Ok(results)
+    }
     pub async fn delete_path_for(&self, storage_id: Uuid, path: &Path) -> Result<()> {
-        self.ensure_storage_verified(storage_id).await?;
-        let target = self.store_backend(storage_id)?;
+        let target = self.ensure_storage_verified(storage_id).await?;
         let _permit = target.controls.acquire().await?;
         self.background_writable()?;
         let mut operation = self.operations[2].begin();

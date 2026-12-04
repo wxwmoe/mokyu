@@ -16,6 +16,7 @@ use std::{sync::Arc, time::Duration};
 
 #[path = "s3_body.rs"]
 mod body;
+pub(crate) mod delete;
 mod sealed;
 pub(super) use body::upload_body;
 
