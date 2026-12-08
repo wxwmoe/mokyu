@@ -827,6 +827,7 @@ impl NodeWrites for Backend {
         let mut parts = Vec::with_capacity(count);
         for (operation, stream) in input.reads.into_iter().zip(streams) {
             let query = read::Query {
+                part_number: None,
                 restore_version: false,
                 version_id: None,
                 run: input.run,
@@ -2048,6 +2049,12 @@ impl NodeWrites for Backend {
             input.size == row.next_offset && row.intent.size.is_none_or(|s| s == input.size),
             s3s::s3_error!(IncompleteBody)
         );
+        ensure!(
+            !input.checksums.contains_key("part_ends")
+                || row.copy_source.is_some()
+                || row.owner_task_id.is_some(),
+            s3s::s3_error!(InvalidRequest, "part boundaries require a published source")
+        );
         if let Some(copy) = &row.copy_source {
             ensure!(
                 input.size == copy.size
@@ -2098,7 +2105,7 @@ impl NodeWrites for Backend {
                 sums,
                 record.summary.algorithm.as_deref(),
                 record.summary.checksum_type.as_deref(),
-                &parts,
+                parts.iter().map(|(size, sums)| (*size, sums)),
                 &record.conditions.checksums,
             )?;
             input.if_match = record.conditions.if_match.clone();

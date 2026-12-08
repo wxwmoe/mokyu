@@ -673,7 +673,8 @@ impl NodeReads for Backend {
                 s3s::s3_error!(AccessDenied)
             );
             Some(crate::model::mirroring::Start {
-                foreground: crate::model::mirroring::foreground(&input.headers),
+                foreground: input.part_number.is_none()
+                    && crate::model::mirroring::foreground(&input.headers),
                 bucket: bucket.id,
                 key: object,
                 revision,

@@ -1,5 +1,5 @@
 use super::{node_read, session::Run};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -212,7 +212,7 @@ pub(crate) struct Publish {
     pub operation: Uuid,
     pub size: i64,
     pub etag: String,
-    pub checksums: std::collections::BTreeMap<String, String>,
+    pub checksums: std::collections::BTreeMap<String, serde_json::Value>,
     pub if_match: Option<String>,
     pub if_none: Option<String>,
 }
@@ -229,10 +229,36 @@ impl Publish {
                     .parse::<u32>()
                     .is_ok_and(|parts| (1..=10000).contains(&parts)))
                 && etag.next().is_none()
-                && self.checksums.len() <= 11,
+                && self.checksums.len() <= 12,
             "invalid publication"
         );
         for (name, value) in &self.checksums {
+            if name == "part_ends" {
+                let ends = value.as_array().context("invalid multipart boundaries")?;
+                ensure!(
+                    (1..=10_000).contains(&ends.len())
+                        && self
+                            .etag
+                            .rsplit_once('-')
+                            .and_then(|(_, n)| n.parse::<usize>().ok())
+                            == Some(ends.len()),
+                    "invalid multipart part count"
+                );
+                let mut previous = 0;
+                for (index, end) in ends.iter().enumerate() {
+                    let end = end.as_i64().context("invalid multipart end")?;
+                    ensure!(
+                        end >= previous
+                            && end <= self.size
+                            && (index + 1 == ends.len() || end - previous >= 5 * 1024 * 1024),
+                        "invalid multipart boundaries"
+                    );
+                    previous = end;
+                }
+                ensure!(previous == self.size, "invalid multipart size");
+                continue;
+            }
+            let value = value.as_str().context("invalid checksum metadata")?;
             ensure!(
                 matches!(
                     name.as_str(),
@@ -307,6 +333,22 @@ mod tests {
         assert!(input.validate().is_err());
         input.etag = "d41d8cd98f00b204e9800998ecf8427e-2".into();
         input.validate()?;
+        input.etag = "900150983cd24fb0d6963f7d28e17f72-2".into();
+        input.size = 5_242_883;
+        input.checksums.insert(
+            "part_ends".into(),
+            serde_json::json!([5_242_880, 5_242_883]),
+        );
+        assert!(input.validate().is_ok());
+        for ends in [
+            serde_json::json!([4, 5_242_883]),
+            serde_json::json!([5_242_880, 0]),
+            serde_json::json!([5_242_880]),
+        ] {
+            input.checksums.insert("part_ends".into(), ends);
+            assert!(input.validate().is_err());
+        }
+        input.checksums.clear();
         input.checksums.insert("sha256".into(), "x\ny".into());
         assert!(input.validate().is_err());
         Ok(())

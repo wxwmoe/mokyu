@@ -174,6 +174,7 @@ impl Gateway {
                 request: super::image::request(image_query)?,
             };
         }
+        let mut part_number = None;
         let mut version_id = None;
         if let Some(query) = image_query {
             for (name, value) in axum::extract::Query::<Vec<(String, String)>>::try_from_uri(
@@ -181,6 +182,21 @@ impl Gateway {
             )?
             .0
             {
+                if !web && name == "partNumber" {
+                    let number = value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|v| (1..=10_000).contains(v))
+                        .ok_or_else(|| s3s::s3_error!(InvalidArgument))?;
+                    ensure!(
+                        part_number.replace(number).is_none(),
+                        s3s::s3_error!(InvalidArgument)
+                    );
+                    ensure!(
+                        !headers.contains_key("range"),
+                        s3s::s3_error!(InvalidRequest)
+                    );
+                }
                 if name == "versionId" {
                     ensure!(
                         version_id.is_none() && crate::model::history::valid_id(&value),
@@ -197,13 +213,16 @@ impl Gateway {
         let reuse = anonymous
             && access.is_none()
             && matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+            && part_number.is_none()
             && object::reuse_public(headers);
-        let proxy =
-            anonymous && !head && super::delivery::proxy_request(headers, "x_accel_redirect");
+        let proxy = anonymous
+            && !head
+            && part_number.is_none()
+            && super::delivery::proxy_request(headers, "x_accel_redirect");
         let mut headers = headers.clone();
         headers.remove("x-mokyu-image-source");
         let mut memory = None;
-        if !proxy && !head && access.is_none() {
+        if !proxy && !head && access.is_none() && part_number.is_none() {
             let accept = compression::AcceptEncoding::new(&headers);
             if accept
                 .select(|_| true)
@@ -251,6 +270,7 @@ impl Gateway {
                 .collect()
         };
         let mut input = wire::ReadRequest {
+            part_number,
             version_id,
             route: Some(wire::ReadRoute { route: Some(route) }),
             access_key: access.unwrap_or_default(),
@@ -371,7 +391,7 @@ impl Gateway {
                 }
             }
         }
-        delivery::response(
+        let mut read = delivery::response(
             &self.reads,
             request.prepared,
             head,
@@ -380,7 +400,16 @@ impl Gateway {
             request.compression,
             None,
         )
-        .await
+        .await?;
+        if request.input.part_number.is_some()
+            && read.status.is_success()
+            && let Some(count) = gateway::part_count(&read.checksums)
+        {
+            read.partial = true;
+            read.headers
+                .insert("x-amz-mp-parts-count", count.to_string().parse()?);
+        }
+        Ok(read)
     }
 
     async fn image(
@@ -811,14 +840,25 @@ impl Gateway {
                         .await?,
                     )
                 } else {
-                    let small = target.signed && request.method() == Method::PUT && !key.is_empty()
+                    let small = target.signed
+                        && request.method() == Method::PUT
+                        && !key.is_empty()
                         && !target.query.iter().any(|value| value == "uploadId")
                         && !request.headers().contains_key("x-amz-copy-source")
-                        && request.body().size_hint().upper().is_some_and(|n| n <= 1024 * 1024);
-                    let (write, turn) = self.writes.prepare(
-                        s3::access_key(request.headers(), request.uri().query()).unwrap_or_default(),
-                        bucket, small,
-                    ).await?;
+                        && request
+                            .body()
+                            .size_hint()
+                            .upper()
+                            .is_some_and(|n| n <= 1024 * 1024);
+                    let (write, turn) = self
+                        .writes
+                        .prepare(
+                            s3::access_key(request.headers(), request.uri().query())
+                                .unwrap_or_default(),
+                            bucket,
+                            small,
+                        )
+                        .await?;
                     _small_put = turn;
                     PreparedRequest::Write(write)
                 }

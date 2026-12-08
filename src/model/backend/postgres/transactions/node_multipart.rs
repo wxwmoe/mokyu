@@ -140,6 +140,7 @@ pub(in super::super) async fn node_complete_sources(
     let mut parts = Vec::with_capacity(count);
     for (operation, stream) in input.reads.into_iter().zip(streams) {
         let query = read::Query {
+            part_number: None,
             restore_version: false,
             version_id: None,
             run: input.run,

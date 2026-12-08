@@ -7,7 +7,7 @@ use crate::{
     content::codec,
     upload::checksum,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use s3s::{
@@ -128,6 +128,43 @@ pub fn checked_range(range: Range, size: i64) -> S3Result<std::ops::Range<u64>> 
         return Err(invalid_range(size));
     }
     Ok(span)
+}
+
+/// Completed streams retain the end offset of each client part, in completion order.
+/// A stream without a recorded manifest is available as one complete part.
+pub(crate) fn part_range(
+    sums: &serde_json::Value,
+    size: i64,
+    number: i32,
+) -> Result<Option<std::ops::Range<u64>>> {
+    ensure!((1..=10_000).contains(&number), s3_error!(InvalidArgument));
+    let Some(ends) = sums.get("part_ends") else {
+        ensure!(number == 1, invalid_range(size));
+        return Ok(None);
+    };
+    let ends = ends.as_array().context("invalid multipart boundaries")?;
+    let index = (number - 1) as usize;
+    let end = ends
+        .get(index)
+        .ok_or_else(|| invalid_range(size))?
+        .as_u64()
+        .context("invalid multipart end")?;
+    let start = if index == 0 {
+        0
+    } else {
+        ends[index - 1]
+            .as_u64()
+            .context("invalid multipart start")?
+    };
+    ensure!(
+        start <= end && end <= size as u64 && ends.last().and_then(|v| v.as_i64()) == Some(size),
+        "invalid multipart boundaries"
+    );
+    Ok(Some(start..end))
+}
+
+pub(crate) fn part_count(sums: &serde_json::Value) -> Option<i32> {
+    sums.get("part_ends")?.as_array()?.len().try_into().ok()
 }
 
 pub fn if_range_matches(s: &StoredStream, headers: &hyper::HeaderMap) -> bool {
@@ -347,21 +384,25 @@ impl S3Access for Gateway {
 
 pub(super) fn check_request(cx: &S3AccessContext<'_>) -> S3Result<()> {
     reject_features(cx.headers()).map_err(internal)?;
-    if matches!(
-        cx.s3_op().name(),
-        "GetObject" | "HeadObject" | "GetObjectAcl" | "PutObjectAcl"
-    ) && cx
-        .uri()
-        .query()
-        .unwrap_or("")
-        .split('&')
-        .map(|p| crate::http::decode_path(p.split('=').next().unwrap_or("")))
-        .collect::<Result<Vec<_>>>()
-        .map_err(internal)?
-        .iter()
-        .any(|k| k == "partNumber" || (k == "versionId" && cx.s3_op().name().ends_with("Acl")))
+    let op = cx.s3_op().name();
+    let acl = matches!(op, "GetObjectAcl" | "PutObjectAcl");
+    let ranged = matches!(op, "GetObject" | "HeadObject") && cx.headers().contains_key("range");
+    if (acl || ranged)
+        && let Some(query) = cx.uri().query()
     {
-        return Err(s3_error!(NotImplemented, "unsupported object subresource"));
+        for pair in query.split('&') {
+            let name =
+                crate::http::decode_path(pair.split('=').next().unwrap_or("")).map_err(internal)?;
+            if acl && matches!(name.as_str(), "partNumber" | "versionId") {
+                return Err(s3_error!(NotImplemented, "unsupported object subresource"));
+            }
+            if ranged && name == "partNumber" {
+                return Err(s3_error!(
+                    InvalidRequest,
+                    "partNumber and Range cannot be combined"
+                ));
+            }
+        }
     }
     if cx.s3_op().name() == "DeleteObject"
         && ["x-amz-if-match-last-modified-time", "x-amz-if-match-size"]
@@ -636,6 +677,7 @@ impl S3 for Gateway {
                     false,
                     &hyper::HeaderMap::new(),
                     i.checksum_mode.is_some(),
+                    i.part_number,
                 )
                 .await?;
                 return Ok(get_read(read, i.checksum_mode.is_some())?);
@@ -671,6 +713,7 @@ impl S3 for Gateway {
                             false,
                             light
                                 || i.range.is_some()
+                                || i.part_number.is_some()
                                 || req.headers.contains_key("if-range")
                                 || i.checksum_mode.is_some(),
                         )
@@ -743,10 +786,12 @@ impl S3 for Gateway {
             } else {
                 None
             };
-            let range = match requested {
-                Some(r) => checked_range(r, s.size)?,
-                None => 0..s.size as u64,
+            let selected_range = match i.part_number {
+                Some(number) => part_range(&s.checksums, s.size, number)?,
+                None => requested.map(|r| checked_range(r, s.size)).transpose()?,
             };
+            let partial = selected_range.is_some();
+            let range = selected_range.unwrap_or(0..s.size as u64);
             let m: Metadata = serde_json::from_value(s.metadata.clone())?;
             let cache = i.checksum_mode.is_none()
                 && super::object::cacheable(&req.headers)
@@ -760,8 +805,9 @@ impl S3 for Gateway {
             let mut out = GetObjectOutput {
                 version_id:version,
                 content_length: Some((range.end - range.start) as i64),
-                content_range: requested
-                    .map(|_| format!("bytes {}-{}/{}", range.start, range.end - 1, s.size)),
+                content_range: (partial && !range.is_empty())
+                    .then(|| format!("bytes {}-{}/{}", range.start, range.end - 1, s.size)),
+                parts_count: i.part_number.and_then(|_| part_count(&s.checksums)),
                 accept_ranges: Some("bytes".into()),
                 e_tag: Some(ETag::Strong(s.etag.clone())),
                 last_modified: Some(stamp(s.touched_at)),
@@ -774,7 +820,7 @@ impl S3 for Gateway {
                 expires: i.response_expires.map(http_date).transpose()?.or(m.expires),
                 ..Default::default()
             };
-            if i.checksum_mode.is_some() && requested.is_none() {
+            if i.checksum_mode.is_some() && !partial {
                 checksums!(out, &s.checksums);
                 out.checksum_type = object_checksum_type(&s.checksums);
             }
@@ -785,7 +831,7 @@ impl S3 for Gateway {
                     pin.expect("body read is protected"),
                     range.start as i64..range.end as i64,
                     permits,
-                    requested.is_some(),
+                    partial,
                     cache,
                 )
                 .await?,
@@ -838,6 +884,7 @@ impl S3 for Gateway {
                     true,
                     &hyper::HeaderMap::new(),
                     i.checksum_mode.is_some(),
+                    i.part_number,
                 )
                 .await?;
                 return Ok(head_read(read, i.checksum_mode.is_some())?);
@@ -862,13 +909,18 @@ impl S3 for Gateway {
                 i.if_unmodified_since.as_ref(),
                 true,
             )?;
-            let range = match i.range {
-                Some(r) => checked_range(r, s.size)?,
-                None => 0..s.size as u64,
+            let selected_range = match i.part_number {
+                Some(number) => part_range(&s.checksums, s.size, number)?,
+                None => i.range.map(|r| checked_range(r, s.size)).transpose()?,
             };
+            let partial = selected_range.is_some();
+            let range = selected_range.unwrap_or(0..s.size as u64);
             let m: Metadata = serde_json::from_value(s.metadata)?;
             let mut out = HeadObjectOutput {
                 version_id: version,
+                parts_count: i.part_number.and_then(|_| part_count(&s.checksums)),
+                content_range: (partial && !range.is_empty())
+                    .then(|| format!("bytes {}-{}/{}", range.start, range.end - 1, s.size)),
                 content_length: Some((range.end - range.start) as i64),
                 accept_ranges: Some("bytes".into()),
                 e_tag: Some(ETag::Strong(s.etag)),
@@ -882,7 +934,7 @@ impl S3 for Gateway {
                 expires: m.expires,
                 ..Default::default()
             };
-            if i.checksum_mode.is_some() && i.range.is_none() {
+            if i.checksum_mode.is_some() && !partial {
                 checksums!(out, &s.checksums);
                 out.checksum_type = object_checksum_type(&s.checksums);
             }
@@ -1313,6 +1365,30 @@ pub(super) fn copy_location(input: &CopySource) -> Result<(&str, &str, Option<&s
 #[cfg(test)]
 mod range_tests {
     use super::*;
+
+    #[test]
+    fn completed_parts_use_original_offsets() -> anyhow::Result<()> {
+        use serde_json::json;
+        let ends = json!({"part_ends": [5_242_880, 11_534_353, 11_534_353]});
+        assert_eq!(part_count(&ends), Some(3));
+        assert_eq!(
+            part_range(&ends, 11_534_353, 2)?,
+            Some(5_242_880..11_534_353)
+        );
+        assert_eq!(
+            part_range(&ends, 11_534_353, 3)?,
+            Some(11_534_353..11_534_353)
+        );
+        for number in [0, 4, 10_001] {
+            assert!(part_range(&ends, 11_534_353, number).is_err());
+        }
+        assert!(part_range(&ends, 77, 1).is_err());
+        for size in [0, 1, 12_000_000] {
+            assert_eq!(part_range(&json!({}), size, 1)?, None);
+            assert!(part_range(&json!({}), size, 2).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn requested_ranges_always_contain_bytes() {

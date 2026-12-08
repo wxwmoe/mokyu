@@ -247,6 +247,7 @@ pub(crate) async fn read(
     );
     let original = source(&mut db, &job(&detail)?).await?;
     let query = read::Query {
+        part_number: None,
         restore_version: false,
         version_id: None,
         run: input.run,

@@ -102,8 +102,19 @@ def multipart():
     assert response["ETag"] == repeated["ETag"]
     combined = b"".join(data)
     assert read("multipart")[0] == combined
+    offset = 0
+    for number, part in enumerate(data, 1):
+        head = s3.head_object(Bucket=bucket, Key="multipart", PartNumber=number)
+        assert head["ContentLength"] == len(part) and head["PartsCount"] == len(data)
+        received, response = read("multipart", PartNumber=number)
+        assert received == part
+        assert response["ContentRange"] == f"bytes {offset}-{offset + len(part) - 1}/{len(combined)}"
+        offset += len(part)
+    error("InvalidRange", s3.get_object, Bucket=bucket, Key="multipart", PartNumber=len(data) + 1)
     s3.put_object(Bucket=bucket, Key="same-put", Body=combined)
     assert read("same-put")[0] == combined
+    head = s3.head_object(Bucket=bucket, Key="same-put", PartNumber=1)
+    assert head["ContentLength"] == len(combined) and "PartsCount" not in head
     # Complete may select a non-1 starting part; only the final part can be <5MiB.
     small = s3.create_multipart_upload(Bucket=bucket, Key="small-part")["UploadId"]
     one = s3.upload_part(Bucket=bucket, Key="small-part", UploadId=small, PartNumber=9, Body=b"a")
@@ -113,12 +124,12 @@ def multipart():
                                                     {"PartNumber": 10, "ETag": two["ETag"]}]})
     s3.complete_multipart_upload(Bucket=bucket, Key="small-part", UploadId=small,
                                 MultipartUpload={"Parts": [{"PartNumber": 10, "ETag": two["ETag"]}]})
-    assert read("small-part")[0] == b"b"
+    assert read("small-part", PartNumber=1)[0] == b"b"
     aborted = s3.create_multipart_upload(Bucket=bucket, Key="aborted")["UploadId"]
     s3.upload_part(Bucket=bucket, Key="aborted", UploadId=aborted, PartNumber=1, Body=b"pending")
     s3.abort_multipart_upload(Bucket=bucket, Key="aborted", UploadId=aborted)
     error("NoSuchUpload", s3.list_parts, Bucket=bucket, Key="aborted", UploadId=aborted)
-    print("PASS multipart late first part, replacement failure, complete retry, abort, protocol limits", flush=True)
+    print("PASS multipart late first part, replacement failure, complete retry, part reads, abort, protocol limits", flush=True)
 
 
 def literal_prefixes():

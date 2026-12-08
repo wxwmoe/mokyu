@@ -82,6 +82,7 @@ pub(crate) async fn read(
         .parse()?,
     );
     let query = read::Query {
+        part_number: None,
         restore_version: false,
         version_id: None,
         run: input.run,

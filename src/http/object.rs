@@ -255,6 +255,7 @@ pub(crate) async fn read(
     head: bool,
     overrides: &HeaderMap,
     checksum: bool,
+    part_number: Option<i32>,
 ) -> Result<Read> {
     if bucket_info.image_revision > 0 && !crate::app::reads::image_selected(bucket_info.id, key) {
         let route = crate::model::ReadRoute::Image {
@@ -362,6 +363,7 @@ pub(crate) async fn read(
                     request,
                     true,
                     light
+                        || part_number.is_some()
                         || checksum
                         || request.contains_key(header::RANGE)
                         || request.contains_key(header::IF_RANGE),
@@ -381,6 +383,7 @@ pub(crate) async fn read(
                     head,
                     overrides,
                     checksum,
+                    part_number,
                 )),
             )
             .await;
@@ -407,6 +410,7 @@ pub(crate) async fn read(
             HeaderValue::from_static("nosniff"),
         );
         if proxy_delivery
+            && part_number.is_none()
             && super::delivery::prepare(
                 app,
                 &stream,
@@ -436,7 +440,7 @@ pub(crate) async fn read(
             request,
             &headers,
             checksum,
-            force_identity,
+            force_identity || part_number.is_some(),
         ) else {
             return Err(super::problem(StatusCode::NOT_ACCEPTABLE, "NotAcceptable").0);
         };
@@ -464,7 +468,12 @@ pub(crate) async fn read(
                 partial: false,
             });
         }
-        let range = if range_requested && encoding == Encoding::Identity {
+        let range = if let Some(number) = part_number {
+            if let Some(count) = gateway::part_count(&stream.checksums) {
+                headers.insert("x-amz-mp-parts-count", count.to_string().parse()?);
+            }
+            gateway::part_range(&stream.checksums, stream.size, number)?
+        } else if range_requested && encoding == Encoding::Identity {
             Some(gateway::checked_range(
                 Range::parse(request[header::RANGE].to_str().unwrap_or(""))
                     .map_err(|_| gateway::invalid_range(stream.size))?,
@@ -486,7 +495,7 @@ pub(crate) async fn read(
                 HeaderValue::from_static(encoding.name()),
             );
         }
-        if range.is_some() {
+        if range.is_some() && !span.is_empty() {
             headers.insert(
                 header::CONTENT_RANGE,
                 format!("bytes {}-{}/{}", span.start, span.end - 1, stream.size).parse()?,

@@ -659,6 +659,7 @@ pub(crate) async fn respond(
             method == Method::HEAD,
             &HeaderMap::new(),
             false,
+            None,
         )
         .await?;
         return Ok(read.response());

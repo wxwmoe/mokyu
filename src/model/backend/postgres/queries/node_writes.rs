@@ -485,9 +485,9 @@ pub(in super::super) fn freeze_node_completion<'q>(
     sqlx::query("INSERT INTO node_completion_parts(upload_id,ordinal,part_number,stream_id,size,etag,checksums) SELECT $1,n.ordinal-1,p.part_number,s.id,s.size,s.etag,s.checksums FROM unnest($2::integer[]) WITH ORDINALITY AS n(number,ordinal) JOIN parts p ON p.upload_id=$1 AND p.part_number=n.number JOIN streams s ON s.id=p.stream_id").bind(upload).bind(numbers)
 }
 
-pub(in super::super) fn node_completion_checksums(upload: Uuid) -> Scalar<'static, Value> {
-    sqlx::query_scalar(
-        "SELECT checksums FROM node_completion_parts WHERE upload_id=$1 ORDER BY ordinal",
+pub(in super::super) fn node_completion_checksums(upload: Uuid) -> Rows<'static, (i64, Value)> {
+    sqlx::query_as(
+        "SELECT size,checksums FROM node_completion_parts WHERE upload_id=$1 ORDER BY ordinal",
     )
     .bind(upload)
 }

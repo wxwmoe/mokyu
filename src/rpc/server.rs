@@ -908,7 +908,15 @@ impl NodeWrites for Service {
         request: Request<wire::PublishWriteRequest>,
     ) -> Result<Response<wire::WriteReply>, Status> {
         let node = write_identity(&request)?;
-        let request = write_request(request)?;
+        // A copied object can retain up to 10,000 decimal i64 part boundaries.
+        if prost::Message::encoded_len(request.get_ref())
+            > model::node_write::REQUEST_LIMIT + 10_000 * 20
+        {
+            return Err(Status::resource_exhausted(
+                "publication exceeds message budget",
+            ));
+        }
+        let request = request.into_inner();
         let source = request
             .raw_source_id
             .as_deref()

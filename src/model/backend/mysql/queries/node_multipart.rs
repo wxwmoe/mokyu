@@ -56,9 +56,9 @@ pub(in super::super) fn save<'a>(
     .bind(Json(conditions))
     .bind(Json(summary))
 }
-pub(in super::super) fn checksums(upload: Uuid) -> Scalar<'static, serde_json::Value> {
-    sqlx::query_scalar(
-        "SELECT checksums FROM node_completion_parts WHERE upload_id=? ORDER BY ordinal",
+pub(in super::super) fn checksums(upload: Uuid) -> Rows<'static, (i64, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT size,checksums FROM node_completion_parts WHERE upload_id=? ORDER BY ordinal",
     )
     .bind(upload)
 }

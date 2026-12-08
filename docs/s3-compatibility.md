@@ -9,7 +9,7 @@ S3 入口默认 9000，公共读入口默认 9001。网关实现下列 S3 子集
 | HeadBucket / GetBucketLocation | 核对桶授权，区域为 runtime `requests.s3_region` |
 | ListBuckets | 仅列已授权桶，支持 prefix/region 过滤和分页；max-buckets 默认 1000，范围 1～10000 |
 | PutObject | 流式 CDC、校验、元数据、ACL 和条件发布；失败保留旧对象 |
-| GetObject / HeadObject | 原始字节、ETag、长度、时间、元数据及请求的已有 checksum；匿名公共读可协商压缩；单段 Range 和条件请求 |
+| GetObject / HeadObject | 原始字节、ETag、长度、时间、元数据及请求的已有 checksum；匿名公共读可协商压缩；支持单段 Range、按完成清单顺序读取分片的 `partNumber` 和条件请求 |
 | DeleteObject / DeleteObjects | 逻辑删除；单对象支持 If-Match ETag／`*`，条件与删除原子执行；批量最多 1000 项，需有 `object.delete` 权限。指定版本的条目还需 `object.versions.delete`。失败条目单独返回，`Quiet` 只省略成功条目。共享块由 GC 回收 |
 | GetBucketVersioning / PutBucketVersioning | 默认关闭；首次启用保留已有对象的 null 版本。暂停后覆盖同一键的 null 版本，保留有编号的历史。 |
 | ListObjectVersions | 按键和版本列举正文及删除标记，支持前缀和分隔符。续页时原样传回 `NextKeyMarker` 和返回的 `NextVersionIdMarker`，即使已删除上一页的版本也能继续。读取、复制或永久删除历史版本时使用条目自身的 `VersionId`。 |
@@ -36,7 +36,7 @@ S3 入口默认 9000，公共读入口默认 9001。网关实现下列 S3 子集
 | GetBucketWebsite / PutBucketWebsite / DeleteBucketWebsite | 使用管理 Web/API |
 | ListObjects V1 | 使用 ListObjectsV2 |
 | lifecycle、tagging、object lock、replication、IAM、STS | 不提供对应能力 |
-| 浏览器 POST 表单上传、SSE、read partNumber、write offset、按大小／修改时间条件删除、批量条件删除 | 拒绝相关请求字段 |
+| 浏览器 POST 表单上传、SSE、write offset、按大小／修改时间条件删除、批量条件删除 | 拒绝相关请求字段 |
 | expected-owner、request-payer、SSE-C/SSE-KMS／复制源 SSE、标签、重定向、任意 grant、MFA、保留策略 | 拒绝扩展字段。CopyObject 沿用源校验算法 |
 
 ## Mastodon 媒体接入
@@ -55,7 +55,9 @@ S3_PROTOCOL=https
 S3_PERMISSION=public-read
 ```
 
-用实际配置的签名区域替换示例值。更新并重启 Mastodon 的 Web 与后台进程后，发布一张图片，从未登录的浏览器打开原图和缩略图。应用若同时存放私有文件，应为这些对象保留私有 ACL。
+用实际配置的签名区域替换示例值。Mastodon 的后台进程生成视频缩略图时需要重新下载原文件。可以省略 `S3_FORCE_SINGLE_REQUEST`。Ruby SDK 会先查询第一片，再按对象大小选择整文件、并行字节范围或并行分片下载。旧对象没有保留分片边界时，Mokyu 将整文件作为一片提供，SDK 仍可按字节范围并行下载。
+
+更新并重启 Mastodon 的 Web 与后台进程后，各发布一张图片和一段视频，从未登录的浏览器打开原文件和缩略图。应用若同时存放私有文件，应为这些对象保留私有 ACL。
 
 ## 寻址与权限
 

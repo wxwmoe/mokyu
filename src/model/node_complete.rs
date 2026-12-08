@@ -201,29 +201,35 @@ pub(crate) fn checksums<'a>(
     mut sums: Value,
     algorithm: Option<&str>,
     checksum_type: Option<&str>,
-    parts: impl IntoIterator<Item = &'a Value>,
+    parts: impl IntoIterator<Item = (i64, &'a Value)>,
     expected: &BTreeMap<String, String>,
 ) -> Result<Value> {
-    if let Some(algorithm) = algorithm {
-        let name = algorithm.to_ascii_lowercase();
-        if checksum_type == Some("COMPOSITE") {
-            let mut check =
-                crate::upload::Integrity::new(&hyper::HeaderMap::new(), Some(algorithm))?;
-            let mut count = 0;
-            for part in parts {
-                check.update(
-                    &STANDARD.decode(part[&name].as_str().context("part checksum missing")?)?,
-                );
-                count += 1;
-            }
-            let (_, composite) = check.finish(None)?;
-            sums[&name] = serde_json::json!(format!(
-                "{}-{count}",
-                composite[&name].as_str().context("composite missing")?
-            ));
+    let mut composite = algorithm
+        .filter(|_| checksum_type == Some("COMPOSITE"))
+        .map(|name| crate::upload::Integrity::new(&hyper::HeaderMap::new(), Some(name)))
+        .transpose()?;
+    let name = algorithm.map(str::to_ascii_lowercase);
+    let mut offset = 0i64;
+    let mut ends = Vec::new();
+    for (size, part) in parts {
+        ensure!(size >= 0, "invalid multipart length");
+        offset = offset
+            .checked_add(size)
+            .context("multipart length overflow")?;
+        ends.push(offset);
+        if let (Some(check), Some(name)) = (&mut composite, &name) {
+            check.update(&STANDARD.decode(part[name].as_str().context("part checksum missing")?)?);
         }
+    }
+    if let (Some(check), Some(name)) = (composite, &name) {
+        let (_, digest) = check.finish(None)?;
+        let value = digest[name].as_str().context("composite missing")?;
+        sums[name] = serde_json::json!(format!("{value}-{}", ends.len()));
+    }
+    if algorithm.is_some() {
         sums["type"] = serde_json::json!(checksum_type);
     }
+    sums["part_ends"] = serde_json::json!(ends);
     for (name, value) in expected {
         ensure!(
             sums.get(name).and_then(Value::as_str) == Some(value),

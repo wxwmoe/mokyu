@@ -8781,6 +8781,7 @@ async fn read_access(
         }],
     };
     let input = read::Query {
+        part_number: None,
         restore_version: false,
         version_id: None,
         run,

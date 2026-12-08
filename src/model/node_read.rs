@@ -103,6 +103,7 @@ pub(crate) struct Permits {
 
 #[derive(Clone)]
 pub(crate) struct Query {
+    pub(crate) part_number: Option<i32>,
     pub(crate) restore_version: bool,
     pub(crate) version_id: Option<String>,
     pub(crate) run: Run,
@@ -141,6 +142,7 @@ impl Query {
         }
         if self.mapping && (image.rule.is_some() || image.settings.policy.protect_original) {
             self.head = false;
+            self.part_number = None;
             for name in [
                 "range",
                 "if-range",
@@ -174,7 +176,7 @@ impl Query {
         let bytes = serde_json::to_vec(&(
             route,
             &self.access,
-            &self.version_id,
+            (&self.version_id, self.part_number),
             self.restore_version,
             self.head,
             self.web,
@@ -209,7 +211,7 @@ impl Query {
                 &self.headers,
                 &headers,
                 self.headers.contains_key("x-amz-checksum-mode"),
-                !policy.is_some_and(|p| p.http_compression_enabled),
+                self.part_number.is_some() || !policy.is_some_and(|p| p.http_compression_enabled),
             ) else {
                 reply.outcome = Outcome::NotAcceptable;
                 reply.http_status = 406;
@@ -243,7 +245,27 @@ impl Query {
             } else {
                 None
             };
-        let span = if let Some(range) = range {
+        let span = if let Some(number) = self.part_number {
+            match gateway::part_range(&stream.checksums, stream.size, number) {
+                Ok(Some(span)) => {
+                    if !span.is_empty() {
+                        reply.http_status = 206;
+                    }
+                    span
+                }
+                Ok(None) => 0..stream.size as u64,
+                Err(error)
+                    if error
+                        .downcast_ref::<s3s::S3Error>()
+                        .is_some_and(|e| e.code() == &s3s::S3ErrorCode::InvalidRange) =>
+                {
+                    reply.outcome = Outcome::InvalidRange;
+                    reply.http_status = 416;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        } else if let Some(range) = range {
             let parsed = range
                 .to_str()
                 .ok()

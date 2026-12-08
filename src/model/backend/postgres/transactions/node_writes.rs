@@ -1384,6 +1384,12 @@ pub(in super::super) async fn publish_node_write(
         return Ok(reply);
     }
     let stream = require_node_write(&mut tx, &row).await?;
+    ensure!(
+        !input.checksums.contains_key("part_ends")
+            || row.copy_source.is_some()
+            || row.owner_task_id.is_some(),
+        s3s::s3_error!(InvalidRequest, "part boundaries require a published source")
+    );
     if let Some(source) = &row.copy_source {
         ensure!(
             input.size == source.size
@@ -1448,7 +1454,7 @@ pub(in super::super) async fn publish_node_write(
             sums,
             record.summary.algorithm.as_deref(),
             record.summary.checksum_type.as_deref(),
-            &parts,
+            parts.iter().map(|(size, sums)| (*size, sums)),
             &record.conditions.checksums,
         )?;
         input.if_match = record.conditions.if_match.clone();

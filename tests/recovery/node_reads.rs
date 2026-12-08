@@ -20,6 +20,7 @@ mod access;
 
 fn request(run: Run) -> read::Query {
     read::Query {
+        part_number: None,
         restore_version: false,
         version_id: None,
         run,

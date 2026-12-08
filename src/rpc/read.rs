@@ -415,7 +415,14 @@ pub(crate) fn query(input: wire::ReadRequest) -> Result<read::Query, Status> {
     {
         return Err(Status::invalid_argument("invalid version id"));
     }
+    if input
+        .part_number
+        .is_some_and(|n| web || !(1..=10_000).contains(&n))
+    {
+        return Err(invalid());
+    }
     Ok(read::Query {
+        part_number: input.part_number,
         restore_version: input.restore_version,
         version_id: input.version_id,
         run,

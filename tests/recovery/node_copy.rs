@@ -5,6 +5,7 @@ use crate::model::node_read as read;
 
 fn source(run: Run, key: &str) -> read::Query {
     read::Query {
+        part_number: None,
         restore_version: false,
         version_id: None,
         run,

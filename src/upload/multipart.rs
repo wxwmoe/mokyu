@@ -1257,7 +1257,7 @@ pub(super) fn completion_checksums(
         sums,
         u.checksum_algorithm.as_deref(),
         u.checksum_type.as_deref(),
-        parts.iter().map(|part| &part.checksums),
+        parts.iter().map(|part| (part.size, &part.checksums)),
         &checksum_headers(headers)?,
     )
 }
