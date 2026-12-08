@@ -32,6 +32,7 @@ const MAX_OBJECT: i64 = 5 * 1024 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct Limits {
     pub(super) slots: Arc<Semaphore>,
+    small_put: Arc<Semaphore>,
     completions: Arc<crate::upload::multipart::CompletionSlots>,
     io: Arc<Semaphore>,
 }
@@ -39,6 +40,7 @@ pub(super) struct Limits {
 pub(crate) struct Writes {
     reads: Arc<Reads>,
     pub(super) slots: Arc<Semaphore>,
+    small_put: Arc<Semaphore>,
     completions: Arc<crate::upload::multipart::CompletionSlots>,
     pub(super) io: Arc<Semaphore>,
     parallelism: u32,
@@ -200,6 +202,7 @@ impl Writes {
             shared
                 .get_or_insert_with(|| Limits {
                     slots: Arc::new(Semaphore::new(budget.upload_concurrency)),
+                    small_put: Arc::new(Semaphore::new(1)),
                     completions: Arc::new(crate::upload::multipart::CompletionSlots::new(
                         budget.upload_concurrency,
                     )),
@@ -209,6 +212,7 @@ impl Writes {
         };
         Ok(Self {
             slots: limits.slots,
+            small_put: limits.small_put,
             completions: limits.completions,
             io: limits.io,
             parallelism: budget.storage_upload_slots.min(2) as u32,
@@ -216,9 +220,42 @@ impl Writes {
         })
     }
 
-    pub(crate) async fn prepare(&self, access: String, bucket: String) -> Result<Request> {
+    pub(super) fn upload_cache_near_limit(&self) -> bool {
+        self.reads
+            .reader
+            .files
+            .disk
+            .upload_capacity()
+            .is_ok_and(|(_, limit, used)| limit > 0 && used >= limit - limit / 4)
+    }
+
+    pub(super) fn spare_upload_memory(&self) -> Option<OwnedSemaphorePermit> {
+        let bytes = self.reads.node.budget.get()?.slot_bytes;
+        let units = u32::try_from(bytes.div_ceil(1024 * 1024)).ok()?;
+        self.reads
+            .reader
+            .http
+            .clone()
+            .try_acquire_many_owned(units)
+            .ok()
+    }
+
+    async fn write_permit(
+        &self,
+        small: bool,
+    ) -> Result<(OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)> {
         let acquire = self.slots.clone().acquire_owned();
         tokio::pin!(acquire);
+        if small && self.slots.available_permits() == 0 && self.upload_cache_near_limit() {
+            let turn = tokio::select! {
+                biased;
+                permit = &mut acquire => return Ok((permit?, None)),
+                turn = self.small_put.clone().acquire_owned() => turn?,
+            };
+            if let Some(memory) = self.spare_upload_memory() {
+                return Ok((memory, Some(turn)));
+            }
+        }
         #[cfg(feature = "fault-injection")]
         let permit = tokio::select! {
             biased;
@@ -227,8 +264,19 @@ impl Writes {
         };
         #[cfg(not(feature = "fault-injection"))]
         let permit = acquire.await?;
-        let memory = Arc::new(permit);
-        super::request::prepare(&self.reads, memory, access, bucket, None).await
+        Ok((permit, None))
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        access: String,
+        bucket: String,
+        small: bool,
+    ) -> Result<(Request, Option<OwnedSemaphorePermit>)> {
+        let (memory, turn) = self.write_permit(small).await?;
+        let request =
+            super::request::prepare(&self.reads, Arc::new(memory), access, bucket, None).await?;
+        Ok((request, turn))
     }
 
     async fn begin(
@@ -806,6 +854,45 @@ impl Writes {
         Ok(())
     }
 
+    async fn buffer_fallback(
+        &self,
+        mut body: s3s::dto::StreamingBlob,
+        size: u64,
+    ) -> Result<(s3s::dto::StreamingBlob, Option<OwnedSemaphorePermit>)> {
+        let node = &self.reads.node;
+        let budget = node.budget.get().context("node budget missing")?;
+        if size == 0 || size > budget.slot_bytes {
+            return Ok((body, None));
+        }
+        let units = u32::try_from(size.div_ceil(1024 * 1024))?;
+        let Ok(memory) = self.reads.reader.http.clone().try_acquire_many_owned(units) else {
+            return Ok((body, None));
+        };
+        let idle = Duration::from_secs(crate::config::seconds(
+            &node
+                .background_snapshot()?
+                .runtime()
+                .uploads
+                .client_idle_timeout,
+        )?);
+        let size = usize::try_from(size)?;
+        let mut bytes = Vec::with_capacity(size);
+        while let Some(frame) = tokio::time::timeout(idle, body.next())
+            .await
+            .map_err(|_| s3s::s3_error!(RequestTimeout))?
+        {
+            let frame = frame.map_err(|_| s3s::s3_error!(IncompleteBody))?;
+            ensure!(
+                frame.len() <= size - bytes.len(),
+                s3s::s3_error!(EntityTooLarge)
+            );
+            bytes.extend_from_slice(&frame);
+        }
+        ensure!(bytes.len() == size, s3s::s3_error!(IncompleteBody));
+        let input = futures_util::stream::once(async move { Ok(Bytes::from(bytes)) });
+        Ok((crate::http::object::blob(Box::pin(input)), Some(memory)))
+    }
+
     async fn raw(
         &self,
         operation: &Operation,
@@ -827,12 +914,14 @@ impl Writes {
         } else {
             None
         };
-        if length.is_some()
+        if let Some(size) = length
             && charge.is_none()
             && operation.backend.profile.upload_cache
             && operation.backend.profile.cdc_enabled
             && (operation.part || operation.backend.profile.write_processing == "inline")
         {
+            // Keep a slow fallback PUT from stalling the client's send when the body fits.
+            let (body, _memory) = self.buffer_fallback(body, size).await?;
             return Box::pin(self.chunks(operation, body, check, trailers, length)).await;
         }
         let mut pages = Box::<crate::content::raw_pages::Builder>::default();

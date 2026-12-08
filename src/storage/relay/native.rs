@@ -28,7 +28,13 @@ fn header(response: &axum::response::Response) -> wire::RelayStatus {
     }
 }
 
-pub(super) async fn reserve(contacts: &Contacts, p: &Passage) -> Result<Option<bool>> {
+pub(super) enum Reservation {
+    Accepted { cached: bool },
+    Busy,
+    Unavailable,
+}
+
+pub(super) async fn reserve(contacts: &Contacts, p: &Passage) -> Result<Reservation> {
     let connection = contacts
         .connection(p.peer, &p.target, Lane::Control)
         .await?;
@@ -46,9 +52,10 @@ pub(super) async fn reserve(contacts: &Contacts, p: &Passage) -> Result<Option<b
             reply.status,
             reply.headers.get("x-mokyu-relay").map(Vec::as_slice),
         ) {
-            (204, Some(b"cached")) => Some(true),
-            (204, Some(b"reserved")) => Some(false),
-            _ => None,
+            (204, Some(b"cached")) => Reservation::Accepted { cached: true },
+            (204, Some(b"reserved")) => Reservation::Accepted { cached: false },
+            (429, Some(b"busy")) => Reservation::Busy,
+            _ => Reservation::Unavailable,
         },
     )
 }

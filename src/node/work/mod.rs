@@ -54,11 +54,15 @@ impl Worker {
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
             tokio::select! {
+                _ = self.node.relay_upload_turn.notified() => return Ok(None),
                 _ = tokio::time::sleep_until(deadline) => return Ok(None),
                 _ = tokio::time::sleep(Duration::from_millis(750)) => {
                     let (current, active) = self.node.statistics.data_activity();
                     if active == 0 && current == started {
                         return Ok(Some(current));
+                    }
+                    if self.writes.upload_cache_near_limit() {
+                        return Ok(None);
                     }
                     started = current;
                 }
@@ -91,25 +95,31 @@ impl Worker {
         loop {
             let mut maximum = work::MAX_ITEMS;
             let cleanup_turn = std::mem::take(&mut follow_cleanup);
+            let pressure = pace && self.writes.upload_cache_near_limit();
             if pace && !cleanup_turn {
                 let (started, active) = self.node.statistics.data_activity();
                 if active != 0 || quiet != Some(started) {
                     upload_resources.take();
-                    if previous.is_empty() {
+                    if !pressure && previous.is_empty() {
                         quiet = self.upload_turn(started, state).await?;
                         snapshot.lease.check()?;
-                    } else {
+                    } else if !pressure {
                         // Settle the completed work before yielding to foreground requests.
                         maximum = 0;
                     }
                 }
             }
             if class == 2 && maximum != 0 && upload_resources.is_none() {
+                // A full pending cache must be able to drain while foreground PUTs use their slots.
+                let spare = if pressure { self.writes.spare_upload_memory() } else { None };
                 if previous.is_empty() {
-                    let memory = Arc::new(self.writes.slots.clone().acquire_owned().await?);
+                    let memory = Arc::new(match spare {
+                        Some(permit) => permit,
+                        None => self.writes.slots.clone().acquire_owned().await?,
+                    });
                     let io = Arc::new(self.writes.io.clone().acquire_owned().await?);
                     upload_resources = Some((memory, io));
-                } else if let Ok(memory) = self.writes.slots.clone().try_acquire_owned()
+                } else if let Some(memory) = spare.or_else(|| self.writes.slots.clone().try_acquire_owned().ok())
                     && let Ok(io) = self.writes.io.clone().try_acquire_owned()
                 {
                     upload_resources = Some((Arc::new(memory), Arc::new(io)));

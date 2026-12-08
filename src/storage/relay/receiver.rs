@@ -102,7 +102,11 @@ impl Receiver {
             Err(response) => return response,
         };
         let file = match &ticket.cache {
-            Some(source) => self.node.cached_upload(source, ticket.operation.bytes).await,
+            Some(source) => {
+                self.node
+                    .cached_upload(source, ticket.operation.bytes)
+                    .await
+            }
             None => None,
         };
         let cached = file.is_some();
@@ -295,6 +299,10 @@ impl Receiver {
             Ok(Some(()))
         ) {
             return result(StatusCode::BAD_GATEWAY, "egress");
+        }
+        if method == Method::GET && status == StatusCode::OK {
+            // Native framing does not supply the Content-Length the S3 client uses for GET.
+            response = response.header("content-length", bytes.len());
         }
         response
             .body(Body::from(bytes))

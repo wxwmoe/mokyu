@@ -623,7 +623,7 @@ impl Streaming {
                     tokio::select! {
                         response = &mut request => return response,
                         changed = activity.changed(), if !ended => { ended = changed.is_err(); },
-                        _ = tokio::time::sleep_until(deadline) => { watched.stalled(self.route.as_ref()); return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 upload made no progress").into()); },
+                        _ = tokio::time::sleep_until(deadline) => { watched.stalled(self.route.as_ref(), length); return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 upload made no progress").into()); },
                     }
                 }
             };

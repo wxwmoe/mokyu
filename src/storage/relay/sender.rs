@@ -28,8 +28,21 @@ pub(crate) struct Route {
 #[derive(Default)]
 struct Paths {
     public_retry: Option<Instant>,
+    probe: Option<Uuid>,
+    slow: u8,
+    recovered: u8,
+    probe_kind: ProbeKind,
+    reservation_rtt: Option<Duration>,
     peer_retry: Option<(Uuid, Instant)>,
     shared_retry: Option<Instant>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ProbeKind {
+    #[default]
+    AnyRequest,
+    RelayUploadFirst,
+    DirectUpload,
 }
 
 pub(crate) struct Passage {
@@ -40,7 +53,78 @@ pub(crate) struct Passage {
 }
 
 const COOLDOWN: Duration = Duration::from_secs(10);
-const PROBE: Duration = Duration::from_secs(2);
+// Control traffic alone cannot demonstrate that the public path can carry uploads.
+pub(super) fn payload(method: &str, bytes: u64) -> bool {
+    method == "PUT" && bytes >= 16 * 1024
+}
+
+impl Paths {
+    fn prefer_peer(&mut self, now: Instant, attempt: Uuid, payload: bool) -> bool {
+        let Some(at) = self.public_retry else {
+            return false;
+        };
+        if self.probe_kind != ProbeKind::AnyRequest && !payload {
+            return true;
+        }
+        if self.probe_kind == ProbeKind::RelayUploadFirst {
+            // Even a quiet bucket must try the alternate path before testing direct again.
+            self.probe_kind = ProbeKind::DirectUpload;
+            self.public_retry = Some(now + COOLDOWN);
+            return true;
+        }
+        if now < at {
+            return true;
+        }
+        if self.probe_kind == ProbeKind::DirectUpload {
+            self.probe_kind = ProbeKind::RelayUploadFirst;
+        }
+        self.probe = Some(attempt);
+        self.public_retry = Some(now + COOLDOWN);
+        false
+    }
+
+    fn direct_success(&mut self, attempt: Uuid, bytes: u64, is_payload: bool, elapsed: Duration) {
+        if self.public_retry.is_some() && self.probe != Some(attempt) {
+            return;
+        }
+        let latency = self
+            .reservation_rtt
+            .unwrap_or_default()
+            .saturating_mul(4)
+            .clamp(Duration::from_millis(350), Duration::from_secs(2));
+        let allowance =
+            latency + Duration::from_micros(bytes.saturating_mul(1_000_000) / (2 * 1024 * 1024));
+        if is_payload && elapsed > allowance {
+            self.recovered = 0;
+            self.slow = if elapsed >= allowance.saturating_mul(2) {
+                2
+            } else {
+                self.slow.saturating_add(1)
+            };
+            if self.slow >= 2 {
+                self.probe_kind = ProbeKind::RelayUploadFirst;
+                self.public_retry = Some(Instant::now() + COOLDOWN);
+                self.probe = None;
+            }
+        } else if self.public_retry.is_some() {
+            self.probe = None;
+            self.recovered += 1;
+            if self.recovered >= 2 {
+                self.reset_public();
+            }
+        } else if is_payload {
+            self.slow = 0;
+        }
+    }
+
+    fn reset_public(&mut self) {
+        self.public_retry = None;
+        self.probe = None;
+        self.slow = 0;
+        self.recovered = 0;
+        self.probe_kind = ProbeKind::AnyRequest;
+    }
+}
 
 impl std::fmt::Debug for Route {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -155,18 +239,59 @@ impl Route {
         })
     }
 
-    pub(crate) fn direct_failed(&self) {
-        self.paths.lock().unwrap().public_retry = Some(Instant::now() + COOLDOWN);
+    pub(super) fn direct_failed(&self, is_payload: bool) {
+        let mut paths = self.paths.lock().unwrap();
+        let switched = paths.public_retry.is_none();
+        paths.public_retry = Some(Instant::now() + COOLDOWN);
+        paths.probe = None;
+        paths.recovered = 0;
+        if is_payload {
+            paths.probe_kind = ProbeKind::RelayUploadFirst;
+        }
+        drop(paths);
+        if switched && is_payload {
+            self.wake_upload();
+        }
     }
 
-    pub(crate) fn direct_ok(&self) {
-        self.paths.lock().unwrap().public_retry = None;
+    pub(super) fn direct_ok(&self, attempt: Uuid, method: &Method, bytes: u64, elapsed: Duration) {
+        let mut paths = self.paths.lock().unwrap();
+        let previous = paths.public_retry.is_some();
+        paths.direct_success(attempt, bytes, payload(method.as_str(), bytes), elapsed);
+        let prefer_relay = paths.public_retry.is_some();
+        drop(paths);
+        if previous != prefer_relay {
+            tracing::info!(storage=%self.storage, prefer_relay, "S3 upload route changed");
+            if prefer_relay {
+                self.wake_upload();
+            }
+        }
+    }
+
+    fn wake_upload(&self) {
+        if let Some(Origin::Node(node)) = self.authority.get()
+            && let Some(node) = node.upgrade()
+        {
+            node.wake_relay_upload();
+        }
+    }
+
+    fn peer_busy(&self, peer: Uuid, rtt: Duration) {
+        let now = Instant::now();
+        let mut paths = self.paths.lock().unwrap();
+        // A reservation can free up before the next chunk. Preserve the measured public path.
+        let retry = now
+            + rtt.saturating_mul(2)
+                .clamp(Duration::from_millis(100), Duration::from_secs(1));
+        if paths.peer_retry.is_none_or(|(_, until)| until <= retry) {
+            paths.peer_retry = Some((peer, retry));
+        }
     }
 
     pub(crate) fn peer_failed(&self, peer: Uuid) {
         let mut p = self.paths.lock().unwrap();
         p.peer_retry = Some((peer, Instant::now() + COOLDOWN));
-        p.public_retry = None;
+        p.reset_public();
     }
 
     pub(crate) fn throttle(&self, headers: &HeaderMap) {
@@ -179,16 +304,9 @@ impl Route {
 
     pub(crate) async fn next(&self, mut op: Operation, limit: Duration) -> Result<Option<Passage>> {
         let now = Instant::now();
-        let (use_peer, skip, delay) = {
+        let (use_peer, probing, skip, delay) = {
             let mut p = self.paths.lock().unwrap();
-            let use_peer = match p.public_retry {
-                Some(at) if at > now => true,
-                Some(_) => {
-                    p.public_retry = Some(now + PROBE);
-                    false
-                }
-                None => false,
-            };
+            let use_peer = p.prefer_peer(now, op.attempt, payload(&op.method, op.bytes));
             let skip: Vec<Uuid> = p
                 .peer_retry
                 .filter(|(_, until)| *until > now)
@@ -197,6 +315,7 @@ impl Route {
                 .collect();
             (
                 use_peer,
+                p.probe == Some(op.attempt),
                 skip,
                 p.shared_retry
                     .and_then(|until| until.checked_duration_since(now)),
@@ -209,10 +328,11 @@ impl Route {
             );
             tokio::time::sleep(delay).await;
         }
-        let cached = op.cache.as_mut().is_some_and(|c| {
-            c.only = !use_peer;
-            c.preferred.iter().any(|peer| !skip.contains(peer))
-        });
+        let cached = !probing
+            && op.cache.as_mut().is_some_and(|c| {
+                c.only = !use_peer;
+                c.preferred.iter().any(|peer| !skip.contains(peer))
+            });
         if !use_peer && !cached {
             return Ok(None);
         }
@@ -260,12 +380,18 @@ impl Route {
                 target: grant.url,
                 ticket: grant.ticket,
             };
+            let started = Instant::now();
             match super::native::reserve(&self.contacts, &passage).await {
-                Ok(Some(cached)) => {
+                Ok(super::native::Reservation::Accepted { cached }) => {
+                    self.paths.lock().unwrap().reservation_rtt = Some(started.elapsed());
                     passage.cached = cached;
                     Ok(Some(passage))
                 }
-                Ok(None) if !use_peer => Ok(None),
+                Ok(super::native::Reservation::Busy) => {
+                    self.peer_busy(passage.peer, started.elapsed());
+                    Ok(None)
+                }
+                Ok(super::native::Reservation::Unavailable) if !use_peer => Ok(None),
                 _ => {
                     self.peer_failed(passage.peer);
                     Ok(None)
@@ -321,17 +447,62 @@ mod tests {
     use super::*;
     use reqwest::header;
 
+    #[test]
+    fn slow_payloads_use_the_peer_until_two_direct_probes_recover() {
+        let mut p = Paths::default();
+        let id = Uuid::new_v4();
+        let bytes = 512 * 1024;
+        let slow = Duration::from_secs(1);
+        let fast = Duration::from_millis(120);
+        p.direct_success(id, bytes, true, slow);
+        assert!(p.public_retry.is_none());
+        p.direct_success(id, 0, false, fast);
+        p.direct_success(id, bytes, true, slow);
+        let due = p.public_retry.unwrap();
+        assert!(p.prefer_peer(due, Uuid::new_v4(), false));
+        let delayed = due + Duration::from_secs(30);
+        assert!(p.prefer_peer(delayed, id, true));
+        assert!(p.prefer_peer(delayed, id, true));
+        let first = Uuid::new_v4();
+        assert!(!p.prefer_peer(delayed + COOLDOWN, first, true));
+        assert!(p.prefer_peer(delayed + COOLDOWN, id, true));
+        p.direct_success(id, bytes, true, fast);
+        assert_eq!(p.recovered, 0);
+        p.direct_success(first, bytes, true, fast);
+        assert!(p.public_retry.is_some());
+        let second = Uuid::new_v4();
+        assert!(!p.prefer_peer(p.public_retry.unwrap(), second, true));
+        p.direct_success(second, bytes, true, fast);
+        assert!(p.public_retry.is_none());
+    }
+
     #[tokio::test]
     async fn public_recovery_and_peer_errors_reopen_the_public_path() -> Result<()> {
         let route = Route::new(Default::default(), Uuid::new_v4(), "example")?;
-        route.direct_failed();
-        assert!(route.paths.lock().unwrap().public_retry.is_some());
+        route.direct_failed(true);
+        {
+            let mut paths = route.paths.lock().unwrap();
+            let later = paths.public_retry.unwrap() + COOLDOWN;
+            assert!(paths.prefer_peer(later, Uuid::new_v4(), false));
+            assert!(paths.prefer_peer(later, Uuid::new_v4(), true));
+        }
         let peer = Uuid::new_v4();
+        route.peer_busy(peer, Duration::from_millis(44));
+        {
+            let paths = route.paths.lock().unwrap();
+            assert!(paths.public_retry.is_some());
+            let (busy, until) = paths.peer_retry.unwrap();
+            assert_eq!(busy, peer);
+            assert!(until <= Instant::now() + Duration::from_millis(100));
+        }
         route.peer_failed(peer);
+        route.peer_busy(peer, Duration::from_millis(44));
         {
             let paths = route.paths.lock().unwrap();
             assert!(paths.public_retry.is_none());
-            assert_eq!(paths.peer_retry.unwrap().0, peer);
+            let (failed, until) = paths.peer_retry.unwrap();
+            assert_eq!(failed, peer);
+            assert!(until > Instant::now() + Duration::from_secs(1));
         }
         let mut headers = HeaderMap::new();
         headers.insert(header::RETRY_AFTER, "3".parse()?);
@@ -344,7 +515,7 @@ mod tests {
                 .shared_retry
                 .is_some_and(|at| at > Instant::now() + Duration::from_secs(2))
         );
-        route.direct_ok();
+        route.direct_ok(Uuid::new_v4(), &Method::GET, 0, Duration::from_millis(5));
         assert!(route.paths.lock().unwrap().public_retry.is_none());
         Ok(())
     }

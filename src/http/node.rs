@@ -755,6 +755,7 @@ impl Gateway {
                 HeaderMap::new()
             };
             let object_read = read && s3::object_read(&route, &target.query);
+            let mut _small_put = None;
             let prepared = if object_read || request.method() == Method::OPTIONS {
                 PreparedRequest::Read(
                     self.prepare(
@@ -810,15 +811,16 @@ impl Gateway {
                         .await?,
                     )
                 } else {
-                    PreparedRequest::Write(
-                        self.writes
-                            .prepare(
-                                s3::access_key(request.headers(), request.uri().query())
-                                    .unwrap_or_default(),
-                                bucket,
-                            )
-                            .await?,
-                    )
+                    let small = target.signed && request.method() == Method::PUT && !key.is_empty()
+                        && !target.query.iter().any(|value| value == "uploadId")
+                        && !request.headers().contains_key("x-amz-copy-source")
+                        && request.body().size_hint().upper().is_some_and(|n| n <= 1024 * 1024);
+                    let (write, turn) = self.writes.prepare(
+                        s3::access_key(request.headers(), request.uri().query()).unwrap_or_default(),
+                        bucket, small,
+                    ).await?;
+                    _small_put = turn;
+                    PreparedRequest::Write(write)
                 }
             };
             cors = match &prepared {

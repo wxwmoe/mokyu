@@ -1,4 +1,4 @@
-use super::sender::{Passage, Route, tls_error};
+use super::sender::{Passage, Route, payload, tls_error};
 use anyhow::Result;
 use object_store::client::{HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService};
 use reqwest::{Method, StatusCode, Url, header::HeaderMap};
@@ -15,31 +15,12 @@ impl Route {
                 && super::VERIFY.try_with(|_| ()).is_ok())
     }
 
-    async fn passage(
-        &self,
-        method: &Method,
-        url: &Url,
-        headers: &HeaderMap,
-        length: u64,
-        limit: Duration,
-    ) -> Result<Option<Passage>> {
-        if *method != Method::HEAD && !Self::eligible(method, url) {
-            return Ok(None);
-        }
-        let Some(op) = self.operation(method, url, headers, length) else {
-            return Ok(None);
-        };
-        self.next(op, limit).await
-    }
-
     fn response(&self, passage: Option<&Passage>, status: StatusCode, headers: &HeaderMap) {
         let relay = headers.get("x-mokyu-relay").and_then(|h| h.to_str().ok());
         if let Some(p) = passage {
             if relay != Some("s3") && relay != Some("certificate") {
                 self.peer_failed(p.peer);
             }
-        } else if status.is_success() {
-            self.direct_ok();
         }
         if passage.is_none() || relay == Some("s3") {
             if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
@@ -49,11 +30,11 @@ impl Route {
         }
     }
 
-    pub fn network_error(&self, passage: Option<&Passage>) {
+    fn network_error(&self, passage: Option<&Passage>, method: &Method, length: u64) {
         if let Some(p) = passage {
             self.peer_failed(p.peer)
         } else {
-            self.direct_failed()
+            self.direct_failed(payload(method.as_str(), length))
         }
     }
 
@@ -73,6 +54,7 @@ impl Route {
         let Some(op) = self.operation(&method, &url, req.headers(), length) else {
             return HttpService::call(client, req).await;
         };
+        let attempt = op.attempt;
         let pass = self
             .next(op, limit)
             .await
@@ -102,6 +84,9 @@ impl Route {
         tracing::debug!(target:"mokyu::s3::upload",route=leg,transport="sdk",%method,storage=%self.storage_id(),planned_bytes=length,elapsed_ms=started.elapsed().as_millis() as u64,status=reply.as_ref().ok().map(|r|r.status().as_u16()),"S3 upload attempt");
         match reply {
             Ok(mut response) => {
+                if pass.is_none() && response.status().is_success() {
+                    self.direct_ok(attempt, &method, length, started.elapsed());
+                }
                 self.response(pass.as_ref(), response.status(), response.headers());
                 if pass.is_some() {
                     if response
@@ -143,7 +128,7 @@ impl Route {
                             | HttpErrorKind::Interrupted
                     )
                 {
-                    self.network_error(pass.as_ref());
+                    self.network_error(pass.as_ref(), &method, length);
                 }
                 Err(error)
             }
@@ -164,15 +149,15 @@ impl Route {
                 .await
                 .map_err(reqwest::Error::without_url)?);
         }
-        let pass = self
-            .passage(
-                request.method(),
-                request.url(),
-                request.headers(),
-                length,
-                limit,
-            )
-            .await?;
+        let method = request.method().clone();
+        let (pass, attempt) =
+            match self.operation(&method, request.url(), request.headers(), length) {
+                Some(op) => {
+                    let attempt = op.attempt;
+                    (self.next(op, limit).await?, Some(attempt))
+                }
+                None => (None, None),
+            };
         if let Some(watch) = watch {
             *watch.0.lock().unwrap() = Some(pass.as_ref().map(|p| p.peer));
             watch.1.store(
@@ -202,6 +187,12 @@ impl Route {
         tracing::debug!(target:"mokyu::s3::upload",route=if pass.is_some(){"relay"}else{"direct"},transport="stream",storage=%self.storage_id(),planned_bytes=length,elapsed_ms=started.elapsed().as_millis() as u64,status=reply.as_ref().ok().map(|r|r.status().as_u16()),"S3 physical attempt");
         match reply {
             Ok(mut response) => {
+                if pass.is_none()
+                    && response.status().is_success()
+                    && let Some(attempt) = attempt
+                {
+                    self.direct_ok(attempt, &method, length, started.elapsed());
+                }
                 self.response(pass.as_ref(), response.status(), response.headers());
                 if pass.is_some() {
                     if response
@@ -237,7 +228,7 @@ impl Route {
                         || error.is_request()
                         || error.is_body())
                 {
-                    self.network_error(pass.as_ref());
+                    self.network_error(pass.as_ref(), &method, length);
                 }
                 Err(error.without_url().into())
             }
@@ -274,14 +265,14 @@ impl Attempt {
     pub(crate) fn cached(&self) -> bool {
         self.1.load(std::sync::atomic::Ordering::Acquire)
     }
-    pub(crate) fn stalled(&self, route: Option<&Arc<Route>>) {
+    pub(crate) fn stalled(&self, route: Option<&Arc<Route>>, length: u64) {
         if let Some(route) = route
             && let Some(peer) = *self.0.lock().unwrap()
         {
             if let Some(peer) = peer {
                 route.peer_failed(peer);
             } else {
-                route.direct_failed();
+                route.direct_failed(payload("PUT", length));
             }
         }
     }

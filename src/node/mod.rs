@@ -124,6 +124,7 @@ pub(crate) struct NodeContext {
     pub(crate) access: Arc<crate::status::access::Access>,
     pub(crate) native_work: tokio::sync::Notify,
     upload_work: Arc<tokio::sync::Notify>,
+    relay_upload_turn: tokio::sync::Notify,
     completion_waiters: completion_waiters::Waiters,
     pub(crate) statistics: crate::status::stats::Statistics,
     io: Arc<io::Io>,
@@ -141,6 +142,12 @@ pub(crate) struct NodeContext {
 }
 
 impl NodeContext {
+    pub(crate) fn wake_relay_upload(&self) {
+        // Spend one upload turn on the new path, with the usual resource limits.
+        self.relay_upload_turn.notify_one();
+        self.upload_work.notify_one();
+    }
+
     pub(crate) async fn new(config: NodeConfig, role: &str) -> Result<Arc<Self>> {
         let lock = crate::runtime::lock_directory(&config.instance.data_path)?;
         let identity =
@@ -180,6 +187,7 @@ impl NodeContext {
             )),
             native_work: tokio::sync::Notify::new(),
             upload_work: Default::default(),
+            relay_upload_turn: Default::default(),
             completion_waiters: completion_waiters::Waiters::default(),
             statistics: crate::status::stats::Statistics::default(),
             io: Arc::new(io::Io::default()),
