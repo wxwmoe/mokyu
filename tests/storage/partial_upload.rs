@@ -96,6 +96,60 @@ async fn pinned_upload_survives_overlapping_fill_and_rejection() -> Result<()> {
 }
 
 #[tokio::test]
+async fn queued_cold_readers_finish_the_same_pending_page() -> Result<()> {
+    use futures_util::TryStreamExt;
+    use tokio::time::{Duration, timeout};
+
+    let directory = tempfile::tempdir()?;
+    let data = Bytes::from(vec![7; 96 * 1024]);
+    let size = data.len() as u64;
+    let (shelf, cache) = cache_at(directory.path(), data.len());
+    let proof = Arc::new(Proof::new(
+        &(0..size),
+        blake3::hash(&data).as_bytes().to_vec(),
+        cache.source.page_size,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+    )?);
+    let hold = shelf
+        .fills()
+        .get((cache.source.location_id, 0))
+        .lock_owned()
+        .await;
+    let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let readers = (0..8).map(|_| {
+        let fetches = fetches.clone();
+        let bytes = data.clone();
+        cache
+            .clone()
+            .stream_with(
+                0..size,
+                true,
+                Some(proof.clone()),
+                Arc::new(|_| Box::pin(async { Ok(Box::new(()) as raw_segments::Permit) })),
+                true,
+                move |_, _| {
+                    fetches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Box::pin(futures_util::stream::iter([Ok(bytes.clone())]))
+                },
+            )
+            .map_ok(|(bytes, _)| bytes)
+            .try_collect::<Vec<_>>()
+    });
+    let mut results = Box::pin(futures_util::future::try_join_all(readers));
+    assert!(
+        timeout(Duration::from_millis(30), &mut results)
+            .await
+            .is_err()
+    );
+    drop(hold);
+    for received in timeout(Duration::from_secs(3), results).await?? {
+        assert_eq!(received.concat(), data[..]);
+    }
+    assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn stalled_pending_reader_leaves_distant_seek_available() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let wire = crate::content::codec::MAX as u64;

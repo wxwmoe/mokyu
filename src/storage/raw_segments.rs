@@ -321,6 +321,7 @@ pub(crate) fn pending_read(
     retain: Retain,
     cache: Option<super::raw_partial::Partial>,
     region: Option<String>,
+    first_byte: bool,
 ) -> BoxStream<'static, Result<(Bytes, bool)>> {
     let page = proof.page_size as u64;
     let holder = peer.clone();
@@ -333,8 +334,20 @@ pub(crate) fn pending_read(
                 .boxed(),
         }
     };
-    let first = open(requested.clone(), retain.clone(), false);
     let width = crate::content::codec::MAX as u64;
+    // Follow the first verified page with a small read before switching to bulk transfers.
+    let startup = (first_byte && requested.end - requested.start >= width).then(|| {
+        let first_end = (requested.start / page + 1) * page;
+        (first_end, first_end + 1024 * 1024)
+    });
+    let first = if let Some((first_end, start_end)) = startup {
+        open(requested.start..first_end, retain.clone(), false)
+            .chain(open(first_end..start_end, retain.clone(), false))
+            .chain(open(start_end..requested.end, retain.clone(), false))
+            .boxed()
+    } else {
+        open(requested.clone(), retain.clone(), false)
+    };
     let Some(region) = region.filter(|_| requested.end - requested.start > 2 * width) else {
         return first;
     };
@@ -344,7 +357,8 @@ pub(crate) fn pending_read(
         while let Some(item) = input.next().await {
             let (bytes, miss) = item?;
             cursor += bytes.len() as u64;
-            let can_overlap = miss && bytes.len() as u64 >= width - page
+            let can_overlap = miss && (bytes.len() as u64 >= width - page
+                || startup.is_some_and(|(_, end)| cursor == end))
                 && cursor.is_multiple_of(page) && requested.end.saturating_sub(cursor) > width;
             yield (bytes, miss);
             if can_overlap && holder.different_region(&region) {

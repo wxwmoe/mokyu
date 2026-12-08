@@ -536,11 +536,11 @@ impl Partial {
             let id=self.source.location_id;
             let mut pos=range.start;
             let writer = write_behind.then(|| {
-                let (send, mut incoming) = tokio::sync::mpsc::channel::<(u64, Bytes)>(4);
+                let (send, mut incoming) = tokio::sync::mpsc::channel::<(u64, Bytes, Vec<_>)>(4);
                 let part = self.clone();
                 let authority = proof.clone();
                 tokio::spawn(async move {
-                    while let Some((at, data)) = incoming.recv().await {
+                    while let Some((at, data, _page_locks)) = incoming.recv().await {
                         if let Err(error) = part.write(at, &data, strict, authority.as_deref()).await {
                             tracing::debug!(%error, "pending read cache fill skipped");
                             let _ = part.discard_failed_write().await;
@@ -612,13 +612,16 @@ impl Partial {
                     let first=pos/page;
                     for n in first..until.div_ceil(page) {
                         let lock=self.shelf.fills().get((id,n));
-                        match lock.clone().try_lock_owned() {
-                            Ok(guard)=>locks.push((n,guard)),
-                            Err(_) if n==first=>{drop(lock.lock_owned().await);break;}
-                            Err(_)=>{until=n*page;break;}
+                        if n == first {
+                            // Keep our turn in the FIFO while rechecking the cached range.
+                            locks.push((n, lock.lock_owned().await));
+                        } else if let Ok(guard) = lock.try_lock_owned() {
+                            locks.push((n, guard));
+                        } else {
+                            until = n * page;
+                            break;
                         }
                     }
-                    if locks.is_empty(){continue;}
                     if let Some((updated,_))=self.state().await? {
                         let (filled,end)=updated.written.next(pos,until);
                         if (filled && (!strict || end>=(pos+page).min(size))) || (in_gap && end < until) {
@@ -634,21 +637,32 @@ impl Partial {
                     let mut input=fetch(pos..until,if strict{proof.clone()}else{None});
                     while let Some(bytes)=input.next().await {
                         let data=bytes?;let end=pos+data.len() as u64;
+                        let completed = locks.partition_point(|(n, _)| ((n + 1) * page).min(size) <= end);
                         if let Some(writer) = &writer {
-                            let _ = writer.try_send((pos, data.clone()));
+                            // Waiting readers can reuse these pages as soon as the write is visible.
+                            let remaining = locks.split_off(completed);
+                            let page_locks = std::mem::replace(&mut locks, remaining);
+                            let _ = writer.try_send((pos, data.clone(), page_locks));
                         } else {
-                        let part=self.clone();let copy=data.clone();let current=pos;let authority=proof.clone();
-                        let written=tokio::spawn(async move {
-                            let result=part.write(current,&copy,strict,authority.as_deref()).await;
-                            if result.is_err(){part.discard_failed_write().await?;}
-                            result
-                        }).await?;
-                        if let Err(error)=written {tracing::debug!(%error,"partial raw cache write skipped");}
+                            let part = self.clone();
+                            let copy = data.clone();
+                            let current = pos;
+                            let authority = proof.clone();
+                            let written = tokio::spawn(async move {
+                                let result = part.write(current, &copy, strict, authority.as_deref()).await;
+                                if result.is_err() {
+                                    part.discard_failed_write().await?;
+                                }
+                                result
+                            }).await?;
+                            if let Err(error) = written {
+                                tracing::debug!(%error, "partial raw cache write skipped");
+                            }
+                            locks.drain(..completed);
                         }
                         let from=requested.start.saturating_sub(pos) as usize;
                         let to=requested.end.min(end).saturating_sub(pos) as usize;
                         pos=end;
-                        locks.retain(|(n,_)| (n+1)*page>pos);
                         yield (data.slice(from..to),true);
                     }
                     if pos!=until {Err(IntegrityError::Length)?;}

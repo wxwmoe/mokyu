@@ -44,6 +44,7 @@ mod processing;
 const UNIT: usize = 64 * 1024;
 pub(super) const BUFFER_UNITS: usize = 16 * 1024 * 1024 / UNIT;
 const RAW_BUFFER: usize = 256 * 1024;
+const FIRST_CHUNK_HEAD_START: std::time::Duration = std::time::Duration::from_millis(8);
 
 pub(super) struct Backend {
     pub(super) store: Store,
@@ -1069,7 +1070,25 @@ fn stream_once(
                     tasks.push(async move {(index,segment,begin,source_offset,length,crate::storage::read_retry::READ_AHEAD.scope(offset!=0,job).await)});
                 }
                 drop(chunks);
-                let mut ready=futures_util::stream::iter(tasks).buffered(read::LANES);
+                let mut tasks = tasks.into_iter();
+                let mut pending = futures_util::stream::FuturesOrdered::new();
+                let completed = if delivered == 0 && tasks.len() > 1 && ranges.is_none()
+                    && !reads.reader.background && !current.verify && current.reply.http_status == 200
+                    && let read::Source::Chunk { chunk } = &batch[0].source
+                    && let Some(storage) = chunk.storage_id
+                    && current.backend(storage)?.store.native.is_none()
+                    && let Some(first) = tasks.next()
+                {
+                    pending.push_back(first);
+                    // Keep a slow first GET in flight when the rest of the read window opens.
+                    current.guard(&reads.node, async {
+                        Ok(tokio::time::timeout(FIRST_CHUNK_HEAD_START, pending.next()).await.ok().flatten())
+                    }).await?
+                } else {
+                    None
+                };
+                pending.extend(tasks);
+                let mut ready = futures_util::stream::iter(completed).chain(pending);
                 while let Some((index,segment,begin,source_offset,length,result))=current.guard(&reads.node,async {Ok(ready.next().await)}).await? {
 
                 if let Some(capture)=&current.capture && let Some(source)=segment.source.cached_source(){
@@ -1122,7 +1141,7 @@ fn stream_once(
                             None=>None,
                         };
                         segments::pending_read(peer.clone(),span,source.size as u64,proof,retain,cache,
-                            reads.node.config.instance.region.clone()).map_ok(|(v,_)|(v,false)).boxed()
+                            reads.node.config.instance.region.clone(),delivered == 0 && received == 0).map_ok(|(v,_)|(v,false)).boxed()
                     }else{segments::local(&mut file,span,source.size as u64,if strict {proof}else{None},retain).map_ok(|v|(v,false)).boxed()};
                     while let Some(result)=current.guard(&reads.node,async {Ok(output.next().await)}).await? {
                         if let Err(error)=&result {
