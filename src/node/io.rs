@@ -13,10 +13,73 @@ use std::{ops::Range, sync::Arc};
 #[derive(Default)]
 pub(super) struct Io {
     pub(super) relay: crate::storage::relay::sender::Binding,
+    pub(super) pending_contacts: Arc<crate::rpc::transport::peers::Contacts>,
+    last_source_save: std::sync::Mutex<Option<std::time::Instant>>,
     pub(super) read: Arc<Counters>,
     pub(super) write: Arc<Counters>,
     pub(super) delete: Arc<Counters>,
     control: Arc<Counters>,
+}
+
+impl super::NodeContext {
+    fn recent_source(&self) -> std::path::PathBuf {
+        self.config
+            .instance
+            .data_path
+            .join("cache/recent-source.json")
+    }
+
+    pub(crate) fn warm_pending_peer(&self) {
+        use crate::rpc::transport::{noise::Lane, peers::Routes};
+        use tokio::io::AsyncReadExt;
+        let path = self.recent_source();
+        let contacts = self.io.pending_contacts.clone();
+        contacts.bind(Routes::Node(Arc::downgrade(&self.client)));
+        tokio::spawn(async move {
+            let Ok(file) = tokio::fs::File::open(path).await else {
+                return;
+            };
+            let Ok(stat) = file.metadata().await else {
+                return;
+            };
+            if !stat
+                .modified()
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age < std::time::Duration::from_secs(600))
+            {
+                return;
+            }
+            let mut hint = Vec::new();
+            if file.take(64).read_to_end(&mut hint).await.is_ok()
+                && let Ok(id) = serde_json::from_slice::<uuid::Uuid>(&hint)
+                && contacts.by_id(id, Lane::Data).await.is_ok()
+            {
+                tracing::debug!(target:"mokyu::node::work",holder=%id,"pending source connection warmed");
+            }
+        });
+    }
+
+    pub(super) fn remember_pending_peer(&self, holder: uuid::Uuid) {
+        let mut saved = self.io.last_source_save.lock().unwrap();
+        if saved.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
+            return;
+        }
+        *saved = Some(std::time::Instant::now());
+        let path = self.recent_source();
+        tokio::spawn(async move {
+            let temp = path.with_extension("part");
+            if tokio::fs::create_dir_all(path.parent().unwrap())
+                .await
+                .is_ok()
+                && tokio::fs::write(&temp, format!("\"{holder}\"\n"))
+                    .await
+                    .is_ok()
+            {
+                let _ = tokio::fs::rename(temp, path).await;
+            }
+        });
+    }
 }
 
 impl Io {

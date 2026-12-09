@@ -15,6 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use bytes::{Bytes, BytesMut};
+use futures_util::{StreamExt, stream::BoxStream};
 use std::{
     ops::Range,
     path::{Path, PathBuf},
@@ -247,8 +248,12 @@ impl Remote {
             .different_region(self.permit.grant.holder, local)
     }
 
-    pub fn new(routes: Routes, permit: Permit, renew: Renew) -> Result<Self> {
-        let contacts = Arc::new(Contacts::default());
+    pub fn new(
+        contacts: Arc<Contacts>,
+        routes: Routes,
+        permit: Permit,
+        renew: Renew,
+    ) -> Result<Self> {
         contacts.bind(routes);
         let encoded = serde_json::to_vec(&permit)?;
         let current = Arc::new(tokio::sync::Mutex::new((permit.grant.expires, encoded)));
@@ -261,25 +266,28 @@ impl Remote {
         })
     }
     pub async fn read(&self, range: Range<u64>) -> Result<(Bytes, bool)> {
-        self.fetch(range).await.map_err(|cause| {
-            if cause.is::<codec::IntegrityError>() {
-                return cause;
-            }
-            match cause.downcast_ref::<Status>().map(Status::code) {
-                Some(tonic::Code::DataLoss) => cause.context(codec::IntegrityError::Length),
-                Some(
-                    tonic::Code::PermissionDenied
-                    | tonic::Code::Unauthenticated
-                    | tonic::Code::InvalidArgument
-                    | tonic::Code::OutOfRange,
-                ) => cause,
-                _ => cause.context(super::Unavailable {
-                    window: self.permit.grant.window,
-                }),
-            }
-        })
+        self.fetch(range)
+            .await
+            .map_err(|cause| self.read_error(cause))
     }
-    async fn fetch(&self, range: Range<u64>) -> Result<(Bytes, bool)> {
+    fn read_error(&self, cause: anyhow::Error) -> anyhow::Error {
+        if cause.is::<codec::IntegrityError>() {
+            return cause;
+        }
+        match cause.downcast_ref::<Status>().map(Status::code) {
+            Some(tonic::Code::DataLoss) => cause.context(codec::IntegrityError::Length),
+            Some(
+                tonic::Code::PermissionDenied
+                | tonic::Code::Unauthenticated
+                | tonic::Code::InvalidArgument
+                | tonic::Code::OutOfRange,
+            ) => cause,
+            _ => cause.context(super::Unavailable {
+                window: self.permit.grant.window,
+            }),
+        }
+    }
+    async fn response(&self, range: Range<u64>) -> Result<channel::Receiver<wire::PendingData>> {
         ensure!(
             range.start >= self.permit.grant.range.start
                 && range.end <= self.permit.grant.range.end
@@ -318,7 +326,7 @@ impl Remote {
             .contacts
             .by_id(self.permit.grant.holder, Lane::Data)
             .await?;
-        let mut input = channel::exchange::<_, wire::PendingData>(
+        Ok(channel::exchange::<_, wire::PendingData>(
             &conn,
             wire::NodeMethod::NodeTransportReadPending,
             futures_util::stream::once(async move { request }),
@@ -326,7 +334,11 @@ impl Remote {
             8192,
             Duration::from_secs(8),
         )
-        .await?;
+        .await?)
+    }
+    async fn fetch(&self, range: Range<u64>) -> Result<(Bytes, bool)> {
+        let mut input = self.response(range.clone()).await?;
+        let length = range.end - range.start;
         let mut result = BytesMut::new();
         let mut compressed = None;
         while let Some(piece) =
@@ -350,6 +362,43 @@ impl Remote {
             codec::IntegrityError::Length
         );
         Ok((result.freeze(), compressed))
+    }
+    pub(crate) fn raw_pages(
+        &self,
+        range: Range<u64>,
+        page_size: crate::content::raw_pages::Size,
+    ) -> BoxStream<'_, Result<Bytes>> {
+        let output = async_stream::try_stream! {
+            let page = page_size as u64;
+            if !matches!(self.permit.grant.file, File::Raw { page: signed, .. } if signed == page)
+                || !range.start.is_multiple_of(page)
+            {
+                Err(codec::IntegrityError::RawMetadata)?;
+            }
+            let mut input = self.response(range.clone()).await?;
+            let mut left = range.end - range.start;
+            let mut page_bytes = BytesMut::with_capacity(left.min(page) as usize);
+            while let Some(piece) = tokio::time::timeout(Duration::from_secs(12), input.message()).await?? {
+                let mut data = piece.data.as_slice();
+                if piece.compressed || data.is_empty() || data.len() > crate::content::fragment::UNIT
+                    || data.len() as u64 > left {
+                    Err(codec::IntegrityError::Length)?;
+                }
+                while !data.is_empty() {
+                    let count = data.len().min(page as usize - page_bytes.len());
+                    page_bytes.extend_from_slice(&data[..count]);
+                    data = &data[count..];
+                    left -= count as u64;
+                    if page_bytes.len() == page as usize && left != 0 {
+                        yield page_bytes.split().freeze();
+                    }
+                }
+            }
+            // The last page also needs a successful end-of-stream record.
+            if left != 0 || page_bytes.is_empty() { Err(codec::IntegrityError::Length)?; }
+            yield page_bytes.freeze();
+        };
+        output.map(|r| r.map_err(|cause| self.read_error(cause))).boxed()
     }
 }
 pub async fn node_admits(node: &crate::node::NodeContext, peer: Certificate) -> Result<(), Status> {

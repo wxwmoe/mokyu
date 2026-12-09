@@ -64,6 +64,7 @@ const FRESH: Duration = Duration::from_secs(15);
 pub(crate) struct Contacts {
     routes: OnceLock<Routes>,
     recent: Arc<Cache>,
+    lookups: crate::runtime::locks::Locks<Uuid>,
     follow: OnceLock<tokio::task::AbortHandle>,
 }
 
@@ -81,7 +82,11 @@ impl Contacts {
     }
     pub(crate) fn different_region(&self, id: Uuid, local: &str) -> bool {
         self.recent.lock().unwrap().get(&id).is_some_and(|entry| {
-            entry.endpoint.region.as_deref().is_some_and(|region| region != local)
+            entry
+                .endpoint
+                .region
+                .as_deref()
+                .is_some_and(|region| region != local)
         })
     }
     pub(crate) fn connection<'a>(
@@ -165,26 +170,33 @@ impl Contacts {
                 .abort_handle()
             });
             let revision = *pool.revision.borrow();
-            let cached = self
-                .recent
-                .lock()
-                .unwrap()
-                .get(&id)
-                .filter(|e| e.checked.elapsed() < FRESH && e.revision == revision)
-                .map(|e| e.endpoint.clone());
-            let endpoint = match cached {
+            let cached = || {
+                self.recent
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .filter(|e| e.checked.elapsed() < FRESH && e.revision == revision)
+                    .map(|e| e.endpoint.clone())
+            };
+            let endpoint = match cached() {
                 Some(endpoint) => endpoint,
-                None => Self::refresh(
-                    &self.recent,
-                    pool,
-                    &resolver,
-                    &file.authority,
-                    deployment,
-                    id,
-                    revision,
-                )
-                .await?
-                .context("peer has no current endpoint")?,
+                None => {
+                    let _lookup = self.lookups.get(id).lock_owned().await;
+                    match cached() {
+                        Some(endpoint) => endpoint,
+                        None => Self::refresh(
+                            &self.recent,
+                            pool,
+                            &resolver,
+                            &file.authority,
+                            deployment,
+                            id,
+                            revision,
+                        )
+                        .await?
+                        .context("peer has no current endpoint")?,
+                    }
+                }
             };
             ensure!(
                 url.is_none_or(|u| endpoint.url == u),

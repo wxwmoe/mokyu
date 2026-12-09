@@ -382,7 +382,9 @@ impl Prepared {
             {
                 let client = self.node.client.clone();
                 let run = self.run.clone();
+                self.node.remember_pending_peer(holder);
                 return Remote::new(
+                    self.node.io.pending_contacts.clone(),
                     Routes::Node(Arc::downgrade(&client)),
                     permit,
                     Arc::new(move |p| {

@@ -4,14 +4,16 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-pub(crate) struct Locks<K>(Mutex<Entries<K>>);
+pub(crate) type Locks<K> = Values<K, ()>;
 
-struct Entries<K> {
-    locks: HashMap<K, Weak<tokio::sync::Mutex<()>>>,
+pub(crate) struct Values<K, V>(Mutex<Entries<K, V>>);
+
+struct Entries<K, V> {
+    locks: HashMap<K, Weak<tokio::sync::Mutex<V>>>,
     remaining: usize,
 }
 
-impl<K> Default for Locks<K> {
+impl<K, V> Default for Values<K, V> {
     fn default() -> Self {
         Self(Mutex::new(Entries {
             locks: HashMap::new(),
@@ -20,8 +22,8 @@ impl<K> Default for Locks<K> {
     }
 }
 
-impl<K: Eq + Hash> Locks<K> {
-    pub(crate) fn get(&self, key: K) -> Arc<tokio::sync::Mutex<()>> {
+impl<K: Eq + Hash, V: Default> Values<K, V> {
+    pub(crate) fn get(&self, key: K) -> Arc<tokio::sync::Mutex<V>> {
         let mut entries = self.0.lock().unwrap();
         if entries.remaining == 0 {
             entries.locks.retain(|_, lock| lock.strong_count() > 0);
@@ -36,7 +38,7 @@ impl<K: Eq + Hash> Locks<K> {
         if let Some(lock) = entries.locks.get(&key).and_then(Weak::upgrade) {
             return lock;
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let lock = Arc::new(tokio::sync::Mutex::new(V::default()));
         entries.locks.insert(key, Arc::downgrade(&lock));
         lock
     }

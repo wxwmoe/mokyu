@@ -43,6 +43,7 @@ pub(super) struct Cache {
     pending: Arc<Mutex<HashSet<Uuid>>>,
     raw_misses: crate::runtime::locks::Locks<Uuid>,
     partial_fills: crate::runtime::locks::Locks<(Uuid, u64)>,
+    first_pages: crate::storage::raw_partial::FirstPages,
     offers: relay::Offers,
     upload_work: Arc<tokio::sync::Notify>,
     hits: AtomicU64,
@@ -60,6 +61,9 @@ impl crate::storage::raw_partial::Shelf for Cache {
     }
     fn fills(&self) -> &crate::runtime::locks::Locks<(Uuid, u64)> {
         &self.partial_fills
+    }
+    fn first_pages(&self) -> &crate::storage::raw_partial::FirstPages {
+        &self.first_pages
     }
     fn promotion(&self, id: Uuid) -> Option<CacheWork> {
         self.work(id, 1)
@@ -131,6 +135,7 @@ impl Cache {
             pending: Arc::new(Mutex::new(HashSet::new())),
             raw_misses: Default::default(),
             partial_fills: Default::default(),
+            first_pages: Default::default(),
             offers: Default::default(),
             upload_work: node.upload_work.clone(),
             hits: 0.into(),

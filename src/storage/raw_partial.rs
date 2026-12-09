@@ -25,10 +25,16 @@ use uuid::Uuid;
 #[path = "../../tests/storage/partial_upload.rs"]
 mod tests;
 
+pub(crate) type FirstPages = crate::runtime::locks::Values<
+    (Uuid, i64, u64, u64, [u8; crate::content::raw_pages::HASH]),
+    Option<Bytes>,
+>;
+
 pub(crate) trait Shelf: Send + Sync {
     fn files(&self) -> Files<'_>;
     fn epoch(&self) -> u64;
     fn fills(&self) -> &Locks<(Uuid, u64)>;
+    fn first_pages(&self) -> &FirstPages;
     fn promotion(&self, id: Uuid) -> Option<super::cache::CacheWork>;
     fn completed(&self, _source: &RawSource) {}
 }
@@ -42,6 +48,9 @@ impl Shelf for super::Storage {
     }
     fn fills(&self) -> &Locks<(Uuid, u64)> {
         &self.partial_fills
+    }
+    fn first_pages(&self) -> &FirstPages {
+        &self.first_pages
     }
     fn promotion(&self, id: Uuid) -> Option<super::cache::CacheWork> {
         self.cache_work(id, 1)
@@ -123,6 +132,10 @@ impl Partial {
         if format != CacheFile::PartialRaw {
             return Ok(None);
         }
+        self.read_map(pin).await
+    }
+
+    async fn read_map(&self, pin: CachePin) -> Result<Option<(Map, CachePin)>> {
         let path = self.path();
         let result = async {
             let map = Map::load(&path.with_extension("map")).await?;
@@ -137,8 +150,24 @@ impl Partial {
         match result {
             Ok(map) => Ok(Some((map, pin))),
             Err(error) => {
+                // Promotion removes the map before publishing the complete file in the FIFO.
+                let files = self.shelf.files();
+                let id = self.source.location_id;
+                let expected = pin.0.clone();
+                {
+                    let _write = files.cache_writes.lock().await;
+                    let mut fifo = files.fifo.lock().await;
+                    let Some(entry) = fifo.entries.get_mut(&id).filter(|entry| {
+                        entry.file == CacheFile::PartialRaw && Arc::ptr_eq(&entry.pins, &expected)
+                    }) else {
+                        return Ok(None);
+                    };
+                    entry.valid = false;
+                }
                 drop(pin);
-                files.reject(self.source.location_id).await;
+                if let Err(error) = files.invalidate(id, Some(&expected)).await {
+                    tracing::debug!(%error, "partial cache cleanup deferred");
+                }
                 tracing::debug!(%error,"discarded invalid partial raw cache");
                 Ok(None)
             }
@@ -495,6 +524,7 @@ impl Partial {
         requested: Range<u64>,
         proof: Arc<Proof>,
         retain: Retain,
+        stream_pages: bool,
     ) -> BoxStream<'static, Result<(Bytes, bool)>> {
         let size = self.source.size as u64;
         // A concurrent foreground seek may be waiting on these pages. Publish the
@@ -513,6 +543,7 @@ impl Partial {
                     size,
                     proof.expect("pending page proofs"),
                     retain.clone(),
+                    stream_pages,
                 )
             },
         )
@@ -603,6 +634,28 @@ impl Partial {
                     hit=false;
                 }
                 if !hit {
+                    let page_end = page.min(size);
+                    // Concurrent readers can reuse the verified page while its cache write is pending.
+                    let mut publish = None;
+                    if write_behind && pos == 0 && until == page_end && let Some(hash) = proof.as_ref()
+                        .filter(|p| p.first == 0)
+                        .and_then(|p| p.hashes.first_chunk::<{crate::content::raw_pages::HASH}>())
+                    {
+                        let key = (id, self.source.revision, self.epoch, page_end, *hash);
+                        let shared = self.shelf.first_pages().get(key).lock_owned().await;
+                        if self.shelf.epoch() != self.epoch {
+                            continue;
+                        }
+                        if let Some(bytes) = shared.as_ref() {
+                            let end = requested.end.min(page_end);
+                            let slice = bytes.slice(requested.start as usize..end as usize);
+                            drop(shared);
+                            pos = page_end;
+                            yield (slice, false);
+                            continue;
+                        }
+                        publish = Some(shared);
+                    }
                     if write_behind {
                         missing_until = until;
                         // A stalled reader must not hold fill locks past its next peer request.
@@ -637,6 +690,9 @@ impl Partial {
                     let mut input=fetch(pos..until,if strict{proof.clone()}else{None});
                     while let Some(bytes)=input.next().await {
                         let data=bytes?;let end=pos+data.len() as u64;
+                        if let Some(mut shared) = publish.take() && end == page_end {
+                            *shared = Some(data.clone());
+                        }
                         let completed = locks.partition_point(|(n, _)| ((n + 1) * page).min(size) <= end);
                         if let Some(writer) = &writer {
                             // Waiting readers can reuse these pages as soon as the write is visible.

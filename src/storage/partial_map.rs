@@ -87,7 +87,9 @@ impl Map {
         let page = self.page_size as u64;
         !range.is_empty()
             && range.end <= self.size
-            && self.verified.covers(range.start / page..range.end.div_ceil(page))
+            && self
+                .verified
+                .covers(range.start / page..range.end.div_ceil(page))
     }
     pub(super) fn unverified_spans(&self, range: Range<u64>) -> Vec<Range<u64>> {
         let page = self.page_size as u64;

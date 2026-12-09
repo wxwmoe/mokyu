@@ -59,6 +59,7 @@ async fn listeners(
     configured(&node).await?;
     let budget = node.budget.get().context("node budget missing")?;
     connections.add_permits(budget.request_connections);
+    node.warm_pending_peer();
     let gateway = Gateway::new(Arc::new(Reads::new(node.clone())?))?;
     let service = gateway.service()?;
     let public = gateway.clone();

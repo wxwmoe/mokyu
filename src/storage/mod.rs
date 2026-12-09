@@ -107,6 +107,7 @@ pub(crate) enum ChunkWrite {
 
 pub struct Storage {
     pub(crate) native_control: Arc<native::control::Control>,
+    pub(crate) pending_contacts: Arc<crate::rpc::transport::peers::Contacts>,
     pub(crate) relay: relay::sender::Binding,
     region: Option<String>,
     local_memory: Mutex<HashMap<Uuid, local_memory::Body>>,
@@ -172,6 +173,7 @@ pub struct Storage {
     misses: Mutex<HashMap<(Id, Uuid, bool, bool), std::sync::Weak<FetchResult>>>,
     raw_misses: crate::runtime::locks::Locks<Uuid>,
     partial_fills: crate::runtime::locks::Locks<(Uuid, u64)>,
+    first_pages: raw_partial::FirstPages,
     pub backend_gets: Arc<std::sync::atomic::AtomicU64>,
     pub cache_hits: std::sync::atomic::AtomicU64,
     pub backend_puts: std::sync::atomic::AtomicU64,
@@ -469,6 +471,7 @@ impl Storage {
         }
         let s = Self {
             native_control,
+            pending_contacts: Default::default(),
             relay,
             region: c.instance.region.clone(),
             write_backlog: Mutex::new(backlog::Backlog::new(physical.write_backlog().await?)),
@@ -557,6 +560,7 @@ impl Storage {
             misses: Mutex::new(HashMap::new()),
             raw_misses: Default::default(),
             partial_fills: Default::default(),
+            first_pages: Default::default(),
             backend_gets: Arc::new(0.into()),
             cache_hits: 0.into(),
             backend_puts: 0.into(),

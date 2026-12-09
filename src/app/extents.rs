@@ -52,6 +52,7 @@ impl App {
             },
         );
         Ok(Some(crate::cluster::pending::io::Remote::new(
+            self.storage.pending_contacts.clone(),
             self.storage.native_control.routes(),
             permit,
             renew,

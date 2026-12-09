@@ -7,6 +7,7 @@ struct TestShelf {
     fifo: Mutex<Fifo>,
     writes: Mutex<()>,
     fills: Locks<(Uuid, u64)>,
+    first_pages: FirstPages,
 }
 
 impl Shelf for TestShelf {
@@ -24,6 +25,9 @@ impl Shelf for TestShelf {
     fn fills(&self) -> &Locks<(Uuid, u64)> {
         &self.fills
     }
+    fn first_pages(&self) -> &FirstPages {
+        &self.first_pages
+    }
     fn promotion(&self, _: Uuid) -> Option<crate::storage::cache::CacheWork> {
         None
     }
@@ -35,6 +39,7 @@ fn cache_at(root: &Path, size: usize) -> (Arc<TestShelf>, Partial) {
         fifo: Default::default(),
         writes: Default::default(),
         fills: Default::default(),
+        first_pages: Default::default(),
     });
     let id = Uuid::new_v4();
     let source = RawSource {
@@ -62,6 +67,54 @@ fn cache_at(root: &Path, size: usize) -> (Arc<TestShelf>, Partial) {
     };
     let cache = Partial::new(shelf.clone(), &source, policy).unwrap();
     (shelf, cache)
+}
+
+#[tokio::test]
+async fn late_map_lookup_keeps_the_promoted_file() -> Result<()> {
+    use md5::{Digest, Md5};
+
+    let directory = tempfile::tempdir()?;
+    let data = b"verified video";
+    let (shelf, mut cache) = cache_at(directory.path(), data.len());
+    cache.source.digest = Some(Md5::digest(data).to_vec());
+    let id = cache.source.location_id;
+    cache.write(0, data, true, None).await?;
+    let (pin, format) = shelf.files().pin(id).await.unwrap();
+    assert!(format == CacheFile::PartialRaw);
+    cache.promote().await?;
+    assert!(cache.read_map(pin).await?.is_none());
+    let range = 0..data.len() as u64;
+    let proof = Proof::new(
+        &range,
+        blake3::hash(data).as_bytes().to_vec(),
+        cache.source.page_size,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+    )?;
+    let mut read = cache.stream_with(
+        range,
+        true,
+        Some(Arc::new(proof)),
+        Arc::new(|_| Box::pin(async { Ok(Box::new(()) as raw_segments::Permit) })),
+        true,
+        |_, _| panic!("promoted file was fetched again"),
+    );
+    let (bytes, miss) = read.next().await.unwrap()?;
+    assert!(!miss);
+    assert_eq!(bytes.as_ref(), data);
+    assert!(read.next().await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn unreadable_map_still_discards_the_partial_file() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let (shelf, cache) = cache_at(directory.path(), 40);
+    cache.retain_part(0, b"part").await?;
+    tokio::fs::remove_file(cache.path().with_extension("map")).await?;
+    assert!(cache.state().await?.is_none());
+    assert!(shelf.files().pin(cache.source.location_id).await.is_none());
+    assert!(!cache.path().exists());
+    Ok(())
 }
 
 #[tokio::test]
@@ -104,6 +157,8 @@ async fn queued_cold_readers_finish_the_same_pending_page() -> Result<()> {
     let data = Bytes::from(vec![7; 96 * 1024]);
     let size = data.len() as u64;
     let (shelf, cache) = cache_at(directory.path(), data.len());
+    // Followers must finish even while the checked page is waiting for its cache write.
+    let cache_write = shelf.writes.lock().await;
     let proof = Arc::new(Proof::new(
         &(0..size),
         blake3::hash(&data).as_bytes().to_vec(),
@@ -116,8 +171,10 @@ async fn queued_cold_readers_finish_the_same_pending_page() -> Result<()> {
         .lock_owned()
         .await;
     let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let budget = Arc::new(tokio::sync::Semaphore::new(1));
     let readers = (0..8).map(|_| {
         let fetches = fetches.clone();
+        let budget = budget.clone();
         let bytes = data.clone();
         cache
             .clone()
@@ -129,7 +186,12 @@ async fn queued_cold_readers_finish_the_same_pending_page() -> Result<()> {
                 true,
                 move |_, _| {
                     fetches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Box::pin(futures_util::stream::iter([Ok(bytes.clone())]))
+                    let permit = budget
+                        .clone()
+                        .try_acquire_owned()
+                        .expect("one retained page");
+                    let page = raw_segments::held(bytes.clone(), Box::new(permit));
+                    Box::pin(futures_util::stream::iter([Ok(page)]))
                 },
             )
             .map_ok(|(bytes, _)| bytes)
@@ -146,6 +208,9 @@ async fn queued_cold_readers_finish_the_same_pending_page() -> Result<()> {
         assert_eq!(received.concat(), data[..]);
     }
     assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(budget.available_permits(), 0);
+    drop(cache_write);
+    let _released = timeout(Duration::from_secs(3), budget.acquire()).await??;
     Ok(())
 }
 
@@ -214,7 +279,9 @@ async fn pending_reader_uses_pages_filled_ahead_of_it() -> Result<()> {
     );
     assert_eq!(read.next().await.unwrap()?.0.len(), wire as usize);
     let middle = wire + wire / 2;
-    cache.write(middle, &vec![7; (size - middle) as usize], true, None).await?;
+    cache
+        .write(middle, &vec![7; (size - middle) as usize], true, None)
+        .await?;
     let mut bytes = wire;
     while let Some(next) = read.next().await {
         bytes += next?.0.len() as u64;

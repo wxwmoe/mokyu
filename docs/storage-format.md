@@ -155,6 +155,7 @@ S3 写缓存接收新块时先持久保存已校验的原始字节，不提前�
 <data_path>/cache/objects/<末三位倒序>/<UUID>{|.map|.part}
 <data_path>/cache/chunks/<末三位倒序>/<UUID>{.zst|.raw}
 <data_path>/cache/images/<前三位正序>/<派生键>{|.meta}
+<data_path>/cache/recent-source.json
 <data_path>/pending/objects/<末三位倒序>/<UUID>{|.part|.upload}
 <data_path>/pending/chunks/<末三位倒序>/<UUID>{.zst|.raw}
 <data_path>/pending/multipart/fragment/<UUID>
@@ -172,6 +173,8 @@ Multipart 暂存配额按文件实际分配的磁盘块计量，稀疏空洞和�
 本地 storage 的载荷直接从本地后端读取，不进入磁盘读写缓存；为性能可关闭本地 storage 的压缩和加密。S3 storage 才使用 profile cache，损坏缓存可回源重建。待上传的唯一副本受 pin 保护，不能按普通缓存淘汰。
 
 启用后端读缓存时，data 和 node 通过 9003 读取其他节点的待传数据后，可以把校验过的区块或完整对象页放入本机的同一份读缓存。Range 按相交页填充。顺读较大的待传完整对象时，读节点校验完第一页就可以返回正文，随后逐步扩大读取范围。同时请求同一冷页的读者可以复用先前读者填入的缓存。
+
+节点最多每分钟向 `cache/recent-source.json` 写入一次近期读取过的待传来源节点 UUID。重启时，十分钟内的记录可用于向 control 查询该节点的当前地址和身份，提前建立一条 9003 数据连接。预热在后台进行，每次读取仍按当前授权执行。
 
 在 S3 中转地区，已校验页覆盖一个完整的后端分片时即可代传该片，整个对象补齐并校验后还可接手上传任务。中转节点收到可识别的完整对象或 Multipart 分片时沿用这套缓存及配额。上传接手期间，原节点继续保护待传文件。
 

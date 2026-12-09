@@ -999,6 +999,8 @@ fn stream_once(
             Err(anyhow::anyhow!("read protection missing"))?;
         }
         let whole = position..end;
+        let whole_object = !reads.reader.background && ranges.is_none() && prepared.reply.http_status == 200
+            && position == 0 && end == object.size as u64;
         let spans = ranges.as_deref().unwrap_or(std::slice::from_ref(&whole));
         let mut previous = position;
         let mut expected = 0;
@@ -1140,8 +1142,11 @@ fn stream_once(
                             Some(settings)=>reads.reader.files.partial_with(source,settings).await,
                             None=>None,
                         };
+                        let start = if delivered != 0 || received != 0 { segments::PendingStart::Bulk }
+                            else if whole_object { segments::PendingStart::WholeObject }
+                            else { segments::PendingStart::FirstPage };
                         segments::pending_read(peer.clone(),span,source.size as u64,proof,retain,cache,
-                            reads.node.config.instance.region.clone(),delivered == 0 && received == 0).map_ok(|(v,_)|(v,false)).boxed()
+                            reads.node.config.instance.region.clone(),start).map_ok(|(v,_)|(v,false)).boxed()
                     }else{segments::local(&mut file,span,source.size as u64,if strict {proof}else{None},retain).map_ok(|v|(v,false)).boxed()};
                     while let Some(result)=current.guard(&reads.node,async {Ok(output.next().await)}).await? {
                         if let Err(error)=&result {

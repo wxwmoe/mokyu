@@ -313,6 +313,13 @@ impl Remote {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingStart {
+    Bulk,
+    FirstPage,
+    WholeObject,
+}
+
 pub(crate) fn pending_read(
     peer: crate::cluster::pending::io::Remote,
     requested: Range<u64>,
@@ -321,32 +328,56 @@ pub(crate) fn pending_read(
     retain: Retain,
     cache: Option<super::raw_partial::Partial>,
     region: Option<String>,
-    first_byte: bool,
+    start: PendingStart,
 ) -> BoxStream<'static, Result<(Bytes, bool)>> {
     let page = proof.page_size as u64;
     let holder = peer.clone();
-    let open = move |range, retain: Retain, prefetch: bool| {
-        let peer = if prefetch { peer.prefetch() } else { peer.clone() };
+    let open = move |range, retain: Retain, prefetch: bool, stream_pages: bool| {
+        let peer = if prefetch {
+            peer.prefetch()
+        } else {
+            peer.clone()
+        };
         match &cache {
-            Some(cache) => cache.clone().pending_stream(peer, range, proof.clone(), retain),
-            None => pending(peer, range, size, proof.clone(), retain)
+            Some(cache) => {
+                cache
+                    .clone()
+                    .pending_stream(peer, range, proof.clone(), retain, stream_pages)
+            }
+            None => pending(peer, range, size, proof.clone(), retain, stream_pages)
                 .map_ok(|bytes| (bytes, true))
                 .boxed(),
         }
     };
     let width = crate::content::codec::MAX as u64;
-    // Follow the first verified page with a small read before switching to bulk transfers.
-    let startup = (first_byte && requested.end - requested.start >= width).then(|| {
-        let first_end = (requested.start / page + 1) * page;
-        (first_end, first_end + 1024 * 1024)
-    });
+    const FIRST_MIB: u64 = 1024 * 1024;
+    let sequential = start == PendingStart::WholeObject && requested.start == 0 && page < FIRST_MIB;
+    let startup =
+        (start != PendingStart::Bulk && requested.end - requested.start >= width).then(|| {
+            let first_end = (requested.start / page + 1) * page;
+            (
+                first_end,
+                if sequential {
+                    FIRST_MIB
+                } else {
+                    first_end + FIRST_MIB
+                },
+            )
+        });
     let first = if let Some((first_end, start_end)) = startup {
-        open(requested.start..first_end, retain.clone(), false)
-            .chain(open(first_end..start_end, retain.clone(), false))
-            .chain(open(start_end..requested.end, retain.clone(), false))
+        // A whole-object GET can consume the first MiB page by page. For a Range,
+        // the first peer request fetches a single verification page.
+        let head = if sequential {
+            open(requested.start..start_end, retain.clone(), false, true)
+        } else {
+            open(requested.start..first_end, retain.clone(), false, false)
+                .chain(open(first_end..start_end, retain.clone(), false, false))
+                .boxed()
+        };
+        head.chain(open(start_end..requested.end, retain.clone(), false, false))
             .boxed()
     } else {
-        open(requested.clone(), retain.clone(), false)
+        open(requested.clone(), retain.clone(), false, false)
     };
     let Some(region) = region.filter(|_| requested.end - requested.start > 2 * width) else {
         return first;
@@ -377,11 +408,11 @@ pub(crate) fn pending_read(
                     });
                     // An open but stalled HTTP response must never suspend a speculative fill
                     // while it owns page locks. Dropping the response cancels this one window.
-                    let second = open(split..end, prepaid.clone(), true);
+                    let second = open(split..end, prepaid.clone(), true, false);
                     let ahead = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
                         second.try_collect::<Vec<_>>(),
                     ));
-                    let mut head = open(cursor..split, prepaid, false);
+                    let mut head = open(cursor..split, prepaid, false, false);
                     while let Some(item) = head.next().await {
                         if item.as_ref().is_err_and(pending_busy) { break; }
                         let (bytes, miss) = item?;
@@ -400,7 +431,7 @@ pub(crate) fn pending_read(
                     if cursor != end { Err(IntegrityError::Length)?; }
                 }
                 if cursor < requested.end {
-                    let mut tail = open(cursor..requested.end, retain.clone(), false);
+                    let mut tail = open(cursor..requested.end, retain.clone(), false, false);
                     while let Some(item) = tail.next().await { yield item?; }
                 }
                 break;
@@ -421,6 +452,7 @@ pub(crate) fn pending(
     size: u64,
     proof: Arc<Proof>,
     retain: Retain,
+    stream_pages: bool,
 ) -> BoxStream<'static, Result<Bytes>> {
     Box::pin(async_stream::try_stream! {
         let page = proof.page_size as u64;
@@ -429,6 +461,19 @@ pub(crate) fn pending(
         while pos < span.end {
             let end = (pos + crate::content::codec::MAX as u64).min(span.end);
             let memory = retain((end - pos) as usize).await?;
+            if stream_pages {
+                let memory = Arc::new(memory);
+                let mut pages = peer.raw_pages(pos..end, proof.page_size);
+                while let Some(bytes) = pages.next().await {
+                    let bytes = proof.verify(pos, bytes?).await?;
+                    let next = pos + bytes.len() as u64;
+                    let from = requested.start.saturating_sub(pos) as usize;
+                    let to = (requested.end.min(next) - pos) as usize;
+                    yield held(bytes.slice(from..to), Box::new(memory.clone()));
+                    pos = next;
+                }
+                continue;
+            }
             let (data, compressed) = peer.read(pos..end).await?;
             if compressed || data.len() as u64 != end - pos { Err(IntegrityError::Length)?; }
             let cpu = proof.cpu.clone().acquire_owned().await?;
