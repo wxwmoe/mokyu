@@ -1,6 +1,7 @@
 mod admission;
 pub(crate) mod cache;
 mod native;
+mod probe;
 pub(crate) mod receiver;
 pub(crate) mod sender;
 pub(crate) mod transport;

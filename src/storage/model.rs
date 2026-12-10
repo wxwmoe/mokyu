@@ -324,6 +324,9 @@ impl Store {
                         .build()?,
                 );
                 let store = Arc::new(PrefixStore::new(remote.as_ref().clone(), prefix.clone()));
+                if let Some(route) = &route {
+                    route.set_probe(&store, &remote, &prefix, &client, options);
+                }
                 multipart = Some(store.clone());
                 streaming = Some(super::s3::Streaming {
                     route,

@@ -39,7 +39,7 @@ impl Route {
     }
 
     pub async fn sdk(
-        &self,
+        self: &Arc<Self>,
         client: &reqwest::Client,
         req: HttpRequest,
         limit: Duration,
@@ -136,7 +136,7 @@ impl Route {
     }
 
     pub(crate) async fn http(
-        &self,
+        self: &Arc<Self>,
         client: &reqwest::Client,
         mut request: reqwest::Request,
         length: u64,
