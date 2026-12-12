@@ -7249,7 +7249,19 @@ async fn native_control_plans_and_verifies_real_storage_receipts() -> Result<()>
         &record.identity_marker,
     )
     .await?;
-    read_access(&backend, &control, key, namespace, location).await?;
+    use crate::content::raw_pages::Size;
+    for page_size in [Size::KiB256, Size::MiB1] {
+        read_access(
+            &backend,
+            &control,
+            key,
+            namespace,
+            location,
+            page_size,
+            bytes.len() as i64,
+        )
+        .await?;
+    }
     work_access(&backend, &control, &pool, key, namespace)
         .await
         .context("native work authority")?;
@@ -8682,6 +8694,8 @@ async fn read_access(
     key: &crate::content::codec::Key,
     namespace: Uuid,
     location: Uuid,
+    page_size: crate::content::raw_pages::Size,
+    size: i64,
 ) -> Result<()> {
     use super::super::queries::{self, read_grants};
     use crate::{
@@ -8742,7 +8756,7 @@ async fn read_access(
         },
     )
     .await?;
-    let page = crate::content::raw_pages::Size::KiB256 as i64;
+    let page = page_size as i64;
     let mapping = read::Mapping {
         stream,
         revision: 1,
@@ -8756,13 +8770,13 @@ async fn read_access(
             source: read::Source::Raw {
                 owner: None,
                 source: crate::model::raw::RawSource {
-                    page_size: Default::default(),
+                    page_size,
                     id: stream,
                     location_id: location,
                     address: None,
                     home_storage_id: None,
                     storage_id: namespace,
-                    size: 3 * page,
+                    size,
                     digest: Some(vec![0; 16]),
                     state: "ready".into(),
                     medium: "shared".into(),
@@ -8833,7 +8847,12 @@ async fn read_access(
             },
         )
         .await?;
-    assert_eq!(planned.parts.len(), 2);
+    planned.validate()?;
+    assert_eq!(planned.range, request.range);
+    assert_eq!(
+        planned.parts.len() as u64,
+        (page as u64).div_ceil(crate::storage::native::reader::PART)
+    );
     let signed = &planned.parts[0].copies[0].authorization;
     control.renew_read(&node, run, &request, signed).await?;
     request.range = Some(0..1);

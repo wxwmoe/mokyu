@@ -61,6 +61,10 @@ async fn postgres_node_multipart_replays_admission_and_cancellation() -> Result<
     let config =
         toml::from_str::<crate::config::FileConfig>("[database]\ntype='postgres'\n")?.into_config();
     RuntimeSettingsStore::ensure(&backend, &model::runtime_defaults(&config)).await?;
+    // These cases exercise remote staging permits and cross-node tail reads.
+    sqlx::query("UPDATE runtime_settings SET value=value || '{\"tail_upload\":\"immediate\"}'::jsonb WHERE section='uploads'")
+        .execute(&pool)
+        .await?;
     let control = backend
         .register(
             "control",
