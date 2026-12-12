@@ -358,7 +358,7 @@ async fn source_quarantine_contract() -> Result<()> {
     }];
     let error = stores
         .packing
-        .commit_pack_outputs(maintenance, &rows, &outputs, true, &Default::default(), 60.)
+        .commit_pack_outputs(maintenance, &rows, &outputs, true, &Default::default())
         .await
         .unwrap_err();
     assert!(

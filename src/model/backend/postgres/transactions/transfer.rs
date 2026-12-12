@@ -442,7 +442,7 @@ pub(in super::super) async fn copied(
     }
     if !rows.is_empty() {
         super::super::storage_native::publish_outputs(db, outputs).await?;
-        super::super::queries::pack_work::publish_outputs(db, &rows, outputs, false, 0.).await?;
+        super::super::queries::pack_work::publish_outputs(db, outputs, false, 0.).await?;
     }
     let chunks: Vec<_> = plan
         .prepared

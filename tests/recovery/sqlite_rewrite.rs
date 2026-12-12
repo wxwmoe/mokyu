@@ -87,7 +87,6 @@ async fn sqlite_rewrite_contract() -> Result<()> {
         ],
         false,
         &Default::default(),
-        60.,
     )
     .await?;
     packing::finish(&backend, task).await?;

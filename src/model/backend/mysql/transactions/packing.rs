@@ -870,10 +870,9 @@ pub(in super::super) async fn commit_pack_outputs(
     outputs: &[PackOutput],
     split: bool,
     settings: &crate::content::pack::Config,
-    flush_seconds: f64,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
-    commit_pack_outputs_in(&mut tx, task, rows, outputs, split, settings, flush_seconds).await?;
+    commit_pack_outputs_in(&mut tx, task, rows, outputs, split, settings).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -884,35 +883,21 @@ pub(in super::super) async fn commit_pack_outputs_in(
     outputs: &[PackOutput],
     split: bool,
     settings: &crate::content::pack::Config,
-    flush_seconds: f64,
 ) -> Result<()> {
-    let mut ids: Vec<_> = rows.iter().map(|r| r.chunk.id).collect();
-    ids.sort_unstable();
-    let mut retained: Vec<_> = outputs
-        .iter()
-        .flat_map(|o| o.chunks.iter().copied())
-        .collect();
-    retained.sort_unstable();
-    ensure!(
-        !ids.is_empty()
-            && ids.windows(2).all(|p| p[0] != p[1])
-            && retained.windows(2).all(|p| p[0] != p[1])
-            && retained.iter().all(|id| ids.binary_search(id).is_ok()),
-        "invalid pack output members"
-    );
-
+    let (ids, ordered) = crate::model::packing::ordered_inputs(rows);
+    let dead = crate::model::packing::removed_members(&ids, outputs)?;
     lock_execution(tx, task).await?;
     let current: Vec<(Id, Option<Id>, Uuid)> = queries::lock_pack_layout(&ids)
         .build_query_as()
         .fetch_all(&mut **tx)
         .await?;
     ensure!(
-        current.len() == rows.len()
-            && rows
+        current
+            .into_iter()
+            .map(|(id, pack, storage)| (id, pack, Some(storage)))
+            .eq(ordered
                 .iter()
-                .all(|r| current.iter().any(|(id, p, s)| *id == r.chunk.id
-                    && *p == r.pack_id
-                    && Some(*s) == r.chunk.storage_id)),
+                .map(|r| (r.chunk.id, r.pack_id, r.chunk.storage_id))),
         "pack layout changed; retry maintenance"
     );
     let owners: Vec<Uuid> = queries::pack_input_owners(&ids)
@@ -935,11 +920,6 @@ pub(in super::super) async fn commit_pack_outputs_in(
     let cooldown = crate::config::seconds(&settings.repack_cooldown)? as f64;
 
     publish_pack_outputs_in(tx, task, rows, outputs, split, cooldown).await?;
-    let dead: Vec<_> = ids
-        .iter()
-        .filter(|id| retained.binary_search(id).is_err())
-        .copied()
-        .collect();
     if !dead.is_empty() {
         ensure!(
             !queries::pack_has_references(&dead)

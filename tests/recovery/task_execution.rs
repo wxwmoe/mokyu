@@ -152,6 +152,7 @@ async fn postgres_task_execution_fences_stale_work() -> Result<()> {
             .bind(id).execute(&pool).await?;
         chunks.push(id);
     }
+    chunks.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
     let chunk = chunks[0];
     let mut sources = Vec::new();
     for chunk in &chunks {
@@ -214,7 +215,7 @@ async fn postgres_task_execution_fences_stale_work() -> Result<()> {
     }];
     assert!(
         backend
-            .commit_pack_outputs(old, &rows, &output, false, &Default::default(), 60.0)
+            .commit_pack_outputs(old, &rows, &output, false, &Default::default())
             .await
             .is_err()
     );
@@ -255,7 +256,7 @@ async fn postgres_task_execution_fences_stale_work() -> Result<()> {
     assert!(!backend.complete_usage(current).await?);
     assert!(
         backend
-            .commit_pack_outputs(current, &rows, &output, false, &Default::default(), 60.0)
+            .commit_pack_outputs(current, &rows, &output, false, &Default::default())
             .await
             .is_err()
     );
@@ -264,7 +265,7 @@ async fn postgres_task_execution_fences_stale_work() -> Result<()> {
         .execute(&pool)
         .await?;
     backend
-        .commit_pack_outputs(current, &rows, &output, false, &Default::default(), 60.0)
+        .commit_pack_outputs(current, &rows, &output, false, &Default::default())
         .await?;
     assert!(
         matches!(backend.source(chunk, false).await?, crate::model::PhysicalSource::Pack(pack) if pack.id == prepared.id)

@@ -247,12 +247,6 @@ async fn combine(
     ))
 }
 
-async fn flush(db: &mut p::Connection) -> Result<f64> {
-    let metrics: config::MetricsSettings =
-        serde_json::from_value(queries::runtime_setting("metrics").fetch_one(db).await?)?;
-    Ok((2 * config::seconds(&metrics.access_flush_interval)?) as f64)
-}
-
 pub(in super::super) async fn reserve_outputs(
     db: &mut p::Connection,
     task: Uuid,
@@ -390,7 +384,6 @@ pub(super) async fn prepare(
         .map(str::parse::<chrono::DateTime<chrono::Utc>>)
         .transpose()?;
     let automatic = detail["automatic"] == true;
-    let flush = flush(db).await?;
     for _ in 0..32 {
         let cursor: Option<String> = p::cursor(&mut **db, task.id).await?;
         let selected = if unpack || policy == "reclaim" {
@@ -504,8 +497,7 @@ pub(super) async fn prepare(
                 let mut ids: Vec<_> = selected.rows.iter().map(|r| r.chunk.id).collect();
                 ids.sort_unstable();
                 pin_inputs(db, task.id, &ids).await?;
-                commit_pack_outputs_in(db, task, &selected.rows, &[], true, &settings, flush)
-                    .await?;
+                commit_pack_outputs_in(db, task, &selected.rows, &[], true, &settings).await?;
                 release_task_inputs(db, task.id).await?;
             }
             advance(db, task, &selected.progress, 0, &settings).await?;
@@ -860,7 +852,6 @@ pub(super) async fn finish(
         }
     };
     if publish {
-        let flush = flush(db).await?;
         let mut publication = sqlx::Acquire::begin(&mut **db).await?;
         p::record_outputs(&mut publication, task.id, &outputs).await?;
         if let Err(error) = commit_pack_outputs_in(
@@ -870,7 +861,6 @@ pub(super) async fn finish(
             &outputs,
             !matches!(snapshot.rule, Rule::Combine { .. }),
             &settings,
-            flush,
         )
         .await
         {

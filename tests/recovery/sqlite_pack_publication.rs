@@ -96,6 +96,8 @@ async fn sqlite_pack_publication_contract() -> Result<()> {
     backend.reserve(stream, 96, true, None).await?;
     StreamStore::finish(&backend, stream, 96, "fixture", json!({})).await?;
     assert!(backend.publish(stream, None, None, None).await?);
+    // Pack order can differ from the lock order.
+    rows.swap(0, 1);
     let task = execution(&backend, "pack").await?;
     transactions::pin_pack_inputs(db, task, &rows).await?;
     transactions::pin_pack_inputs(db, task, &rows).await?;
@@ -146,18 +148,18 @@ async fn sqlite_pack_publication_contract() -> Result<()> {
     }];
     let settings = PackConfig::default();
     assert!(
-        transactions::commit_pack_outputs(db, stale, &rows[..2], &outputs, false, &settings, 60.)
+        transactions::commit_pack_outputs(db, stale, &rows[..2], &outputs, false, &settings)
             .await
             .is_err()
     );
     assert!(
-        transactions::commit_pack_outputs(db, other, &rows[..2], &outputs, false, &settings, 60.)
+        transactions::commit_pack_outputs(db, other, &rows[..2], &outputs, false, &settings)
             .await
             .is_err()
     );
     // Omitted live inputs are detected after preparing publication; the entire transaction rolls back.
     assert!(
-        transactions::commit_pack_outputs(db, task, &rows, &outputs, false, &settings, 60.)
+        transactions::commit_pack_outputs(db, task, &rows, &outputs, false, &settings)
             .await
             .is_err()
     );
@@ -175,8 +177,7 @@ async fn sqlite_pack_publication_contract() -> Result<()> {
             .fetch_one(db)
             .await?;
     assert_ne!(before_fingerprint, "[]");
-    transactions::commit_pack_outputs(db, task, &rows[..2], &outputs, false, &settings, 60.)
-        .await?;
+    transactions::commit_pack_outputs(db, task, &rows[..2], &outputs, false, &settings).await?;
     assert!(
         matches!(backend.source(rows[0].chunk.id, false).await?,PhysicalSource::Pack(p) if p.id==pack.id)
     );
@@ -276,7 +277,7 @@ async fn sqlite_pack_publication_contract() -> Result<()> {
             independent: Some(physical.clone()),
         },
     ];
-    transactions::commit_pack_outputs(db, task, &rows, &unpacked, true, &settings, 60.).await?;
+    transactions::commit_pack_outputs(db, task, &rows, &unpacked, true, &settings).await?;
     assert_eq!(
         queries::pack_record(pack.id).fetch_one(db).await?.state,
         "retired"

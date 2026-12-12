@@ -477,14 +477,7 @@ impl App {
             "pack inputs must use one store"
         );
         self.packing
-            .commit_pack_outputs(
-                task,
-                rows,
-                outputs,
-                split,
-                &settings,
-                (2 * config::seconds(&self.config.metrics.access_flush_interval)?) as f64,
-            )
+            .commit_pack_outputs(task, rows, outputs, split, &settings)
             .await
     }
     pub(crate) async fn rewrite_pack(

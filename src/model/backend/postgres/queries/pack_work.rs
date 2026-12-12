@@ -399,7 +399,6 @@ pub(crate) async fn record_outputs(
 
 pub(crate) async fn publish_outputs(
     db: &mut sqlx::PgConnection,
-    rows: &[Mapping],
     outputs: &[PackOutput],
     split: bool,
     cooldown: f64,

@@ -8163,14 +8163,7 @@ async fn pack_publication(
         if copy == 0 {
             assert!(
                 backend
-                    .commit_pack_outputs(
-                        task,
-                        rows,
-                        &outputs,
-                        false,
-                        &pack::Config::default(),
-                        60.0
-                    )
+                    .commit_pack_outputs(task, rows, &outputs, false, &pack::Config::default())
                     .await
                     .is_err()
             );
@@ -8182,7 +8175,7 @@ async fn pack_publication(
         }
     }
     backend
-        .commit_pack_outputs(task, rows, &outputs, false, &pack::Config::default(), 60.0)
+        .commit_pack_outputs(task, rows, &outputs, false, &pack::Config::default())
         .await?;
     assert!(control.open(namespace, &path, None).await.is_ok());
     for row in rows {

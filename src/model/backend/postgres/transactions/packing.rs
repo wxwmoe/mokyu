@@ -272,10 +272,9 @@ pub(in super::super) async fn commit_pack_outputs(
     outputs: &[PackOutput],
     split: bool,
     settings: &crate::content::pack::Config,
-    flush_seconds: f64,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
-    commit_pack_outputs_in(&mut tx, task, rows, outputs, split, settings, flush_seconds).await?;
+    commit_pack_outputs_in(&mut tx, task, rows, outputs, split, settings).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -287,18 +286,16 @@ pub(super) async fn commit_pack_outputs_in(
     outputs: &[PackOutput],
     split: bool,
     settings: &crate::content::pack::Config,
-    flush_seconds: f64,
 ) -> Result<()> {
-    let mut ids: Vec<Id> = rows.iter().map(|r| r.chunk.id).collect();
-    ids.sort_unstable();
+    let (ids, ordered) = crate::model::packing::ordered_inputs(rows);
+    let dead = crate::model::packing::removed_members(&ids, outputs)?;
     lock_execution(tx, task).await?;
     let current: Vec<(Id, Option<Id>)> =
         queries::lock_pack_layout(&ids).fetch_all(&mut **tx).await?;
     ensure!(
-        current.len() == rows.len()
-            && rows.iter().all(|r| current
-                .iter()
-                .any(|(id, p)| *id == r.chunk.id && *p == r.pack_id)),
+        current
+            .into_iter()
+            .eq(ordered.iter().map(|r| (r.chunk.id, r.pack_id))),
         "pack layout changed; retry maintenance"
     );
     check_source_inputs(tx, task.id, &ids).await?;
@@ -325,21 +322,11 @@ pub(super) async fn commit_pack_outputs_in(
     super::super::storage_native::publish_outputs(tx, outputs).await?;
     queries::pack_work::publish_outputs(
         tx,
-        rows,
         outputs,
         split,
         config::seconds(&settings.repack_cooldown)? as f64,
     )
     .await?;
-    let retained: Vec<Id> = outputs
-        .iter()
-        .flat_map(|o| o.chunks.iter().copied())
-        .collect();
-    let dead: Vec<Id> = ids
-        .iter()
-        .filter(|id| !retained.contains(id))
-        .copied()
-        .collect();
     if !dead.is_empty() {
         ensure!(
             !queries::pack_has_references(&dead)

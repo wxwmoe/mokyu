@@ -574,18 +574,8 @@ impl PackingStore for Backend {
         outputs: &[PackOutput],
         split: bool,
         settings: &crate::content::pack::Config,
-        flush_seconds: f64,
     ) -> Result<()> {
-        transactions::commit_pack_outputs(
-            &self.pool,
-            task,
-            rows,
-            outputs,
-            split,
-            settings,
-            flush_seconds,
-        )
-        .await
+        transactions::commit_pack_outputs(&self.pool, task, rows, outputs, split, settings).await
     }
     async fn pack_dimensions(&self, pack: Id) -> Result<(i64, i64, i32)> {
         pack_work::pack_dimensions(&self.pool, pack).await

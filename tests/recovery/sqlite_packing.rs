@@ -82,7 +82,6 @@ async fn sqlite_packing_contract() -> Result<()> {
             }],
             false,
             &Default::default(),
-            60.,
         )
         .await?;
     pack_publication_tests::finish(&backend, task).await?;

@@ -31,6 +31,36 @@ impl PackOutput {
     }
 }
 
+// lock_pack_layout returns rows in ascending chunk ID order on every backend.
+// Keep the original order for the pack itself.
+pub(crate) fn ordered_inputs(rows: &[Mapping]) -> (Vec<Id>, Vec<&Mapping>) {
+    let mut ordered: Vec<_> = rows.iter().collect();
+    ordered.sort_unstable_by_key(|row| row.chunk.id);
+    let ids = ordered.iter().map(|row| row.chunk.id).collect();
+    (ids, ordered)
+}
+
+pub(crate) fn removed_members(ids: &[Id], outputs: &[PackOutput]) -> Result<Vec<Id>> {
+    let mut kept: Vec<_> = outputs
+        .iter()
+        .flat_map(|output| output.chunks.iter().copied())
+        .collect();
+    kept.sort_unstable();
+    let mut kept = kept.into_iter().peekable();
+    let mut removed = Vec::new();
+    for &id in ids {
+        if kept.next_if_eq(&id).is_none() {
+            removed.push(id);
+        }
+    }
+    // Unmatched output IDs are duplicates or did not belong to the inputs.
+    anyhow::ensure!(
+        !ids.is_empty() && ids.windows(2).all(|pair| pair[0] < pair[1]) && kept.next().is_none(),
+        "invalid pack output members"
+    );
+    Ok(removed)
+}
+
 pub(crate) fn repack_decision(stream: Id, gain: i64, reason: &str, rows: &[Mapping]) -> Value {
     let estimated: i64 = rows
         .iter()
@@ -311,7 +341,6 @@ pub(crate) trait PackingStore: Send + Sync {
         outputs: &[PackOutput],
         split: bool,
         settings: &crate::content::pack::Config,
-        flush_seconds: f64,
     ) -> Result<()>;
     async fn pack_dimensions(&self, pack: Id) -> Result<(i64, i64, i32)>;
 }
@@ -371,3 +400,30 @@ pub(crate) struct PackObject {
 use crate::{authorization::Principal, model::metrics::ScopeQuery};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_outputs_may_reorder_or_drop_members_once() -> Result<()> {
+        let ids = [Id::Integer(1), Id::Integer(2), Id::Integer(3)];
+        let output = |chunks| PackOutput {
+            entries: Vec::new(),
+            chunks,
+            pack: None,
+            independent: None,
+        };
+        assert_eq!(removed_members(&ids, &[])?, ids);
+        assert_eq!(
+            removed_members(&ids, &[output(vec![ids[2]]), output(vec![ids[0]])])?,
+            [ids[1]]
+        );
+        assert!(removed_members(&ids, &[output(vec![ids[2], ids[0], ids[1]])])?.is_empty());
+        assert!(removed_members(&ids, &[output(vec![ids[1]]), output(vec![ids[1]])]).is_err());
+        assert!(removed_members(&ids, &[output(vec![Id::Integer(4)])]).is_err());
+        assert!(removed_members(&[ids[0], ids[0]], &[]).is_err());
+        assert!(removed_members(&[], &[]).is_err());
+        Ok(())
+    }
+}
