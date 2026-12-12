@@ -28,6 +28,8 @@ use tokio::{
 };
 use tonic::Status;
 
+const ADMISSION: Duration = Duration::from_secs(8);
+
 pub(crate) struct Serving {
     file: IdentityFile,
     root: PathBuf,
@@ -60,7 +62,6 @@ impl Serving {
             )
             .await
             .map_err(|_| Status::deadline_exceeded("pending request stalled"))??;
-            let _slot = read_slot(&self.slots, request.prefetch)?;
             let end = request
                 .offset
                 .checked_add(u64::from(request.length))
@@ -77,29 +78,53 @@ impl Serving {
                 )
                 .map_err(|_| Status::permission_denied("invalid pending read authorization"))?;
             admit.await?;
-            let (data, compressed) =
-                read(&self.root, &permit.grant.file, range)
-                    .await
-                    .map_err(|e| {
-                        tracing::debug!(error=%e,"pending source could not be read");
-                        if e.is::<codec::IntegrityError>() {
-                            Status::data_loss("pending source length changed")
-                        } else {
-                            Status::unavailable("pending source unavailable")
-                        }
-                    })?;
-            message::accept(&mut call.stream).await?;
-            for part in data.chunks(crate::content::fragment::UNIT) {
-                message::send_message(
-                    &mut call.stream,
-                    &wire::PendingData {
-                        data: part.to_vec(),
-                        compressed,
-                    },
-                    crate::content::fragment::UNIT + 32,
-                )
+            let _slot = read_slot(&self.slots, request.prefetch).await?;
+            if permit.grant.expires <= chrono::Utc::now().timestamp() {
+                return Err(Status::permission_denied(
+                    "pending read authorization expired",
+                ));
+            }
+            let (mut file, length, compressed) = open_range(&self.root, &permit.grant.file, range)
                 .await
-                .map_err(|_| Status::unavailable("pending reader disconnected"))?;
+                .map_err(|e| {
+                    tracing::debug!(error=%e,"pending source could not be read");
+                    if e.is::<codec::IntegrityError>() {
+                        Status::data_loss("pending source length changed")
+                    } else {
+                        Status::unavailable("pending source unavailable")
+                    }
+                })?;
+            let window = match permit.grant.file {
+                File::Raw { .. } => length.min(256 * 1024),
+                _ => length,
+            };
+            let mut data = vec![0; window];
+            let mut remaining = length;
+            while remaining > 0 {
+                let count = remaining.min(data.len());
+                file.read_exact(&mut data[..count]).await.map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        Status::data_loss("pending source length changed")
+                    } else {
+                        Status::unavailable("pending source unavailable")
+                    }
+                })?;
+                if remaining == length {
+                    message::accept(&mut call.stream).await?;
+                }
+                for part in data[..count].chunks(crate::content::fragment::UNIT) {
+                    message::send_message(
+                        &mut call.stream,
+                        &wire::PendingData {
+                            data: part.to_vec(),
+                            compressed,
+                        },
+                        crate::content::fragment::UNIT + 32,
+                    )
+                    .await
+                    .map_err(|_| Status::unavailable("pending reader disconnected"))?;
+                }
+                remaining -= count;
             }
             message::finish(&mut call.stream)
                 .await
@@ -119,15 +144,21 @@ impl Serving {
         }
     }
 }
-fn read_slot(
+async fn read_slot(
     slots: &Arc<Semaphore>,
     prefetch: bool,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
     // The authenticated transport already bounds open streams and the request header.
     // Speculation may start only when a foreground read could still take a slot.
-    let count = if prefetch { 2 } else { 1 };
-    let mut available = slots.clone()
-        .try_acquire_many_owned(count)
+    if !prefetch {
+        return tokio::time::timeout(ADMISSION / 2, slots.clone().acquire_owned())
+            .await
+            .map_err(|_| Status::resource_exhausted("pending reads are busy"))?
+            .map_err(|_| Status::unavailable("pending source is stopping"));
+    }
+    let mut available = slots
+        .clone()
+        .try_acquire_many_owned(2)
         .map_err(|_| Status::resource_exhausted("pending reads are busy"))?;
     Ok(available.split(1).expect("one pending read slot acquired"))
 }
@@ -144,7 +175,11 @@ async fn open(path: PathBuf) -> Result<tokio::fs::File> {
     );
     Ok(file)
 }
-async fn read(root: &Path, source: &File, range: Range<u64>) -> Result<(Vec<u8>, bool)> {
+async fn open_range(
+    root: &Path,
+    source: &File,
+    range: Range<u64>,
+) -> Result<(tokio::fs::File, usize, bool)> {
     let (mut file, at, length, compressed) = match source {
         File::Chunk { id, size } => {
             let mut found = None;
@@ -219,9 +254,7 @@ async fn read(root: &Path, source: &File, range: Range<u64>) -> Result<(Vec<u8>,
         }
     };
     file.seek(std::io::SeekFrom::Start(at)).await?;
-    let mut bytes = vec![0; usize::try_from(length)?];
-    file.read_exact(&mut bytes).await?;
-    Ok((bytes, compressed))
+    Ok((file, usize::try_from(length)?, compressed))
 }
 pub(crate) type Renew =
     Arc<dyn Fn(Permit) -> futures_util::future::BoxFuture<'static, Result<Permit>> + Send + Sync>;
@@ -297,7 +330,7 @@ impl Remote {
         let length = range.end - range.start;
         let encoded = {
             let mut current = self.current.lock().await;
-            if current.0 <= chrono::Utc::now().timestamp() + 3 {
+            if current.0 <= chrono::Utc::now().timestamp() + ADMISSION.as_secs() as i64 {
                 let new = (self.renew)(self.permit.clone()).await?;
                 let old = &self.permit.grant;
                 let g = &new.grant;
@@ -326,15 +359,14 @@ impl Remote {
             .contacts
             .by_id(self.permit.grant.holder, Lane::Data)
             .await?;
-        Ok(channel::exchange::<_, wire::PendingData>(
+        channel::pending_read(
             &conn,
-            wire::NodeMethod::NodeTransportReadPending,
-            futures_util::stream::once(async move { request }),
+            &request,
             crate::content::fragment::UNIT + 32,
             8192,
-            Duration::from_secs(8),
+            ADMISSION,
         )
-        .await?)
+        .await
     }
     async fn fetch(&self, range: Range<u64>) -> Result<(Bytes, bool)> {
         let mut input = self.response(range.clone()).await?;
@@ -398,7 +430,9 @@ impl Remote {
             if left != 0 || page_bytes.is_empty() { Err(codec::IntegrityError::Length)?; }
             yield page_bytes.freeze();
         };
-        output.map(|r| r.map_err(|cause| self.read_error(cause))).boxed()
+        output
+            .map(|r| r.map_err(|cause| self.read_error(cause)))
+            .boxed()
     }
 }
 pub async fn node_admits(node: &crate::node::NodeContext, peer: Certificate) -> Result<(), Status> {
@@ -413,15 +447,23 @@ pub async fn node_admits(node: &crate::node::NodeContext, peer: Certificate) -> 
 mod tests {
     use super::*;
 
-    #[test]
-    fn prefetch_keeps_the_last_source_slot_available() {
+    #[tokio::test]
+    async fn prefetch_keeps_the_last_source_slot_available() {
         let slots = Arc::new(Semaphore::new(2));
-        let ahead = read_slot(&slots, true).unwrap();
+        let ahead = read_slot(&slots, true).await.unwrap();
         assert_eq!(slots.available_permits(), 1);
-        assert_eq!(read_slot(&slots, true).unwrap_err().code(), tonic::Code::ResourceExhausted);
-        let foreground = read_slot(&slots, false).unwrap();
+        assert_eq!(
+            read_slot(&slots, true).await.unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
+        let foreground = read_slot(&slots, false).await.unwrap();
         assert_eq!(slots.available_permits(), 0);
-        drop((foreground, ahead));
+        let waiting = read_slot(&slots, false);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(foreground);
+        let next = waiting.await.unwrap();
+        drop((next, ahead));
         assert_eq!(slots.available_permits(), 2);
     }
 }

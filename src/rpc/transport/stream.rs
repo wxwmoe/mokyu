@@ -40,6 +40,13 @@ impl Usage {
         ))
     }
 
+    pub(super) async fn acquire(&self) -> Result<Permits, tokio::sync::AcquireError> {
+        Ok((
+            self.local.clone().acquire_owned().await?,
+            self.global.clone().acquire_owned().await?,
+        ))
+    }
+
     pub(super) fn wrap(self: &Arc<Self>, stream: yamux::Stream, permits: Permits) -> Stream {
         Stream {
             cursor: self.records.as_ref().map(|r| r.register(stream.id().val())),

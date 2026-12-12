@@ -93,6 +93,36 @@ impl Connection {
             self.usage.waits.fetch_add(1, Ordering::Relaxed);
             tonic::Status::resource_exhausted("node stream budget is full")
         })?;
+        self.open_reserved(permits).await
+    }
+
+    pub(super) async fn open_pending(&self, prefetch: bool) -> Result<Stream, tonic::Status> {
+        if prefetch {
+            // Keep the second half of a busy connection available for foreground reads.
+            if self.in_flight() * 2 >= self.usage.maximum {
+                return Err(tonic::Status::resource_exhausted(
+                    "pending prefetch is busy",
+                ));
+            }
+            return self.open().await;
+        }
+        // Foreground requests share the admission deadline with the remote reader.
+        if let Some(permits) = self.usage.reserve() {
+            return self.open_reserved(permits).await;
+        }
+        self.usage.waits.fetch_add(1, Ordering::Relaxed);
+        let closed = || tonic::Status::unavailable("node connection closed");
+        let permits = tokio::select! {
+            _ = self.closed() => return Err(closed()),
+            result = self.usage.acquire() => result.map_err(|_| closed())?,
+        };
+        if self.usage.local.is_closed() {
+            return Err(tonic::Status::unavailable("node address is draining"));
+        }
+        self.open_reserved(permits).await
+    }
+
+    async fn open_reserved(&self, permits: Permits) -> Result<Stream, tonic::Status> {
         let (tx, rx) = oneshot::channel();
         let started = tokio::time::Instant::now();
         self.opens
@@ -200,10 +230,14 @@ impl Connection {
         let mut config = yamux::Config::default();
         // Both ends may open their full allowance before observing the other end's streams.
         let wire_streams = max_streams * 2;
+        let mut receive_window = wire_streams * 256 * 1024;
+        if data {
+            receive_window += 4 * 1024 * 1024;
+        }
         config
             .set_split_send_size(super::records::FRAME)
             .set_max_num_streams(wire_streams)
-            .set_max_connection_receive_window(Some(wire_streams * 256 * 1024));
+            .set_max_connection_receive_window(Some(receive_window));
         let mode = if initiated {
             yamux::Mode::Client
         } else {

@@ -22,8 +22,13 @@ where
     Ok(())
 }
 
-pub(crate) async fn finish(writer: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+pub(crate) async fn end(writer: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
     writer.write_u8(END).await?;
+    Ok(())
+}
+
+pub(crate) async fn finish(writer: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    end(writer).await?;
     writer.shutdown().await?;
     Ok(())
 }

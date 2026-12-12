@@ -84,6 +84,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn extra_node_reads_fit_beside_uploads() -> Result<()> {
+        let plan = |memory_mib: u64, node| {
+            Budget::runtime(
+                &Instance::default(),
+                &RuntimeSettings::default(),
+                &[],
+                node,
+                (Default::default(), 4, memory_mib << 20),
+            )
+        };
+        assert_eq!(plan(3072, false)?.read_concurrency, 8);
+        let roomy = plan(3072, true)?;
+        assert_eq!(roomy.read_concurrency, 12);
+        assert!(roomy.read_concurrency + roomy.upload_concurrency <= roomy.data_slots);
+        let tight = plan(1024, true)?;
+        assert_eq!(tight.read_concurrency, tight.data_slots.min(8));
+        Ok(())
+    }
+
+    #[test]
     fn upload_budget_respects_pack_space_and_explicit_limits() {
         let plan = |instance: &Instance, memory_mib: u64, upload_node| {
             Budget::runtime(

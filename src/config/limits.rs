@@ -505,7 +505,11 @@ impl Budget {
         );
         let cpu_jobs = instance.cpu_jobs.unwrap_or(cpus.min(slots));
         let uploads = cpus.min(slots / 2).max(1);
-        let reads = (cpus * 2).min(slots).max(1);
+        let mut reads = (cpus * 2).min(slots).max(1);
+        if upload_node {
+            // Admit more readers only from stream slots left after reserving uploads.
+            reads = reads.max((cpus * 3).min(slots - uploads));
+        }
         let storage_read_slots = instance
             .storage_read_slots
             .unwrap_or((cpus * 4).min(slots * 2));

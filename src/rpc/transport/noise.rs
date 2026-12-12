@@ -489,6 +489,78 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    async fn cancelled_pending_response_releases_a_blocked_writer() -> Result<()> {
+        use super::super::{channel, connection::Connection, control, message};
+        use crate::rpc::wire::{NodeMethod, PendingData, PendingRead};
+        let deploy = Uuid::new_v4();
+        let reader = issue(deploy, "data")?;
+        let holder = issue(deploy, "data")?;
+        let expected = holder.certificate.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (stalled, wait) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let link = accept(listener.accept().await?.0, &holder).await?;
+            let (_conn, mut incoming) = Connection::start(link, false, 1);
+            let mut stream = incoming.recv().await.context("missing request")?;
+            assert_eq!(
+                stream.read_u16().await?,
+                NodeMethod::NodeTransportReadPending as u16
+            );
+            let _: PendingRead = control::input(&mut stream, 8192).await?;
+            message::accept(&mut stream).await?;
+            let part = PendingData {
+                data: vec![0; 65_536],
+                compressed: false,
+            };
+            loop {
+                let send = message::send_message(&mut stream, &part, 65_568);
+                tokio::pin!(send);
+                match tokio::time::timeout(Duration::from_millis(100), &mut send).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        stalled.send(()).unwrap();
+                        assert!(send.await.is_err());
+                        return anyhow::Ok(());
+                    }
+                }
+            }
+        });
+        let link = connect(
+            TcpStream::connect(address).await?,
+            &reader,
+            &expected,
+            Lane::Data,
+        )
+        .await?;
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let occupied = budget.clone().acquire_owned().await?;
+        let (conn, _incoming) = Connection::with_budget(link, true, 1, budget, None);
+        let request = PendingRead::default();
+        let read = |deadline| channel::pending_read(&conn, &request, 65_568, 8192, deadline);
+        assert!(matches!(read(Duration::from_millis(20)).await,
+            Err(e) if e.downcast_ref::<tonic::Status>().is_some_and(|s| s.code() == tonic::Code::DeadlineExceeded)
+        ));
+        assert_eq!(conn.in_flight(), 0);
+        let queued = read(Duration::from_secs(5));
+        tokio::pin!(queued);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut queued)
+                .await
+                .is_err()
+        );
+        assert!(matches!(conn.open_pending(true).await,
+            Err(e) if e.code() == tonic::Code::ResourceExhausted
+        ));
+        drop(occupied);
+        let response = queued.await?;
+        tokio::time::timeout(Duration::from_secs(5), wait).await??;
+        drop(response);
+        tokio::time::timeout(Duration::from_secs(5), server).await???;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn data_records_expose_only_verified_encoded_ranges() -> Result<()> {
         use super::super::{
             connection::Connection,

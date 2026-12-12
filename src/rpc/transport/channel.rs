@@ -2,7 +2,7 @@ use super::{
     connection::{Connection, Stream},
     message,
 };
-use crate::rpc::wire::NodeMethod;
+use crate::rpc::wire::{NodeMethod, PendingData, PendingRead};
 use prost::Message;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
@@ -96,6 +96,31 @@ where
         let _ = send(write, rx, write_limit).await;
     }));
     Ok((out, incoming))
+}
+
+pub(crate) async fn pending_read(
+    conn: &Connection,
+    request: &PendingRead,
+    read_limit: usize,
+    write_limit: usize,
+    acceptance: std::time::Duration,
+) -> anyhow::Result<Receiver<PendingData>> {
+    let stream = tokio::time::timeout(acceptance, async {
+        let mut stream = conn.open_pending(request.prefetch).await?;
+        stream
+            .write_u16(NodeMethod::NodeTransportReadPending as u16)
+            .await?;
+        message::send_message(&mut stream, request, write_limit).await?;
+        // The application END completes the request. Keep the transport open so
+        // dropping the response resets a writer blocked on its receive window.
+        message::end(&mut stream).await?;
+        stream.flush().await?;
+        message::accepted(&mut stream).await?;
+        Ok::<_, anyhow::Error>(stream)
+    })
+    .await
+    .map_err(|_| Status::deadline_exceeded("node admission timed out"))??;
+    Ok(receive(stream, read_limit))
 }
 
 pub(crate) async fn exchange<I, O>(
