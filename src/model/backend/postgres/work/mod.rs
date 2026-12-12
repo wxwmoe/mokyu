@@ -351,7 +351,7 @@ async fn finish(
                 *wake_owner = item.original_node;
             }
         }
-        work::Plan::ConvertRaw { .. } => {
+        work::Plan::ConvertRaw { original_node, .. } => {
             ensure!(!maintenance, Error::OperationAborted);
             (complete, error) = conversion::finish(
                 db,
@@ -363,6 +363,11 @@ async fn finish(
                 &completion.outcomes,
             )
             .await?;
+            // A failed cache copy must not impose its retry delay on the original file.
+            if !complete && original_node.is_some() {
+                *wake_owner = original_node;
+                error = None;
+            }
             release_task_inputs(db, task).await?;
         }
         work::Plan::Migrate { .. } => {
@@ -1112,7 +1117,9 @@ pub(crate) async fn exchange(
     let mut plan = None;
     let mut encrypted = None;
     let mut assigned = None;
-    let (mut cached, revisit_cache) = if !maintenance_enabled
+    let (mut cached, revisit_cache) = if input.class == 2
+        && input.max_items > 0
+        && !maintenance_enabled
         && !sweep_barrier
         && !session.draining
         && matches!(node.role.as_str(), "data" | "node")
@@ -1502,6 +1509,7 @@ pub(crate) async fn exchange(
                         Execution { id: task, token },
                         &detail,
                         profile.clone(),
+                        offered.map(|(_, owner)| owner),
                     )
                     .await?
                 } else if policy == "storage_migration" && detail["operation"] == "tiering" {

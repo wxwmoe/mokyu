@@ -321,13 +321,13 @@ async fn external_task_scope(db: &sqlx::MySqlPool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     assert!(
-        queries::work::next_task(0, Uuid::new_v4(), true)
+        queries::work::next_task(0, Uuid::new_v4(), true, false, None)
             .fetch_optional(&mut *tx)
             .await?
             .is_none()
     );
     assert_eq!(
-        queries::work::next_task(0, node, true)
+        queries::work::next_task(0, node, true, false, None)
             .fetch_one(&mut *tx)
             .await?
             .0,
@@ -339,7 +339,7 @@ async fn external_task_scope(db: &sqlx::MySqlPool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     assert_eq!(
-        queries::work::next_task(0, Uuid::new_v4(), true)
+        queries::work::next_task(0, Uuid::new_v4(), true, false, None)
             .fetch_one(&mut *tx)
             .await?
             .0,

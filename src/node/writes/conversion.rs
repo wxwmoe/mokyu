@@ -5,6 +5,7 @@ impl Writes {
     pub(crate) async fn convert(
         &self,
         write: Uuid,
+        cached_source: bool,
         source: RawSource,
         etag: String,
         checksums: serde_json::Value,
@@ -70,8 +71,13 @@ impl Writes {
                 crate::faults::point("node-conversion-before-read").await;
                 let (cached, mut cache) = tokio::sync::oneshot::channel();
                 let body = if source.pending_upload {
-                    let path = crate::storage::cache::CacheFile::PendingRaw
-                        .path(&node.config.instance.data_path, source.location_id);
+                    use crate::storage::cache::CacheFile;
+                    let file = if cached_source {
+                        CacheFile::Raw
+                    } else {
+                        CacheFile::PendingRaw
+                    };
+                    let path = file.path(&node.config.instance.data_path, source.location_id);
                     crate::http::object::blob(
                         super::native::replay(
                             path,

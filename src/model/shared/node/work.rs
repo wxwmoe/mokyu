@@ -358,11 +358,14 @@ async fn finish(
             super::work_raw::finish(tx, task, &items, outcomes).await?;
             "completed"
         }
-        (Some(work::Plan::ConvertRaw { .. }), [outcome]) => {
-            if matches!(outcome, work::Outcome::Retry) {
+        (Some(work::Plan::ConvertRaw { original_node, .. }), [outcome]) => {
+            let state = super::work_conversion::finish(tx, task, outcome).await?;
+            if state == "queued" && original_node.is_some() {
+                *wake_owner = original_node;
+            } else if matches!(outcome, work::Outcome::Retry) {
                 issue = Some("backend_io_failed");
             }
-            super::work_conversion::finish(tx, task, outcome).await?
+            state
         }
         (Some(work::Plan::Migrate { .. }), [outcome]) => {
             super::work_migration::finish(tx, task, outcome).await?;
@@ -762,7 +765,7 @@ impl NodeWork for Backend {
                 .fetch_optional(&mut *tx)
                 .await?
         {
-            let row = q::next_task_for(2, owner, false, Some(offer.source))
+            let row = q::next_task(2, owner, false, false, Some(offer.source))
                 .fetch_optional(&mut *tx)
                 .await?;
             if row.is_none() {
@@ -783,6 +786,8 @@ impl NodeWork for Backend {
                 input.class,
                 node.node_id,
                 active && matches!(node.role.as_str(), "worker" | "node"),
+                !active,
+                None,
             )
             .fetch_optional(&mut *tx)
             .await?
@@ -848,8 +853,16 @@ impl NodeWork for Backend {
                 }
                 Some("deduplicate") => super::work_raw::offer(&mut tx, task, &detail, key).await?,
                 Some("cdc") => {
-                    super::work_conversion::offer(&mut tx, node, input.run, task, &detail, key)
-                        .await?
+                    super::work_conversion::offer(
+                        &mut tx,
+                        node,
+                        input.run,
+                        task,
+                        &detail,
+                        key,
+                        source_owner,
+                    )
+                    .await?
                 }
                 _ if matches!(task_type.as_str(), "gc" | "cleanup") => {
                     super::work_collect::offer(

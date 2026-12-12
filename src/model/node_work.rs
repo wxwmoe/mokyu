@@ -301,6 +301,8 @@ pub(crate) enum Plan {
     },
     ConvertRaw {
         storage: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original_node: Option<Uuid>,
         source: super::raw::RawSource,
         write: Uuid,
         etag: String,

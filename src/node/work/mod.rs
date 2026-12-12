@@ -111,7 +111,11 @@ impl Worker {
             }
             if class == 2 && maximum != 0 && upload_resources.is_none() {
                 // A full pending cache must be able to drain while foreground PUTs use their slots.
-                let spare = if pressure { self.writes.spare_upload_memory() } else { None };
+                let spare = if pressure {
+                    self.writes.spare_upload_memory()
+                } else {
+                    None
+                };
                 if previous.is_empty() {
                     let memory = Arc::new(match spare {
                         Some(permit) => permit,
@@ -119,7 +123,8 @@ impl Worker {
                     });
                     let io = Arc::new(self.writes.io.clone().acquire_owned().await?);
                     upload_resources = Some((memory, io));
-                } else if let Some(memory) = spare.or_else(|| self.writes.slots.clone().try_acquire_owned().ok())
+                } else if let Some(memory) =
+                    spare.or_else(|| self.writes.slots.clone().try_acquire_owned().ok())
                     && let Ok(io) = self.writes.io.clone().try_acquire_owned()
                 {
                     upload_resources = Some((Arc::new(memory), Arc::new(io)));
@@ -192,8 +197,12 @@ impl Worker {
                         tokio::time::sleep(Duration::from_secs(3)).await;
                         wake.notify_one();
                     });
-                } else if reply.plan_json.is_none() {
-                    self.reader.files.forget_upload_offer(offer.location);
+                } else if reply.plan_json.is_none()
+                    && self.reader.files.forget_upload_offer(offer.location)
+                {
+                    // Several completed files can share a single wakeup. Skip stale offers.
+                    upload_resources.take();
+                    continue;
                 }
             }
             let Some(json) = reply.plan_json else {
@@ -394,6 +403,7 @@ impl Worker {
                         outcomes
                     }
                     work::Plan::ConvertRaw {
+                        original_node,
                         source,
                         write,
                         etag,
@@ -405,8 +415,21 @@ impl Worker {
                         let result = if sealed {
                             Ok(())
                         } else {
+                            if original_node.is_some() {
+                                ensure!(
+                                    offer.as_ref().is_some_and(|(file, _)| {
+                                        file.source == source.id
+                                            && file.location == source.location_id
+                                            && source.digest.as_deref() == Some(&file.digest[..])
+                                    }),
+                                    "conversion source differs from the cached file"
+                                );
+                                self.reader.files.forget_upload_offer(source.location_id);
+                                tracing::debug!(source=%source.id, "converting cached source");
+                            }
                             Box::pin(self.writes.convert(
                                 write,
+                                original_node.is_some(),
                                 source,
                                 etag,
                                 checksums,

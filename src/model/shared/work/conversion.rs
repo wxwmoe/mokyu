@@ -43,6 +43,7 @@ pub(super) async fn offer(
     task: Execution,
     detail: &Value,
     key: &Key,
+    original_node: Option<Uuid>,
 ) -> Result<Option<(work::Plan, Vec<u8>)>> {
     let job: Conversion = serde_json::from_value(detail.clone())?;
     job.encoding.validate()?;
@@ -74,9 +75,9 @@ pub(super) async fn offer(
         && queries::node_files::owner(source.id)
             .fetch_optional(&mut **tx)
             .await?
-            == Some(Some(node.node_id));
+            == Some(Some(original_node.unwrap_or(node.node_id)));
     ensure!(
-        (local || !source.pending_upload && source.medium == "shared")
+        (local || original_node.is_none() && !source.pending_upload && source.medium == "shared")
             && original.size == source.size
             && original.payload_type == "raw"
             && job.target_key_id == job.encoding.block_key_id,
@@ -199,6 +200,7 @@ pub(super) async fn offer(
     let storage_id = source.storage_id;
     Ok(Some((
         work::Plan::ConvertRaw {
+            original_node,
             storage: storage_id,
             source,
             write: saved.write,

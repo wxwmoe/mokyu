@@ -57,12 +57,12 @@ impl Offers {
         true
     }
 
-    pub(in crate::node) fn remove(&self, location: Uuid) {
+    pub(in crate::node) fn remove(&self, location: Uuid) -> bool {
         self.pins.lock().unwrap().remove(&location);
-        self.entries
-            .lock()
-            .unwrap()
-            .retain(|(entry, _, _)| entry.location != location);
+        let mut offers = self.entries.lock().unwrap();
+        offers.retain(|(entry, _, _)| entry.location != location);
+        let now = Instant::now();
+        offers.iter().any(|(_, _, next)| *next <= now)
     }
 
     fn next(&self) -> Option<CachedUpload> {
@@ -111,7 +111,9 @@ impl NodeContext {
         let Some((pin, crate::storage::cache::CacheFile::Raw)) =
             cache.files().pin(offer.location).await
         else {
-            cache.offers.remove(offer.location);
+            if cache.offers.remove(offer.location) {
+                self.upload_work.notify_one();
+            }
             return None;
         };
         // Keep the verified file available until control has had time to switch the owner.

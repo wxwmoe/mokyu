@@ -14,6 +14,58 @@ use anyhow::Result;
 use serde_json::json;
 use uuid::Uuid;
 
+#[tokio::test]
+async fn pending_raw_waits_for_chunking_unless_draining_or_overdue() -> Result<()> {
+    use super::{migration, queries::work};
+    use sqlx::{Connection, SqliteConnection};
+
+    let mut db = SqliteConnection::connect("sqlite::memory:").await?;
+    migration::run(&mut db).await?;
+    let owner = Uuid::new_v4();
+    let task = Uuid::new_v4();
+    sqlx::raw_sql(
+        "INSERT INTO storages(id,name,type,path,identity_marker) VALUES(zeroblob(16),'test','local','/data/test','{}');
+         INSERT INTO storage_profiles(storage_id) VALUES(zeroblob(16));
+         INSERT INTO tasks(id,task_type,state,detail) VALUES(zeroblob(16),'upload','running','{\"operation\":\"cdc\"}');
+         INSERT INTO raw_sources(id,location_id,storage_id,profile_revision,state,digest,pending_upload,processing_task)
+             VALUES(1,randomblob(16),zeroblob(16),1,'ready',zeroblob(16),1,zeroblob(16));
+         INSERT INTO raw_uploads(source_id,deduplicate,background) VALUES(1,1,1);",
+    )
+    .execute(&mut db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO tasks(id,task_type,state,source_node,detail) VALUES(?,'upload','queued',?,?)",
+    )
+    .bind(task)
+    .bind(owner)
+    .bind(json!({"operation":"cache","source_id":"1"}))
+    .execute(&mut db)
+    .await?;
+
+    let next = |draining, source| work::next_task(2, owner, false, draining, source);
+    for source in [None, Some(Id::Integer(1))] {
+        assert!(next(false, source).fetch_optional(&mut db).await?.is_none());
+    }
+    assert_eq!(next(true, None).fetch_one(&mut db).await?.0, task);
+    sqlx::query("UPDATE raw_sources SET created_at=0")
+        .execute(&mut db)
+        .await?;
+    assert_eq!(next(false, None).fetch_one(&mut db).await?.0, task);
+
+    sqlx::query("UPDATE raw_uploads SET next_attempt_at=next_attempt_at+3600000000")
+        .execute(&mut db)
+        .await?;
+    for draining in [false, true] {
+        assert!(
+            next(draining, None)
+                .fetch_optional(&mut db)
+                .await?
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn stream(backend: &Backend, bucket: Uuid, key: &str) -> Result<Id> {
     StreamStore::create(
         backend,

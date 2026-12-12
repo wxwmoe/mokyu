@@ -25,6 +25,7 @@ pub(super) async fn prepare(
     task: Execution,
     detail: &Value,
     profile: crate::storage::profile::StorageProfile,
+    original_node: Option<Uuid>,
 ) -> Result<Option<(work::Plan, Vec<read::BlockKey>)>> {
     let job: Conversion = serde_json::from_value(detail.clone())?;
     job.encoding.validate()?;
@@ -57,12 +58,13 @@ pub(super) async fn prepare(
             "SELECT EXISTS(SELECT 1 FROM raw_uploads WHERE source_id=$1 AND node_id=$2)",
         )
         .bind(source.id)
-        .bind(node.node_id)
+        .bind(original_node.unwrap_or(node.node_id))
         .fetch_one(&mut **db)
         .await?;
     ensure!(
         source.storage_id == profile.storage_id
-            && (local || source.medium == "shared" && !source.pending_upload)
+            && (local
+                || original_node.is_none() && source.medium == "shared" && !source.pending_upload)
             && source.size == original.size
             && original.payload_type == "raw",
         Error::SourceUnavailable
@@ -165,6 +167,7 @@ pub(super) async fn prepare(
     Ok(Some((
         work::Plan::ConvertRaw {
             storage: source.storage_id,
+            original_node,
             source,
             write: snapshot.write,
             etag: original.etag,

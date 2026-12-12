@@ -10,8 +10,9 @@ pub(super) async fn check(
     admin: &Principal,
     key: &Key,
 ) -> Result<()> {
-    check_case(backend, peer, admin, key, false).await?;
-    check_case(backend, peer, admin, key, true).await
+    check_case(backend, peer, admin, key, false, false).await?;
+    check_case(backend, peer, admin, key, true, false).await?;
+    check_case(backend, peer, admin, key, true, true).await
 }
 
 async fn check_case(
@@ -20,14 +21,18 @@ async fn check_case(
     admin: &Principal,
     key: &Key,
     packed: bool,
+    cached: bool,
 ) -> Result<()> {
-    let name = if packed {
+    let name = if cached {
+        "node-cdc-cached"
+    } else if packed {
         "node-cdc-packed"
     } else {
         "node-cdc"
     };
     let pool = &backend.pool;
-    let node = backend.provision_node(admin, name, "worker", key).await?;
+    let role = if cached { "node" } else { "worker" };
+    let node = backend.provision_node(admin, name, role, key).await?;
     let session = backend
         .open_session(
             &node,
@@ -52,7 +57,8 @@ async fn check_case(
             .bind(name)
             .fetch_one(pool)
             .await?;
-    let source = Id::from(Uuid::now_v7());
+    let location = Uuid::now_v7();
+    let source = Id::from(location);
     let etag = "02".repeat(16);
     sqlx::query("INSERT INTO raw_sources(id,storage_id,medium,state,size,digest,profile_revision) VALUES($1,$2,'shared','ready',16,$3,1)").bind(source).bind(storage).bind(vec![2u8;16]).execute(pool).await?;
     let stream:Id=sqlx::query_scalar("INSERT INTO streams(bucket_id,object_key,stream_type,state,size,payload_type,etag) VALUES($1,'original','object','ready',16,'raw',$2) RETURNING id").bind(bucket).bind(&etag).fetch_one(pool).await?;
@@ -95,6 +101,92 @@ async fn check_case(
         max_items: 64,
         cached: vec![],
     };
+    if cached {
+        let owner = backend
+            .provision_node(admin, "cdc-owner", "data", key)
+            .await?;
+        sqlx::query("UPDATE storage_profiles SET cache_enabled=true,upload_cache=true,relay_region='jp' WHERE storage_id=$1")
+            .bind(storage).execute(pool).await?;
+        sqlx::query("UPDATE raw_sources SET medium='local',durability='buffered',pending_upload=true WHERE id=$1")
+            .bind(source).execute(pool).await?;
+        queries::raw_queue(source, false, false, Some(owner.node_id))
+            .execute(pool)
+            .await?;
+        let offer = |digest| work::Exchange {
+            cached_upload: Some(work::CachedUpload {
+                source,
+                location,
+                digest,
+            }),
+            ..exchange(Uuid::now_v7(), None)
+        };
+        let unmatched = backend.exchange_work(&node, key, offer([2; 16])).await?;
+        assert!(unmatched.plan.is_none());
+        sqlx::query("UPDATE nodes SET data_region='jp',data_url='tcp://cache:9003' WHERE id=$1")
+            .bind(node.node_id)
+            .execute(pool)
+            .await?;
+        let wrong = backend.exchange_work(&node, key, offer([3; 16])).await?;
+        assert!(wrong.plan.is_none());
+        let claim = backend.exchange_work(&node, key, offer([2; 16])).await?;
+        assert!(matches!(
+            claim.plan,
+            Some(work::Plan::ConvertRaw { original_node: Some(id), sealed: false, .. })
+                if id == owner.node_id
+        ));
+        let second = peer.exchange_work(&node, key, offer([2; 16])).await?;
+        assert!(second.plan.is_none());
+        let retry = work::Completion {
+            operation: claim.operation,
+            outcomes: vec![work::Outcome::Retry],
+        };
+        let returned = peer
+            .exchange_work(&node, key, exchange(Uuid::now_v7(), Some(retry)))
+            .await?;
+        assert_eq!(returned.wake_owner, Some(owner.node_id));
+        assert_eq!(
+            sqlx::query_as::<_, (Uuid, Uuid, String)>(
+                "SELECT u.node_id,t.target_node_id,t.state FROM raw_uploads u JOIN raw_sources r ON r.id=u.source_id JOIN tasks t ON t.id=r.processing_task WHERE r.id=$1 AND r.pending_upload AND u.token IS NULL"
+            )
+            .bind(source)
+            .fetch_one(pool)
+            .await?,
+            (owner.node_id, owner.node_id, "queued".into())
+        );
+        sqlx::query(
+            "UPDATE tasks SET updated_at=clock_timestamp()-interval '2 seconds' WHERE id=$1",
+        )
+        .bind(task)
+        .execute(pool)
+        .await?;
+        let repeated = peer.exchange_work(&node, key, offer([2; 16])).await?;
+        assert!(repeated.plan.is_none());
+        let session = backend
+            .open_session(
+                &owner,
+                key,
+                Open {
+                    boot: Uuid::new_v4(),
+                    connection: Uuid::new_v4(),
+                    previous_epoch: 0,
+                },
+            )
+            .await?;
+        let input = work::Exchange {
+            run: session.run,
+            ..exchange(Uuid::now_v7(), None)
+        };
+        let resumed = backend.exchange_work(&owner, key, input).await?;
+        assert!(matches!(
+            resumed.plan,
+            Some(work::Plan::ConvertRaw {
+                original_node: None,
+                sealed: false,
+                ..
+            })
+        ));
+        return Ok(());
+    }
     let first = Uuid::now_v7();
     let work::Plan::ConvertRaw {
         write: operation,

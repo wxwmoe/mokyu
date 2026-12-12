@@ -460,8 +460,8 @@ impl Cache {
         self.hits.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(in crate::node) fn forget_upload_offer(&self, location: Uuid) {
-        self.offers.remove(location);
+    pub(in crate::node) fn forget_upload_offer(&self, location: Uuid) -> bool {
+        self.offers.remove(location)
     }
 
     pub(super) async fn reject(&self, id: Uuid) {
